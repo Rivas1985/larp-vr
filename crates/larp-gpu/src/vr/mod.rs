@@ -335,6 +335,13 @@ static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
 static VR_FG_HALF_LOCK: AtomicBool = AtomicBool::new(true);
 /// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
+/// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
+/// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
+/// (GI history reset every frame, as v0.9.0 did: stops GI ghosting but makes RT shadows grainy).
+static RT_HISTORY_FIX: AtomicU32 = AtomicU32::new(1);
+/// RT reflection denoiser history length in frames when the fix is on (`0` = game default,
+/// `1` = no accumulation, as v0.9.0 did). Shorter = less cross-eye ghosting, more noise.
+static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(4);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -366,6 +373,25 @@ pub fn fg_half_refresh_lock() -> bool {
 
 pub fn set_fg_half_refresh_lock(on: bool) {
     VR_FG_HALF_LOCK.store(on, Ordering::Relaxed);
+}
+
+/// The selectable reflection history lengths (`F10 -> VR`); `0` = game default.
+pub const RT_REFL_HISTORY_STEPS: &[u32] = &[0, 1, 2, 3, 4, 6, 8];
+
+pub fn rt_history_fix() -> u32 {
+    RT_HISTORY_FIX.load(Ordering::Relaxed)
+}
+
+pub fn set_rt_history_fix(m: u32) {
+    RT_HISTORY_FIX.store(m.min(2), Ordering::Relaxed);
+}
+
+pub fn rt_refl_history() -> u32 {
+    RT_REFL_HISTORY.load(Ordering::Relaxed)
+}
+
+pub fn set_rt_refl_history(frames: u32) {
+    RT_REFL_HISTORY.store(frames.min(16), Ordering::Relaxed);
 }
 
 pub(crate) fn display_period() -> Option<std::time::Duration> {
@@ -606,7 +632,9 @@ pub fn save_settings() {
          perf_overlay = {}\n\
          console_profile = {}\n\
          dpad_mod = {}\n\
-         fg_half_lock = {}\n",
+         fg_half_lock = {}\n\
+         rt_history_fix = {}\n\
+         rt_refl_history = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -638,6 +666,8 @@ pub fn save_settings() {
         console_profile(),
         dpad_mod_mode(),
         u8::from(fg_half_refresh_lock()),
+        rt_history_fix(),
+        rt_refl_history(),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -701,6 +731,14 @@ fn load_saved_settings() {
             },
             "fg_half_lock" => {
                 set_fg_half_refresh_lock(b);
+                loaded += 1;
+            },
+            "rt_history_fix" => if let Ok(n) = val.parse::<u32>() {
+                set_rt_history_fix(n);
+                loaded += 1;
+            },
+            "rt_refl_history" => if let Ok(n) = val.parse::<u32>() {
+                set_rt_refl_history(n);
                 loaded += 1;
             },
             _ => {}

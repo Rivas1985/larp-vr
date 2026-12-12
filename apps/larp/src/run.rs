@@ -471,13 +471,14 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     } else if setting.eq_ignore_ascii_case("reflections") {
         ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
     } else if setting.eq_ignore_ascii_case("histories") {
-        // Opt-in only (`LARP_TITLE_DENOISERS=histories`). v0.9.0 applied this by default in
-        // VR, but it forces a camera cut on the RT reflection and GI denoisers every frame:
-        // with no temporal accumulation, RT GI/shadows come out as raw low-sample noise
-        // (grainy, flickering shadows). The default is back to the v0.8.0 behaviour.
+        // Opt-in: the full v0.9.0 VR set (reflection history 1 + camera cut on reflections
+        // and GI every frame). With no temporal accumulation RT GI/shadows come out grainy.
         ("LARP_TITLE_DENOISERS=histories", &[build.denoiser_histories])
     } else {
-        ("", &[])
+        if setting.is_empty() {
+            apply_vr_history_fix(build, base);
+        }
+        return;
     };
     let mut patched = 0usize;
     for list in lists {
@@ -492,6 +493,87 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser site(s)");
     }
+}
+
+/// The `F10 -> VR` RT Stereo History Fix (`vr_settings.ini` `rt_history_fix` /
+/// `rt_refl_history`), applied once at start and only in True Stereo (AER / Synced), where
+/// the two eye cameras share the title's single RT denoiser history (cross-eye ghosting).
+/// Depth 3D / Mono render one camera, so the title's histories are left as they are there.
+///
+/// - Reflections: their history length becomes `rt_refl_history` frames (the two
+///   `mov reg, [rip+x]` loads become `mov reg, N`); at `1` frame the per-frame camera cut
+///   is added too (the v0.9.0 behaviour).
+/// - Reflections + GI: also the GI camera cut every frame (no GI accumulation: GI ghosting
+///   gone, but grainy RT shadows). The GI side has no length to tune, only on/off.
+fn apply_vr_history_fix(build: &larp_game::KnownBuild, base: usize) {
+    if !larp_gpu::vr::active() {
+        return;
+    }
+    let mode = larp_gpu::vr::rt_history_fix();
+    let frames = larp_gpu::vr::rt_refl_history();
+    let stereo = larp_gpu::vr::stereo_mode();
+    // The title's own reflection history lengths, for choosing `rt_refl_history`.
+    for p in build.denoiser_histories.iter().filter(|p| p.name.contains("history length")) {
+        if let Some(n) = rip_load_target(base, p) {
+            println!("dlss           VR RT history: {} = {n} frame(s) (value at load)", p.name.replace(" 1", ""));
+        }
+    }
+    if mode == 0 {
+        println!("dlss           VR RT history fix: off (F10 -> VR)");
+        return;
+    }
+    if !larp_gpu::vr::stereo_true() {
+        println!("dlss           VR RT history fix: not needed in stereo mode {stereo} (one camera); title histories kept");
+        return;
+    }
+    let mut patched = Vec::new();
+    for p in build.denoiser_histories {
+        let write: Option<Vec<u8>> = if p.name.contains("history length") {
+            // `mov ecx|esi, imm32; nop` with the chosen length (the table's write has 1).
+            (frames != 0).then(|| {
+                let mut w = p.write.to_vec();
+                w[1..5].copy_from_slice(&frames.to_le_bytes());
+                w
+            })
+        } else if p.name.starts_with("reflections: camera cut") {
+            (frames == 1).then(|| p.write.to_vec())
+        } else if p.name.starts_with("GI: camera cut") {
+            (mode >= 2).then(|| p.write.to_vec())
+        } else {
+            None
+        };
+        let Some(write) = write else { continue };
+        // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+        match unsafe { larp_loader::patch(base + p.rva, p.expect, &write) } {
+            Ok(()) => patched.push(p.name),
+            Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "VR RT history fix: patch skipped: {e}"),
+        }
+    }
+    let refl = if frames == 0 { "game default".to_string() } else { format!("{frames} frame(s)") };
+    let gi = if mode >= 2 { "reset every frame" } else { "kept" };
+    println!(
+        "dlss           VR RT history fix (stereo mode {stereo}): reflections {refl}, GI history {gi}; patched {} site(s)",
+        patched.len()
+    );
+}
+
+/// The value a `mov reg, dword [rip+disp32]` (6 bytes: `8B /r` with ModRM `mod=00 rm=101`)
+/// in the table's `expect` loads: read from the mapped image before the title runs.
+fn rip_load_target(base: usize, p: &larp_game::CodePatch) -> Option<u32> {
+    let e = p.expect;
+    if e.len() != 6 || e[0] != 0x8b || e[1] & 0xc7 != 0x05 {
+        return None;
+    }
+    let disp = i32::from_le_bytes([e[2], e[3], e[4], e[5]]);
+    let at = (base + p.rva + 6).wrapping_add_signed(disp as isize);
+    // SAFETY: the code at `p.rva` was matched against `expect` by the caller's build hash;
+    // its RIP-relative operand is a dword in the same mapped image.
+    let found = unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, 6) };
+    if found != e {
+        return None;
+    }
+    // SAFETY: as above.
+    Some(unsafe { std::ptr::read_unaligned(at as *const u32) })
 }
 
 /// The debugging aids (README): scheduled stack dumps.

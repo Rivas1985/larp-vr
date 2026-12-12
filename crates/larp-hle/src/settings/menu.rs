@@ -75,6 +75,8 @@ enum VrRow {
     DlssNr,
     Vrs,
     RayTracing,
+    RtHistoryFix,
+    RtReflHistory,
     TimeOfDay,
     PerfOverlay,
     Fov,
@@ -102,6 +104,8 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::DlssNr,
     VrRow::Vrs,
     VrRow::RayTracing,
+    VrRow::RtHistoryFix,
+    VrRow::RtReflHistory,
     VrRow::TimeOfDay,
     VrRow::PerfOverlay,
     VrRow::Fov,
@@ -214,6 +218,19 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "GI Only (No Refl / RT Shadows)".into(),
             "Off (All RT Disabled)".into(),
         ],
+        VrRow::RtHistoryFix => vec![
+            "Off (Game Default)".into(),
+            "Reflections Only (Keep GI History)".into(),
+            "Reflections + GI (v0.9.0, Grainy Shadows)".into(),
+        ],
+        VrRow::RtReflHistory => vr::RT_REFL_HISTORY_STEPS
+            .iter()
+            .map(|&n| match n {
+                0 => "Game Default".to_string(),
+                1 => "1 Frame (v0.9.0, No Accumulation)".to_string(),
+                n => format!("{n} Frames"),
+            })
+            .collect(),
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
         VrRow::PerfOverlay => vec!["Off".into(), "Small (Compact In-VR Pill)".into(), "Medium (Full Stats)".into()],
         VrRow::Fov => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
@@ -252,6 +269,11 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
+        VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
+        VrRow::RtReflHistory => vr::RT_REFL_HISTORY_STEPS
+            .iter()
+            .position(|&n| n == vr::rt_refl_history())
+            .unwrap_or(0),
         VrRow::TimeOfDay => (vr::time_of_day_mode() as usize).min(4),
         VrRow::PerfOverlay => larp_gpu::overlay::perf::size() as usize,
         VrRow::Fov => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
@@ -344,6 +366,10 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             vr::set_hfov_clamp_deg(0);
             vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]);
         }
+        VrRow::RtHistoryFix => vr::set_rt_history_fix(idx as u32),
+        VrRow::RtReflHistory => vr::set_rt_refl_history(
+            vr::RT_REFL_HISTORY_STEPS[idx.min(vr::RT_REFL_HISTORY_STEPS.len() - 1)],
+        ),
         VrRow::MotionControls => vr::set_motion_controls(idx != 0),
         VrRow::DpadMod => vr::set_dpad_mod_mode(idx as u32),
         VrRow::Recenter => vr::recenter(),
@@ -380,6 +406,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
         VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial eye-tracked foveated shading rate on color passes."),
+        VrRow::RtHistoryFix => ("RT Stereo History Fix", "Restart to apply. Only in True Stereo (AER / Synced). Cuts cross-eye RT ghosting by shortening the title's RT denoiser histories. 'Reflections + GI' also resets GI history every frame (grainy shadows)."),
+        VrRow::RtReflHistory => ("RT Reflection History", "Restart to apply. Frames the RT reflection denoiser accumulates when the fix is on: fewer = less ghosting, more noise. The game's own value is printed in the startup console (dlss lines)."),
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
         VrRow::TimeOfDay => ("Time of Day", "Instantly jumps GTA VI's world clock to Morning, Afternoon, Evening (sunset), or Night."),
         VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV status, and frame times directly inside VR."),
