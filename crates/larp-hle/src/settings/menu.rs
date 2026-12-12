@@ -223,7 +223,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Reflections Only (Keep GI History)".into(),
             "Reflections + GI (v0.9.0, Grainy Shadows)".into(),
         ],
-        VrRow::RtReflHistory => vr::RT_REFL_HISTORY_STEPS
+        VrRow::RtReflHistory => larp_gpu::vr::RT_REFL_HISTORY_STEPS
             .iter()
             .map(|&n| match n {
                 0 => "Game Default".to_string(),
@@ -270,7 +270,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
-        VrRow::RtReflHistory => vr::RT_REFL_HISTORY_STEPS
+        VrRow::RtReflHistory => larp_gpu::vr::RT_REFL_HISTORY_STEPS
             .iter()
             .position(|&n| n == vr::rt_refl_history())
             .unwrap_or(0),
