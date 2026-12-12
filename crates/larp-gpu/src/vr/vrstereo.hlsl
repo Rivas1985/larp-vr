@@ -111,19 +111,33 @@ int2 texel_at(float2 q)
 
 // Reversed-Z (the title default): z = near / d, so k / z = k * d / near.
 // Standard-Z fallback: linearize from [0, 1] using near_z, far_z.
+// Reads the nearest of the 2x2 depth texels around `r` (max in Reversed-Z, min in Standard-Z):
+// the title's depth buffer is TAA-jittered by a fraction of a pixel each frame while upscaled
+// color is unjittered, so a single texel flips foreground/background edges frame-to-frame;
+// nearest-of-2x2 holds silhouette edges rock-steady!
 float texel_disparity(int2 r)
 {
     if ((flags & F_FLAT) != 0u || k <= 0.0)
         return 0.0;
-    float d = dep.Load(int3(r, 0)).x;
+    int2 last = int2((int)rw - 1, (int)rh - 1);
+    int2 r0 = clamp(r, int2(0, 0), last);
+    int2 r1 = clamp(r + int2(1, 0), int2(0, 0), last);
+    int2 r2 = clamp(r + int2(0, 1), int2(0, 0), last);
+    int2 r3 = clamp(r + int2(1, 1), int2(0, 0), last);
+    float d0 = dep.Load(int3(r0, 0)).x;
+    float d1 = dep.Load(int3(r1, 0)).x;
+    float d2 = dep.Load(int3(r2, 0)).x;
+    float d3 = dep.Load(int3(r3, 0)).x;
     if ((flags & F_DEPTH_INVERTED) != 0u)
     {
+        float d = max(max(d0, d1), max(d2, d3));
         if (d <= 1e-7)
             return 0.0;
         return min(k * d / max(near_z, 1e-4), cap);
     }
     else
     {
+        float d = min(min(d0, d1), min(d2, d3));
         if (d >= 0.999999)
             return 0.0;
         float denom = max(far_z - d * (far_z - near_z), 1e-4);
@@ -242,11 +256,25 @@ float4 catmull_rom_eye(int e, float2 q)
 
 float4 frame_fine_eye(int e, float2 q, float2 spp)
 {
-    if (max(spp.x, spp.y) > 2.0)
+    // Footprint-aware supersampling (up to 4x4) when multiple source pixels fall inside
+    // one headset eye pixel (wide FOV edges or high resolutions), eliminating shimmer.
+    float m = max(spp.x, spp.y);
+    if (m > 1.25)
     {
-        float2 d = 0.25 * spp;
-        return 0.25 * (frame_at_eye(e, q - d) + frame_at_eye(e, q + float2(d.x, -d.y)) +
-                       frame_at_eye(e, q + float2(-d.x, d.y)) + frame_at_eye(e, q + d));
+        uint n = (uint)clamp(ceil(m), 2.0, 4.0);
+        float4 acc = 0.0;
+        float inv_n = 1.0 / (float)n;
+        [loop]
+        for (uint j = 0; j < n; ++j)
+        {
+            [loop]
+            for (uint i = 0; i < n; ++i)
+            {
+                float2 o = (float2((float)i + 0.5, (float)j + 0.5) * inv_n - 0.5) * spp;
+                acc += frame_at_eye(e, q + o);
+            }
+        }
+        return acc * (inv_n * inv_n);
     }
     if ((flags & F_CATMULL_ROM) != 0u)
         return catmull_rom_eye(e, q);
@@ -420,58 +448,82 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         uint mark = land[land_index(e, lcol, lrow)];
         float landed = ((mark & 0xffff0000u) == tag_hi) ? (float)(mark & 0xffffu) * (1.0 / 128.0) : 0.0;
 
-        // 1. Fixed-point backward disparity iteration (up to 4 steps).
-        float pd = disparity_at(q0);
-        if (pd > 0.0 || conv_px > 0.0)
+        // 1. Halo-free epipolar search along the disparity ray (kagian2/larp-vr method):
+        //    Walk `s = ex + fe * (t - conv_px)` over `[0, cap]` to find the nearest surface whose
+        //    reprojection lands on `ex`, while ALSO tracking the first point that lands short of
+        //    `ex` (`behind`) — the background surface right behind any disoccluded gap!
+        const int STEPS = 20;
+        const float step_px = max(cap, 1.0) / (float)STEPS;
+        const float near_enough = step_px * 0.5 + 0.5;
+        float best_d = -1.0;
+        float best_m = ex;
+        bool behind_seen = false;
+        float behind_m = ex;
+        float behind_d = 0.0;
+        [loop]
+        for (int ks = 0; ks <= STEPS; ++ks)
         {
-            float pm = ex, pdm = pd, dm = pd;
-            for (int i = 0; i < 4; ++i)
+            float t_d = step_px * (float)ks;
+            float sm = ex + fe * (t_d - conv_px);
+            float sd = disparity_at(q0 + (sm - ex) * dv);
+            if (abs(sd - t_d) <= near_enough && sd > best_d)
             {
-                if (i >= 2 && abs(dm - pdm) <= 0.5)
-                    break;
-                pm = mm;
-                pdm = dm;
-                mm = ex + fe * (dm - conv_px);
-                dm = disparity_at(q0 + (mm - ex) * dv);
+                best_d = sd;
+                best_m = sm;
             }
-            if (abs(dm - pdm) <= 0.5)
+            if (!behind_seen && sd < t_d - near_enough)
             {
-                shown = dm;
-            }
-            else
-            {
-                // 2. Depth discontinuity: check farther surface or bisect edge.
-                float far_d = min(dm, pdm);
-                float cut = 0.5 * (far_d + max(dm, pdm));
-                float pf = ex + fe * (far_d - conv_px);
-                shown = far_d;
-                if (abs(disparity_at(q0 + (pf - ex) * dv) - far_d) <= 0.5)
-                {
-                    mm = pf;
-                }
-                else
-                {
-                    float a = (dm < pdm) ? mm : pm;
-                    float b = (dm < pdm) ? pm : mm;
-                    [unroll]
-                    for (int j = 0; j < 6; ++j)
-                    {
-                        float c = 0.5 * (a + b);
-                        if (disparity_at(q0 + (c - ex) * dv) > cut)
-                            b = c;
-                        else
-                            a = c;
-                    }
-                    mm = a;
-                    hole = (a > b) ? 1.0 : -1.0;
-                    hole_cut = cut;
-                    hole_far_d = far_d;
-                    hole_d = abs(pf - a);
-                }
+                behind_seen = true;
+                // Step 1.5 px further into the background, away from the near edge's AA fringe.
+                behind_m = sm + fe * 1.5;
+                behind_d = sd;
             }
         }
-        // 3. Foreground occlusion check from phase 0's splat marks.
-        if (landed > shown)
+        if (best_d >= 0.0)
+        {
+            // Sub-pixel fixed-point refinement so smooth slopes (ground/roads) never stair-step.
+            // Clamped within `step_px + 1.0` so it never jumps across a foreground edge.
+            float s = best_m;
+            [unroll]
+            for (int ri = 0; ri < 3; ++ri)
+            {
+                float sd = disparity_at(q0 + (s - ex) * dv);
+                float next_m = ex + fe * (sd - conv_px);
+                if (abs(next_m - best_m) > step_px + 1.0)
+                    break;
+                s = next_m;
+                best_d = sd;
+            }
+            mm = s;
+            shown = best_d;
+        }
+        else if (behind_seen)
+        {
+            // Disoccluded gap: stretch the clean background surface behind the gap
+            // (never a copy of the near foreground edge, eliminating halos around people!).
+            mm = behind_m;
+            shown = behind_d;
+            hole = (fe >= 0.0) ? 1.0 : -1.0;
+            hole_far_d = behind_d;
+            hole_cut = behind_d + 1.5;
+            hole_d = 0.0;
+        }
+        else
+        {
+            // Smooth fallback fixed-point iteration when no hit/gap was bracketed.
+            float s = ex;
+            float sd = disparity_at(q0);
+            [unroll]
+            for (int fi = 0; fi < 4; ++fi)
+            {
+                s = ex + fe * (sd - conv_px);
+                sd = disparity_at(q0 + (s - ex) * dv);
+            }
+            mm = s;
+            shown = sd;
+        }
+        // 2. Foreground occlusion check from phase 0's splat marks (keeps thin foreground edges crisp).
+        if (landed > shown + 0.5)
         {
             float pl = ex + fe * (landed - conv_px);
             if (abs(disparity_at(q0 + (pl - ex) * dv) - landed) <= 2.0)
