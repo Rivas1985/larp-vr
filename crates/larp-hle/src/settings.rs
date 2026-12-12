@@ -861,7 +861,16 @@ unsafe fn settle_output(
                 read(block, height_at, Kind::U32) as u32,
             );
             let (w, h) = run.size;
-            if w != 0 && h != 0 && !larp_game::settings::title_lists(w, h) && !patched() {
+            // PCVR: the HMD presets (1.08:1, 4:3, square) are not in the title's list, and
+            // the frame resets build their targets at the block's size as it is (as up to
+            // v0.8.0). Falling back here would drop 2688x2496 to 2560x1440 (about half the
+            // pixels, and the wrong aspect), so VR keeps the size it asked for.
+            if w != 0
+                && h != 0
+                && !larp_gpu::vr::active()
+                && !larp_game::settings::title_lists(w, h)
+                && !patched()
+            {
                 let (lw, lh) = listed_within(w, h);
                 println!(
                     "ui layout      output {w}x{h} is not one of the title's sizes and no any-resolution patches are in (see the uw: lines): {lw}x{lh}"

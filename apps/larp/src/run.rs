@@ -456,15 +456,12 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if setting.eq_ignore_ascii_case("reflections") {
         ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
-    } else if setting.eq_ignore_ascii_case("histories")
-        || (setting.is_empty() && larp_gpu::vr::active())
-    {
-        // In PCVR (Synced Sequential / AER), alternating Left/Right eye cameras 63 mm apart
-        // pollutes GTA VI's single-history RT Reflection & RTGI temporal denoisers (causing
-        // indoor shadow jumping and silhouette edge ghosting). Patching `denoiser_histories`
-        // alone keeps spatial filters intact while letting per-eye DLSS-SR/FG handle temporal
-        // stability cleanly per eye!
-        ("VR stereo (denoiser_histories)", &[build.denoiser_histories])
+    } else if setting.eq_ignore_ascii_case("histories") {
+        // Opt-in only (`LARP_TITLE_DENOISERS=histories`). v0.9.0 applied this by default in
+        // VR, but it forces a camera cut on the RT reflection and GI denoisers every frame:
+        // with no temporal accumulation, RT GI/shadows come out as raw low-sample noise
+        // (grainy, flickering shadows). The default is back to the v0.8.0 behaviour.
+        ("LARP_TITLE_DENOISERS=histories", &[build.denoiser_histories])
     } else {
         ("", &[])
     };

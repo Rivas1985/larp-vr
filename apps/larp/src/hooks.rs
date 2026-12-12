@@ -389,7 +389,8 @@ fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
 /// first settings apply settles (`larp_hle::settings` `ui_layout`: the
 /// listed size inside it otherwise), so its budget waits for that.
 fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
+    // PCVR: the HMD sizes are the run's as asked (no fallback in `settle_output`).
+    output.filter(|&(w, h)| larp_gpu::vr::active() || larp_game::settings::title_lists(w, h))
 }
 
 /// The budget for a `w` x `h` output (`None` before the size is known).
@@ -405,6 +406,9 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
     // (title+0x247AF2B).
     let ui_plane = if (w, h) == (3840, 2160) {
         0
+    } else if larp_gpu::vr::active() {
+        // PCVR runs without larp-ultrawide's patches: the UI plane stays 3840x2160 (v0.8.0).
+        2 * surface(3840, 2160)
     } else {
         let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
         2 * surface(ui_w, ui_h)
