@@ -1773,7 +1773,27 @@ pub(crate) fn present(
     // `N * display_period` of the headset's live refresh BEFORE locking `PRESENTING`, so
     // `pacer()` can flip the generated frames on the refresh grid with no pulldown judder.
     static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
-    if let Some(lock_period) = crate::vr::fps_lock_period() {
+    // Without frame generation the headset shows the title's frames as they come, so lock them
+    // to the headset's own frames (xrWaitFrame) instead of a timer: a timer at the same rate
+    // drifts against the headset, showing some frames twice and skipping others, which judders
+    // and makes a runtime spacewarp (VD SSW) wobble. With frame generation the timer stays (the
+    // generator's pacer spreads its frames on the refresh grid itself).
+    static LAST_HEADSET_SEQ: AtomicU64 = AtomicU64::new(0);
+    let fg_on = target.1 > 0 || generated_each() > 0;
+    let synced = if fg_on { None } else { crate::vr::fps_lock_headset_frames() };
+    if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
+        let last = LAST_HEADSET_SEQ.load(Relaxed);
+        let now_seq = crate::vr::headset_frame_seq();
+        // Late (or first) frames resync instead of hurrying to catch up.
+        let reached = if last == 0 || now_seq >= last + frames {
+            now_seq
+        } else {
+            crate::vr::wait_headset_frames(last, frames, lock_period * 2)
+        };
+        LAST_HEADSET_SEQ.store(reached, Relaxed);
+        *LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    } else if let Some(lock_period) = crate::vr::fps_lock_period() {
+        LAST_HEADSET_SEQ.store(0, Relaxed);
         // Every mode locks the title's own frames (each present). In True Stereo (Synced /
         // AER) one present is one eye, so a stereo pair takes two locked frames: pairing at
         // the locked rate per eye would need twice the title's 60 fps cap (90 at 90 Hz).
