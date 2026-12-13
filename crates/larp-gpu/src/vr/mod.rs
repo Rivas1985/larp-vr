@@ -3275,7 +3275,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let b = frame.views[1].pose.position;
                 let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
                 let inv = q_conj(q_norm(atw_render_q));
-                let local = |p: XrVector3f| q_rotate(inv, [p.x - mid[0], p.y - mid[1], p.z - mid[2]]);
+                // Snapped to 3 mm so a still hand keeps the warp's cached eye images (a moving
+                // hand re-warps each refresh, which costs one full CS_Warp per refresh).
+                let local = |p: XrVector3f| {
+                    let v = q_rotate(inv, [p.x - mid[0], p.y - mid[1], p.z - mid[2]]);
+                    v.map(|c| (c / 0.003).round() * 0.003)
+                };
                 if cs.right_pos_valid {
                     let c = local(cs.right_pos);
                     let fwd = if cs.right_aim_valid {
