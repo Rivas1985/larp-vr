@@ -1,38 +1,46 @@
-# LarpCity VR (`larp-vr`) — Standalone PCVR Mod for GTA VI on PC
+# LarpCity VR 0.9.2 — Standalone PCVR Mod (community fork of `larp-vr`)
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, built on **[VODKA (`skuza-oss/vodka`) v0.7.0](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)**, forked from **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** v0.9.1 and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
-> **No original game files are included.** Supply your own Xbox Series GTA VI dump (`game_scarlett_master.exe` + dump assets). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
+This fork keeps everything from larp-vr v0.9.1 and moves it onto VODKA v0.7.0. It also fixes two v0.9.0 regressions (halved VR resolution and grainy, flickering RT shadows) and adds F10 options to tune the RT denoiser history in True Stereo.
+
+> **No game files are included.** Supply your own game files (`Game` folder). Everything else — `larp.exe`, DirectX 12 Agility SDK, the NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is in the standalone release zip.
 
 ---
 
-## Quick Start (Standalone — Only the GTA VI Dump Needed)
+## Quick Start
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.0-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
-   - No separate LarpCity/VODKA install is required.
-   - No manual DLSS DLL downloads are required — all DLSS / DLSS-FG / DLSS-RR / DLSS-NR files are pre-bundled.
-3. Double-click **`Launch-VR.cmd`** (or drag and drop your GTA VI `Game` folder onto it).
-   - On first run, paste the path to your `Game` folder (or `game_scarlett_master.exe`). It is saved automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` so future launches are 1-click.
+2. Download **`larp-vr-v0.9.2-standalone-win64.zip`** from the [Releases](https://github.com/Rivas1985/larp-vr/releases) page and extract it to any writable folder.
+3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it). The path is saved for 1-click launches afterwards.
+4. **Updating from an older larp-vr / VODKA folder?** Replace `larp.exe` **and** the whole `shader-replace` folder (VODKA v0.7.0 changed many shaders). The first launch recompiles shaders and takes a while.
 
-*(For flat-screen play without VR, launch `larp.exe` directly without `LARP_VR=1`.)*
+*(For flat-screen play, launch `larp.exe` directly without `LARP_VR=1`.)*
 
 ---
 
-## Key Features
+## What changed from larp-vr v0.9.0 to LarpCity VR 0.9.2
 
-- **Updated to VODKA v0.5.5** — Major CPU/GPU performance, VRAM stability, water halo/red smoke/RR moire fixes, warm pipeline manifest, and DX12 pipeline upgrades.
-- **True Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — **Synced Sequential**, **Alternating Eye (AER)**, **Depth 3D**, and **Virtual Screen** modes with automatic live OpenXR headset IPD and a streamlined single `FOV` slider (auto 1:1 horizontal FOV).
-- **Eye-Tracked Foveated Rendering**:
-  - **CheekyFoveated DLSS** (including DLAA fovea + Preset M) — runs DLSS strictly on the eye-tracked foveal subrect.
-  - **Color-Safe Variable Rate Shading (VRS)** — skips integer Visibility Buffers and motion vectors so there are no shifting peripheral triangles.
-  - **Post-Tonemap DLSS 5 Neural Rendering (DLSS-NR)** — runs on the display-referred, HUDless sRGB buffer for accurate colors, eye-tracked foveation, and sharp untouched UI.
-- **Smooth VR DLSS Frame Generation & Half-Refresh Lock** — Per-eye GPU-fence-anchored pacing, per-eye reprojected motion vectors in Synced Sequential Stereo, and OXFR-style **FG Half-Refresh Lock** synced to your headset's live OpenXR display period (`36→72` / `45→90` / `60→120`) for zero 3:2 pulldown judder.
-- **VR Clean Ray Tracing & Anti-Ghosting** — Automatically applies GTA VI's `denoiser_histories` patches in VR to stop cross-eye RTGI/reflection ghosting, adds **`VR Clean (RT GI + Refl, Raster Shadows)`** (full RT GI & water reflections with non-jumping raster shadows), and uses a 0-triangle empty TLAS for clean **`RT Off`** with zero frozen lighting ghosts.
-- **Per-Eye DLSS-SR & Pass-1 Stereo RT Reuse** — Independent per-eye DLSS-SR temporal histories with motion-vector reprojection in Synced Sequential Stereo, plus Pass-1 RT GI/shadow/reflection reuse to stop stereo shadow jumping and boost Full RT performance.
-- **OpenXR Controller Haptics & Configurable D-Pad Modifier** — Full stereo rumble forwarding to VR controllers (`F10 → VR → D-Pad Modifier` chooses between `Thumbrest`, `A + B Touch`, or `Both`).
-- **HMD-Matched 1.08:1 Resolutions & Console Profile Toggle** — Dedicated 1.08:1 headset aspect-ratio ladder (default `2688×2496`), adaptive One-Euro micro-jitter smoothing, and `Xbox Series X / Series S` profile toggle.
-- **VR Performance Overlay (`F9`) & Time of Day Toggle** — Translucent centered VR performance HUD (with accurate Frame Gen FPS), Morning/Afternoon/Evening/Night quick toggle, and persistent `F10 → VR` settings.
+### Base
+- **VODKA v0.5.5 → v0.7.0.** Brings in upstream VODKA v0.6.x and v0.7.0: Radeon support, background saves, camera controls, a responsive startup input, aligned DLSS reflection tiles, Series S DLAA, an updated mip bias, the latewarp/Streamline DLSS search folders, SR prewarm alongside Ray Reconstruction, and the F9 overlay panel-scale slider.
+- **All larp-vr v0.9.1 VR fixes included:**
+  - All 8 `ScreenProbes_TraceRays` RTGI shaders are reused on Pass 1, which stops stereo GI shadows from jumping.
+  - In VR Clean, an empty TLAS is bound for all 35 RT shadow shaders, including the temporal 1/2 to 1/8 RPP and Series S variants.
+  - The texture detail from `settings.ini` / F10 is now respected.
+- The larp-vr VR features carry over onto the new VODKA code: per-eye DLSS-SR, CheekyFoveated DLSS, the ~15.8 MP VR render cap, >4K VR backbuffer budgets, the VR controller pad and chord filter, the painted VR HUD / F9 overlay, and the F10 VR page.
+
+### Fixes
+- **VR resolution was halved in v0.9.0.** The headset output size from v0.8.0 is back:
+  - the settings fallback no longer shrinks the output in VR;
+  - the backbuffer budget accepts VR sizes, with a 3840×2160 UI plane;
+  - custom VR resolutions are no longer treated as "unlisted".
+- **Grainy, flickering RT shadows in v0.9.0.** The title's `denoiser_histories` patch is no longer forced in VR. The GI temporal denoiser stays intact by default. The full v0.9.0 patch set is still available with `LARP_TITLE_DENOISERS=histories`.
+
+### New F10 → VR options (restart to apply; True Stereo AER / Synced only)
+- **RT Stereo History Fix** — `Off` / `Reflections Only` (default) / `Reflections + GI`. `Reflections + GI` is the v0.9.0 behaviour and gives grainy shadows.
+- **RT Reflection History** — how many frames the RT reflection denoiser accumulates: `Game Default` / `1` / `2` / `3` / `4` (default) / `6` / `8`. Fewer frames give less cross-eye ghosting and more noise. The game's own value is printed in the startup console.
+
+Depth 3D and Mono keep the title's denoiser histories untouched.
 
 ---
 
@@ -62,19 +70,38 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 
 ---
 
-## Building & Packaging from Source
+## Building from Source
 
-Requires Rust (`rust-toolchain.toml`), Visual Studio Build Tools, and Windows SDK (`dxc.exe`).
+Requires Rust (`rust-toolchain.toml`), Visual Studio Build Tools (C++ workload), and the Windows SDK (`dxc.exe`).
 
 ```powershell
 cargo build --release -p larp
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.0
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.2
 ```
 
-See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scripts.
+The build produces `target\release\larp.exe` and `target\shader-replace`. See [VR-README.md](VR-README.md) for logs, settings, and drop-in update scripts.
+
+The source is GPL-3.0, as are all the projects it is built on.
 
 ---
 
-## Credits
-- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
-- **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline.
+## Credits & Thanks
+
+This project exists thanks to the work of everyone in this lineage and to the people who fork, test, and share fixes for it.
+
+- **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the original standalone PCVR mod this fork is based on: OpenXR + D3D12 stereo, foveated DLSS, VR controllers, and the F10 VR menu.
+- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** by skuza — the high-performance D3D12 Xbox Series → PC compatibility layer and launcher (v0.7.0 here).
+- **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** — the original GPL-3.0 compatibility layer, and the community behind its more than one thousand forks.
+- **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** by thenayr — the depth-based stereo warp architecture and VR design baseline. Thanks also to its forks: [zcoppola/vivr](https://github.com/zcoppola/vivr), [ytc44/vivr](https://github.com/ytc44/vivr), [shehbajdhillon/vivr](https://github.com/shehbajdhillon/vivr), [alxxqzz/vivr](https://github.com/alxxqzz/vivr), [Gaijin81/vivr](https://github.com/Gaijin81/vivr), [esp1esp1/vivr](https://github.com/esp1esp1/vivr), [mattymattmattmatt/VRVI](https://github.com/mattymattmattmatt/VRVI), [mtp-24/vivr](https://github.com/mtp-24/vivr), and [Joehoehoepi/vivr](https://github.com/Joehoehoepi/vivr).
+- Everyone who contributed upstream pull requests, translations, and bug reports to these projects.
+
+---
+
+## Em português
+
+**LarpCity VR 0.9.2** é um fork do larp-vr v0.9.1 levado para o VODKA v0.7.0. Ele corrige dois problemas da v0.9.0:
+
+- a resolução do VR caía pela metade;
+- as sombras do ray tracing ficavam granuladas e piscando.
+
+Também adiciona ao menu **F10 → VR** as opções **RT Stereo History Fix** e **RT Reflection History** (1, 2, 3, 4, 6 ou 8 quadros). Para atualizar uma pasta antiga, troque o `larp.exe` **e** a pasta `shader-replace` inteira.
