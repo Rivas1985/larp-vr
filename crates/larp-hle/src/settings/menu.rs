@@ -266,7 +266,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
                 None => "auto from headset Hz".to_owned(),
             };
             vec![
-                if larp_gpu::vr::afw_fg_selected() { "Auto (1/2 with DLSS FG)".into() } else { "Off (Uncapped)".into() },
+                "Off (Uncapped)".into(),
                 format!("1/2 Refresh ({})", at(2.0)),
                 format!("1/3 Refresh ({})", at(3.0)),
             ]
