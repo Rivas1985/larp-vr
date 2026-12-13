@@ -2446,6 +2446,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut filt_cam_ms: u64 = 0;
     let mut last_atw_target_ms: u64 = 0;
     let mut last_warp_copy_val: u64 = 0;
+    let mut period_window: std::collections::VecDeque<u64> = std::collections::VecDeque::with_capacity(160);
+    let mut ssw_period_noted = false;
     // Submission pacing over the last 300 submits: the same game frame shown again (repeat) or
     // game frames never shown (skipped). Steady at 1/2 refresh: half the submits repeat, none
     // skipped; drift between the game's clock and the headset's shows as uneven runs of both.
@@ -2631,15 +2633,32 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             hold_pos = head_pos;
         }
         if frame.predicted_display_period > 0 {
-            let ns = (frame.predicted_display_period as u64).clamp(5_000_000, 25_000_000);
+            // Under SSW, Virtual Desktop alternates the reported period between the display's
+            // (13.89 ms at 72 Hz) and the app's halved one (27.78 ms, which the old 25 ms clamp
+            // showed as "40 Hz"). The FPS lock needs the display refresh: the shortest period
+            // reported over the last ~2 s.
+            let raw = (frame.predicted_display_period as u64).clamp(5_000_000, 60_000_000);
+            period_window.push_back(raw);
+            while period_window.len() > 144 {
+                period_window.pop_front();
+            }
+            let ns = period_window.iter().copied().min().unwrap_or(raw).min(25_000_000);
             let was = DISPLAY_PERIOD_NS.swap(ns, Ordering::Relaxed);
-            // A runtime's spacewarp (VD SSW, ASW) may halve the app's rate: log what it reports.
             if was == 0 || (was as i64 - ns as i64).unsigned_abs() > 200_000 {
                 vr_log(&format!(
-                    "vr: headset frame period {:.2} ms ({:.1} Hz), FPS lock {}",
+                    "vr: headset refresh {:.2} ms ({:.1} Hz), FPS lock {} (runtime reported {:.2} ms)",
                     ns as f64 * 1e-6,
                     1e9 / ns as f64,
-                    match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" }
+                    match fps_lock_mode() { 1 => "1/2", 2 => "1/3", _ => "off" },
+                    raw as f64 * 1e-6
+                ));
+            }
+            if raw > ns + ns / 2 && !ssw_period_noted {
+                ssw_period_noted = true;
+                vr_log(&format!(
+                    "vr: runtime also reports a {:.2} ms period (spacewarp halving the app rate?); the lock keeps the {:.1} Hz refresh",
+                    raw as f64 * 1e-6,
+                    1e9 / ns as f64
                 ));
             }
         }
