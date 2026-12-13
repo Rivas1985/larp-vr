@@ -1822,7 +1822,8 @@ impl State {
         let typed = self.taps.poll(typed, retain_taps, now);
         let combined = with_keys(pad, &typed);
         if larp_gpu::vr::active() {
-            let rs_active = combined.right_x.abs() > 0.12 || combined.right_y.abs() > 0.12;
+            // Above a VR thumbstick's resting wobble, so a thumb on the stick never counts as a turn.
+            let rs_active = combined.right_x.abs() > 0.25 || combined.right_y.abs() > 0.25;
             let aiming = combined.left_trigger > 0.15 || combined.right_trigger > 0.15;
             larp_gpu::vr::set_gamepad_right_stick_active(rs_active);
             larp_gpu::vr::set_gamepad_aiming(aiming);
@@ -2613,7 +2614,7 @@ mod host {
         if vr.a {
             buttons |= A;
         }
-        if vr.b || larp_gpu::vr::punch_active() {
+        if vr.b {
             buttons |= B;
         }
         // Right Thumbrest touch (or Index/WMR right touchpad touch) acts as the VR D-Pad & Menu modifier:

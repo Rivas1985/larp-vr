@@ -227,14 +227,15 @@ pub fn set_aim_reticle(pos: Option<(f32, f32)>) {
             AIM_RETICLE_TX_1E6.store((tx * 1e6).round().clamp(-3_000_000.0, 3_000_000.0) as i32, Ordering::Relaxed);
             AIM_RETICLE_TY_1E6.store((ty * 1e6).round().clamp(-3_000_000.0, 3_000_000.0) as i32, Ordering::Relaxed);
             AIM_RETICLE_ACTIVE.store(true, Ordering::Release);
+            AIM_RETICLE_SEQ.fetch_add(1, Ordering::Release);
         }
         _ => {
             AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
         }
     }
 }
-/// Timestamp (`elapsed_ms`) until which a motion-detected fist punch holds `B` (melee).
-static PUNCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Bumped on every game aim sample (`set_aim_reticle`), so motion aim corrects once per sample.
+static AIM_RETICLE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Latest OpenXR head orientation quaternion (published every VR tick so `vrcam::propagate_cam_frame_hook`
 /// can stamp each rendered game frame with its exact bit-exact render pose in `CAM_POSE_RING`!).
@@ -1150,13 +1151,6 @@ pub fn view_decouple_state() -> Option<(f32, f32)> {
         VIEW_DECOUPLE_YAW_URAD.load(Ordering::Relaxed) as f32 * 1e-6,
         VIEW_DECOUPLE_PITCH_URAD.load(Ordering::Relaxed) as f32 * 1e-6,
     ))
-}
-pub fn punch_active() -> bool {
-    if !active() || !motion_controls() {
-        return false;
-    }
-    let until = PUNCH_UNTIL_MS.load(Ordering::Relaxed);
-    until != 0 && elapsed_ms() < until
 }
 pub fn recenter() {
     RECENTER_REQ.store(true, Ordering::Release);
@@ -2314,13 +2308,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut ref_pos: Option<[f32; 3]> = None;
     let mut hold_pos: [f32; 3] = [0.0; 3];
     let mut last_ypr: Option<(f32, f32)> = None;
-    let mut last_aim_ypr: Option<(f32, f32)> = None;
-    let mut last_aim_hand_local: Option<[f32; 3]> = None;
     let mut aim_anchor_head_yp: Option<(f32, f32)> = None;
     let mut was_head_on = false;
-    let mut prev_left_hand: Option<(u64, XrVector3f)> = None;
-    let mut prev_right_hand: Option<(u64, XrVector3f)> = None;
-    let mut last_punch_ms: u64 = 0;
+    // Motion aim: when LT went down (`elapsed_ms`), and the last game aim sample used.
+    let mut aim_start_ms: Option<u64> = None;
+    let mut last_reticle_seq: u32 = 0;
+    // Right stick turn, latched with hysteresis so a thumb resting on a VR stick never flickers it
+    // (a flicker lets the first-person anchor absorb the body catch-up: the view drifts in yaw).
+    let mut stick_latched = false;
     let mut last_game_pitch: Option<f32> = None;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
     let mut smooth_asw_vel: [f32; 3] = [0.0; 3];
@@ -2479,7 +2474,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 overlay_ref_quat = Some(head_q);
             }
             last_ypr = None;
-            last_aim_ypr = None;
+            aim_start_ms = None;
             aim_anchor_head_yp = None;
             GUN_AIM_DECOUPLED.store(false, Ordering::Release);
             VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
@@ -2568,8 +2563,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         };
         let rel_q = q_norm(q_mul(q_conj(active_ref), cam_head_q));
         let (yaw, pitch, roll) = quat_to_ypr(rel_q);
-        let right_stick_active = GAMEPAD_RIGHT_STICK_ACTIVE.load(Ordering::Relaxed)
-            || (cs.active && (cs.right_x.abs() > 0.08 || cs.right_y.abs() > 0.08));
+        let vr_stick = if cs.active { cs.right_x.abs().max(cs.right_y.abs()) } else { 0.0 };
+        stick_latched = if stick_latched { vr_stick > 0.15 } else { vr_stick > 0.30 };
+        let right_stick_active = GAMEPAD_RIGHT_STICK_ACTIVE.load(Ordering::Relaxed) || stick_latched;
         *HEAD_DRIVE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = HeadDriveState {
             head_q: [cam_head_q.x, cam_head_q.y, cam_head_q.z, cam_head_q.w],
             yaw,
@@ -2590,10 +2586,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
             let gain = head_gain();
             let in_veh = in_vehicle();
-            let gun_aiming = !in_veh
-                && motion_controls()
-                && cs.right_aim_valid
-                && (cs.left_trigger > 0.15 || cs.right_trigger > 0.15);
+            // Motion aim only while LT (left trigger) is held.
+            let gun_aiming = !in_veh && motion_controls() && cs.right_aim_valid && cs.left_trigger > 0.15;
             let mut dy_head = 0.0f32;
             let mut dp_head = 0.0f32;
             if let Some((ly, lp)) = last_ypr {
@@ -2624,41 +2618,55 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // - Drawn camera in `PropagateFromCamFrame` is locked to its entry anchor rotated
                 //   ONLY by `(yaw - anchor_y, pitch - anchor_p)` so aiming the gun NEVER moves your head,
                 //   while `vrstereo.hlsl` draws a 3D holographic reticle at the exact bullet ray!
-                let (ay, ap, _) = quat_to_ypr(q_norm(cs.right_aim_quat));
+                // Closed loop on the game's own aim: ~0.1 s after LT goes down, and on every new
+                // game aim sample after that, turn the game's aim by part of the angle between
+                // where it points (the reticle, in the drawn head view) and where the controller
+                // points (its aim ray, seen from the eyes at 12 m). The gun ends up where the hand
+                // points instead of starting at the centre of the view.
+                let started = *aim_start_ms.get_or_insert(now_ms);
                 let mut d_aim_y = 0.0f32;
                 let mut d_aim_p = 0.0f32;
-                if let Some((lay, lap)) = last_aim_ypr {
-                    let day = wrap_pi(ay - lay);
-                    let dap = ap - lap;
-                    if day.abs() > 0.0005 || dap.abs() > 0.0005 {
-                        d_aim_y = day;
-                        d_aim_p = dap;
-                    }
-                }
-                last_aim_ypr = Some((ay, ap));
-                // 6DoF hand-position parallax: moving the right controller physically left/right/up/down
-                // shifts the weapon aim naturally (as if sweeping the muzzle in 3D space at ~1.6 m leverage).
-                if cs.right_pos_valid && frame.position_valid {
-                    let rel_room = [
-                        cs.right_pos.x - head_pos[0],
-                        cs.right_pos.y - head_pos[1],
-                        cs.right_pos.z - head_pos[2],
+                let seq = AIM_RETICLE_SEQ.load(Ordering::Acquire);
+                if now_ms.saturating_sub(started) >= 100
+                    && seq != last_reticle_seq
+                    && AIM_RETICLE_ACTIVE.load(Ordering::Acquire)
+                {
+                    last_reticle_seq = seq;
+                    let (_, _, cam_roll) = quat_to_ypr(cam_head_q);
+                    let view_q = q_norm(q_mul(cam_head_q, q_from_z_roll(-cam_roll)));
+                    let inv = q_conj(view_q);
+                    let hand = if cs.right_pos_valid && frame.position_valid {
+                        q_rotate(
+                            inv,
+                            [cs.right_pos.x - head_pos[0], cs.right_pos.y - head_pos[1], cs.right_pos.z - head_pos[2]],
+                        )
+                    } else {
+                        [0.0; 3]
+                    };
+                    let dir = q_rotate(inv, q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -1.0]));
+                    const AIM_DIST_M: f32 = 12.0;
+                    let target = [
+                        hand[0] + dir[0] * AIM_DIST_M,
+                        hand[1] + dir[1] * AIM_DIST_M,
+                        hand[2] + dir[2] * AIM_DIST_M,
                     ];
-                    let (_, _, head_roll) = quat_to_ypr(head_q);
-                    let head_nr = q_norm(q_mul(head_q, q_from_z_roll(-head_roll)));
-                    let hand_local = q_rotate(q_conj(head_nr), rel_room);
-                    if let Some(prev_h) = last_aim_hand_local {
-                        let dx = hand_local[0] - prev_h[0]; // +right
-                        let dy = hand_local[1] - prev_h[1]; // +up
-                        if dx.abs() > 0.0008 || dy.abs() > 0.0008 {
-                            const PARALLAX_ARM_M: f32 = 1.6;
-                            d_aim_y += (-dx / PARALLAX_ARM_M).clamp(-0.15, 0.15);
-                            d_aim_p += (dy / PARALLAX_ARM_M).clamp(-0.15, 0.15);
+                    if target[2] < -0.5 {
+                        let want_r = (target[0] / -target[2]).atan();
+                        let want_u = (target[1] / -target[2]).atan();
+                        let have_r = (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6).atan();
+                        let have_u = (AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6).atan();
+                        let err_r = want_r - have_r;
+                        let err_u = want_u - have_u;
+                        // Half the error per game sample: settles in a few frames without overshoot
+                        // (the next sample may still predate this turn).
+                        const AIM_LOOP_GAIN: f32 = 0.5;
+                        if err_r.abs() > 0.0015 {
+                            d_aim_y = (-err_r * AIM_LOOP_GAIN).clamp(-0.25, 0.25);
+                        }
+                        if err_u.abs() > 0.0015 {
+                            d_aim_p = (err_u * AIM_LOOP_GAIN).clamp(-0.25, 0.25);
                         }
                     }
-                    last_aim_hand_local = Some(hand_local);
-                } else {
-                    last_aim_hand_local = None;
                 }
                 let (hy0, hp0) = *aim_anchor_head_yp.get_or_insert((yaw, pitch));
                 let rel_hy = wrap_pi(yaw - hy0).clamp(-1.4, 1.4);
@@ -2673,8 +2681,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // the camera IN PLACE by exact 1:1 head `(yaw, pitch)`, keeping the right stick
                 // free to orbit. When aiming (`tp_aiming`), we fall through to direct aim-aligned
                 // camera tracking so the title's reticle and bullet trajectory match 100%!
-                last_aim_ypr = None;
-                last_aim_hand_local = None;
+                aim_start_ms = None;
                 aim_anchor_head_yp = None;
                 GUN_AIM_DECOUPLED.store(false, Ordering::Release);
                 AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
@@ -2682,8 +2689,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
                 (0.0, 0.0)
             } else if tp_aiming {
-                last_aim_ypr = None;
-                last_aim_hand_local = None;
+                aim_start_ms = None;
                 aim_anchor_head_yp = None;
                 GUN_AIM_DECOUPLED.store(false, Ordering::Release);
                 AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
@@ -2694,8 +2700,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // First-Person VR: `vrcam` locks `camFrame[0..3]` directly to exact 1:1 OpenXR
                 // `(anchor_yaw + hd.yaw, hd.pitch)` (native VR zero-lag turning) and publishes
                 // the closed-loop body-catchup residual to `mousehook` via `set_cam_residual`.
-                last_aim_ypr = None;
-                last_aim_hand_local = None;
+                aim_start_ms = None;
                 aim_anchor_head_yp = None;
                 GUN_AIM_DECOUPLED.store(false, Ordering::Release);
                 AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
@@ -2722,39 +2727,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let dp_u = (dp_add * 1e6).round().clamp(-1_500_000.0, 1_500_000.0) as i32;
                 HEAD_DYAW_URAD.fetch_add(dy_u, Ordering::Relaxed);
                 HEAD_DPITCH_URAD.fetch_add(dp_u, Ordering::Relaxed);
-            }
-            // Motion-controlled fist punching: fast 3D hand swing (> 1.3 m/s) while not aiming a gun triggers melee (B).
-            if motion_controls() && cs.left_trigger <= 0.25 {
-                let mut punched = false;
-                let mut check_hand = |valid: bool, pos: XrVector3f, prev: &mut Option<(u64, XrVector3f)>| {
-                    if valid {
-                        if let Some((pt, pp)) = *prev {
-                            let dt_ms = now_ms.saturating_sub(pt);
-                            if (4..=120).contains(&dt_ms) {
-                                let dt = dt_ms as f32 * 0.001;
-                                let vx = (pos.x - pp.x) / dt;
-                                let vy = (pos.y - pp.y) / dt;
-                                let vz = (pos.z - pp.z) / dt;
-                                let speed = (vx * vx + vy * vy + vz * vz).sqrt();
-                                if speed > 1.3 {
-                                    punched = true;
-                                }
-                            }
-                        }
-                        *prev = Some((now_ms, pos));
-                    } else {
-                        *prev = None;
-                    }
-                };
-                check_hand(cs.left_pos_valid, cs.left_pos, &mut prev_left_hand);
-                check_hand(cs.right_pos_valid, cs.right_pos, &mut prev_right_hand);
-                if punched && now_ms.saturating_sub(last_punch_ms) >= 260 {
-                    last_punch_ms = now_ms;
-                    PUNCH_UNTIL_MS.store(now_ms + 110, Ordering::Relaxed);
-                }
-            } else {
-                prev_left_hand = None;
-                prev_right_hand = None;
             }
             // True in-engine 6DoF head position offset (VIVR 1 cm TAA dead zone) published to `larp-hle::vrcam`.
             if frame.position_valid && six_dof() {
@@ -2793,13 +2765,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             q_to_mat3(q_from_z_roll(roll))
         } else {
             last_ypr = Some((yaw, pitch));
-            last_aim_ypr = None;
+            aim_start_ms = None;
             aim_anchor_head_yp = None;
             GUN_AIM_DECOUPLED.store(false, Ordering::Release);
             VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
             VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
-            prev_left_hand = None;
-            prev_right_hand = None;
             for a in &SIX_DOF_OFFSET_01MM {
                 a.store(0, Ordering::Relaxed);
             }

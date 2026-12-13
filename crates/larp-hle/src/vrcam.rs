@@ -35,6 +35,10 @@ struct FpAnchor {
     recenter_gen: u32,
 }
 static FP_ANCHOR: Mutex<Option<FpAnchor>> = Mutex::new(None);
+/// The drawn view's yaw on the last motion-aim frame. When LT is released the first-person anchor
+/// resumes from it, so the world stays where it was in the headset instead of snapping to the
+/// game camera the gun had turned (each snap left the view a few degrees off the HMD).
+static LAST_DECOUPLED_YAW: Mutex<Option<f32>> = Mutex::new(None);
 /// Latched `(HeadDriveState, six_dof_offset)` from Pass 0 (Left eye) of Synced Sequential Stereo,
 /// reused verbatim on Pass 1 (Right eye, `dt = 0`) so BOTH eyes render from the exact same head
 /// orientation & 6DoF position (matching `atw_render_q = stamped_l` with 0.00 deg error!).
@@ -181,6 +185,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             f[0] = rot_z(right, cy, sy);
             f[1] = rot_z(fwd1, cy, sy);
             f[2] = rot_z(up1, cy, sy);
+            if !is_third_person {
+                *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = Some(f[1][1].atan2(f[1][0]));
+            }
 
             // Project the title's real aim ray into the head view's `(right, up, fwd)` tangent space.
             let dot3 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -203,6 +210,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
             if is_third_person || in_vehicle {
                 *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 larp_gpu::vr::set_cam_residual(0.0, 0.0);
                 // In Third-Person VR (when NOT aiming) OR First-Person inside a vehicle:
                 // rotate the title's camera basis IN PLACE around its own vantage point `f[3]` by exact
@@ -241,11 +249,15 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                             prev.prev_gta_yaw = gta_yaw;
                             prev
                         }
-                        _ => FpAnchor {
-                            anchor_yaw: wrap_pi(gta_yaw - hd.yaw),
-                            prev_gta_yaw: gta_yaw,
-                            recenter_gen: hd.recenter_gen,
-                        },
+                        _ => {
+                            let resume = LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            let drawn_yaw = resume.unwrap_or(gta_yaw);
+                            FpAnchor {
+                                anchor_yaw: wrap_pi(drawn_yaw - hd.yaw),
+                                prev_gta_yaw: gta_yaw,
+                                recenter_gen: hd.recenter_gen,
+                            }
+                        }
                     };
                     *guard = Some(a);
                     wrap_pi(a.anchor_yaw + hd.yaw)
