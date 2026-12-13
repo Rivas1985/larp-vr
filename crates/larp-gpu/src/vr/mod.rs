@@ -548,7 +548,10 @@ pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
     let div = match fps_lock_mode() {
         // A generated midpoint and its real pair need two display slots.
         // Preserve explicit dividers and never write the override to the INI.
-        0 if afw_fg_selected() && crate::dlssfg::afw::running() => 2,
+        // Keyed on the selected mode, not on the interpolator's live state: every FG history
+        // reset (a skipped pair) briefly cleared `running()`, which dropped the cap, let the
+        // title run uncapped, caused more skipped pairs and kept Auto effectively off.
+        0 if afw_fg_selected() && !crate::dlssfg::afw::unavailable() => 2,
         1 => 2,
         2 => 3,
         _ => return None,
@@ -560,7 +563,7 @@ fn lock_label() -> &'static str {
     match fps_lock_mode() {
         1 => "1/2",
         2 => "1/3",
-        _ if afw_fg_selected() && crate::dlssfg::afw::running() => "auto 1/2",
+        _ if afw_fg_selected() && !crate::dlssfg::afw::unavailable() => "auto 1/2",
         _ => "off",
     }
 }

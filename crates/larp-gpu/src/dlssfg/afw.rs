@@ -15,6 +15,12 @@ pub(crate) fn running() -> bool {
     STATE.load(Relaxed) == 1
 }
 
+/// DLSS FG after AFW failed to start for good this session (AFW only from here on).
+/// Unlike `!running()`, this does not flicker on the brief history resets between pairs.
+pub(crate) fn unavailable() -> bool {
+    STATE.load(Relaxed) == 2
+}
+
 pub(crate) struct Pair<'a> {
     pub color: [&'a ID3D12Resource; 2],
     pub depth: [&'a ID3D12Resource; 2],
