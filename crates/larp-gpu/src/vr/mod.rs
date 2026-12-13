@@ -546,12 +546,9 @@ pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
         return None;
     }
     let div = match fps_lock_mode() {
-        // A generated midpoint and its real pair need two display slots.
-        // Preserve explicit dividers and never write the override to the INI.
-        // Keyed on the selected mode, not on the interpolator's live state: every FG history
-        // reset (a skipped pair) briefly cleared `running()`, which dropped the cap, let the
-        // title run uncapped, caused more skipped pairs and kept Auto effectively off.
-        0 if afw_fg_selected() && !crate::dlssfg::afw::unavailable() => 2,
+        // No Auto: 1/2 (default) is right for every 2x mode, SSW and AER + PureDark AFW + DLSS FG.
+        // The title runs on its own clock, not on our xrWaitFrame, so a runtime's spacewarp
+        // throttle never reaches it; only this lock paces it.
         1 => 2,
         2 => 3,
         _ => return None,
@@ -563,7 +560,6 @@ fn lock_label() -> &'static str {
     match fps_lock_mode() {
         1 => "1/2",
         2 => "1/3",
-        _ if afw_fg_selected() && !crate::dlssfg::afw::unavailable() => "auto 1/2",
         _ => "off",
     }
 }
