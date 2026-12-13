@@ -67,6 +67,13 @@ cbuffer PC : register(b0)
     float clamp_tw;    // 52: horizontal half-FOV clamp tangent (<= tw)
     float clamp_th;    // 53: vertical half-FOV clamp tangent (<= th)
     float ui_scale;    // 54: HUD/UI scale toward FOV center (0.45..1.0; <1 pulls HUD into VR sweet spot)
+    float aim_shift;   // 55: aiming eye split (+0.5 right eye on the game camera, -0.5 left, 0 symmetric)
+    uint hand_r0;      // 56: right hand centre x | y (packed halves, head frame metres)
+    uint hand_r1;      // 57: right hand centre z | pointer tip x
+    uint hand_r2;      // 58: pointer tip y | tip z
+    uint hand_l0;      // 59: left hand centre x | y
+    uint hand_l1;      // 60: left hand centre z | 0
+    float eye_half;    // 61: half the eye separation (metres)
 };
 
 static const uint F_HDR            = 1u << 0;
@@ -80,6 +87,19 @@ static const uint F_OUT_LINEAR     = 1u << 7;
 static const uint F_AER            = 1u << 8;
 static const uint F_RETICLE        = 1u << 9;
 static const uint F_HIDE_UI_CENTER = 1u << 10;
+static const uint F_HANDS          = 1u << 11;
+
+// Each eye's share of the disparity: +-0.5 normally; the aiming eye (VIVR) moves the split so one
+// eye gets 0 (the game's own camera, sights aligned) and the other the whole parallax.
+float eye_fac(int e)
+{
+    return (e == 0 ? 0.5 : -0.5) + aim_shift;
+}
+
+float2 unpack_h2(uint v)
+{
+    return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16));
+}
 
 Texture2D<float4> src      : register(t0);
 Texture2D<float>  dep      : register(t1);
@@ -338,7 +358,7 @@ void CS_Splat(uint3 tid : SV_DispatchThreadID)
     [unroll]
     for (int e = 0; e < 2; ++e)
     {
-        float2 sh = (e == 0 ? 0.5 : -0.5) * (d - conv_px) * bl;
+        float2 sh = eye_fac(e) * (d - conv_px) * bl;
         if (texel_disparity(texel_at((f0 + f1) * 0.5 + sh)) >= d - 0.5)
             continue;
         float2 a = (f0 + sh) * s2c;
@@ -423,7 +443,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float e2s = (float)src_w / (float)eye_w;
     float s2e = (float)eye_w / (float)src_w;
     float sy2e = (float)eye_h / (float)src_h;
-    float fe = (e == 0 ? -0.5 : 0.5);
+    float fe = -eye_fac(e);
 
     float2 f = (t / float2(tw, th) + 1.0) * 0.5 * float2((float)src_w, (float)src_h);
     float ex = f.x * s2e;
@@ -724,6 +744,52 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
                     h = 0.0;
             }
             c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+        }
+    }
+
+    // VR hand markers (VIVR M3a): a sphere at each tracked controller and a 15 cm pointer along the
+    // right hand's aim, drawn in this eye's own view (eye at -/+ eye_half on the head's x axis).
+    if ((flags & F_HANDS) != 0u)
+    {
+        float3 eye_o = float3(e == 0 ? -eye_half : eye_half, 0.0, 0.0);
+        float2 px = ray.xy; // this pixel's tangent (ray.z = -1)
+        float2 rcxy = unpack_h2(hand_r0);
+        float2 rz_tx = unpack_h2(hand_r1);
+        float2 tyz = unpack_h2(hand_r2);
+        float3 rc = float3(rcxy, rz_tx.x) - eye_o;
+        float3 rt = float3(rz_tx.y, tyz.x, tyz.y) - eye_o;
+        float2 lcxy = unpack_h2(hand_l0);
+        float3 lc = float3(lcxy, unpack_h2(hand_l1).x) - eye_o;
+        float cover = 0.0;
+        float rim = 0.0;
+        [unroll]
+        for (int hi = 0; hi < 2; ++hi)
+        {
+            float3 c3 = hi == 0 ? rc : lc;
+            if (c3.z < -0.05)
+            {
+                float2 ct = c3.xy / -c3.z;
+                float rad = 0.022 / -c3.z;
+                float dd = length(px - ct);
+                cover = max(cover, 1.0 - smoothstep(rad * 0.80, rad, dd));
+                rim = max(rim, smoothstep(rad * 0.55, rad * 0.80, dd) * (1.0 - smoothstep(rad * 0.80, rad, dd)));
+            }
+        }
+        if (rc.z < -0.05 && rt.z < -0.05)
+        {
+            float2 a2 = rc.xy / -rc.z;
+            float2 b2 = rt.xy / -rt.z;
+            float2 ab = b2 - a2;
+            float u = saturate(dot(px - a2, ab) / max(dot(ab, ab), 1e-10));
+            float zl = lerp(-rc.z, -rt.z, u);
+            float wl = 0.004 / max(zl, 0.05);
+            float dl = length(px - (a2 + ab * u));
+            cover = max(cover, 1.0 - smoothstep(wl * 0.6, wl, dl));
+        }
+        if (cover > 0.0)
+        {
+            float3 tint = lerp(float3(0.20, 0.85, 1.00), float3(0.05, 0.25, 0.35), rim);
+            c.rgb = lerp(c.rgb, tint, cover * 0.85);
         }
     }
 

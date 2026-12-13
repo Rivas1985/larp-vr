@@ -57,7 +57,7 @@ pub use openxr::VrControllerState;
 use openxr::{OpenXrSession, XrQuaternionf, XrVector3f};
 use stereo::{
     F_AER, F_CATMULL_ROM, F_DEPTH_INVERTED, F_EDGE_GUIDE, F_FLAT, F_HAS_UI, F_HDR, F_HIDE_UI_CENTER, F_HOLE_MIRROR,
-    F_OUT_LINEAR, F_RETICLE, StereoConstants, StereoResources,
+    F_HANDS, F_OUT_LINEAR, F_RETICLE, StereoConstants, StereoResources,
 };
 
 // ---------------------------------------------------------------------------
@@ -342,6 +342,13 @@ static RT_HISTORY_FIX: AtomicU32 = AtomicU32::new(1);
 /// RT reflection denoiser history length in frames when the fix is on (`0` = game default,
 /// `1` = no accumulation, as v0.9.0 did). Shorter = less cross-eye ghosting, more noise.
 static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(4);
+/// Aiming eye (VIVR): while ADS in first person, that eye sees the game's own camera (zero
+/// disparity) so iron sights and red dots line up with the target. `0` Off, `1` Right, `2` Left.
+static AIM_EYE: AtomicU32 = AtomicU32::new(1);
+/// Left trigger held (aim down sights), from the merged gamepad / VR controller pad.
+static ADS_HELD: AtomicBool = AtomicBool::new(false);
+/// VR hand markers (VIVR M3a): a sphere at each tracked controller and a short pointer on the right.
+static HAND_MARKERS: AtomicBool = AtomicBool::new(true);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -377,6 +384,53 @@ pub fn set_fg_half_refresh_lock(on: bool) {
 
 /// The selectable reflection history lengths (`F10 -> VR`); `0` = game default.
 pub const RT_REFL_HISTORY_STEPS: &[u32] = &[0, 1, 2, 3, 4, 6, 8];
+
+pub fn aim_eye() -> u32 {
+    AIM_EYE.load(Ordering::Relaxed)
+}
+
+pub fn set_aim_eye(m: u32) {
+    AIM_EYE.store(m.min(2), Ordering::Relaxed);
+}
+
+pub fn set_ads_held(on: bool) {
+    ADS_HELD.store(on, Ordering::Relaxed);
+}
+
+pub fn hand_markers() -> bool {
+    HAND_MARKERS.load(Ordering::Relaxed)
+}
+
+pub fn set_hand_markers(on: bool) {
+    HAND_MARKERS.store(on, Ordering::Relaxed);
+}
+
+/// IEEE half from `f32` (round to nearest, no NaN payloads), for packed root constants.
+fn f16_bits(v: f32) -> u32 {
+    let b = v.to_bits();
+    let sign = (b >> 16) & 0x8000;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = b & 0x7f_ffff;
+    if !v.is_finite() {
+        return sign | 0x7c00;
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x80_0000) >> (1 - exp);
+        return sign | ((m + 0x1000) >> 13);
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let r = (sign | ((exp as u32) << 10) | (mant >> 13)) + ((mant >> 12) & 1);
+    r.min(sign | 0x7bff)
+}
+
+fn pack_f16x2(a: f32, b: f32) -> u32 {
+    f16_bits(a) | (f16_bits(b) << 16)
+}
 
 pub fn rt_history_fix() -> u32 {
     RT_HISTORY_FIX.load(Ordering::Relaxed)
@@ -634,7 +688,9 @@ pub fn save_settings() {
          dpad_mod = {}\n\
          fg_half_lock = {}\n\
          rt_history_fix = {}\n\
-         rt_refl_history = {}\n",
+         rt_refl_history = {}\n\
+         aim_eye = {}\n\
+         hand_markers = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -668,6 +724,8 @@ pub fn save_settings() {
         u8::from(fg_half_refresh_lock()),
         rt_history_fix(),
         rt_refl_history(),
+        aim_eye(),
+        u8::from(hand_markers()),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -739,6 +797,14 @@ fn load_saved_settings() {
             },
             "rt_refl_history" => if let Ok(n) = val.parse::<u32>() {
                 set_rt_refl_history(n);
+                loaded += 1;
+            },
+            "aim_eye" => if let Ok(n) = val.parse::<u32>() {
+                set_aim_eye(n);
+                loaded += 1;
+            },
+            "hand_markers" => {
+                set_hand_markers(b);
                 loaded += 1;
             },
             _ => {}
@@ -2273,6 +2339,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut last_atw_target_ms: u64 = 0;
     let mut last_warp_copy_val: u64 = 0;
     let mut last_warp_roll: f32 = 0.0;
+    let mut aim_shift_cur: f32 = 0.0;
+    let mut aim_shift_ms: u64 = 0;
     let mut warp_cache_hits: u64 = 0;
 
     loop {
@@ -3169,6 +3237,66 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
 
             let clamp_tw = tw;
             let clamp_th = th;
+            // Aiming eye: ease the disparity split toward the chosen eye while ADS in first person
+            // (~120 ms), so that eye sees the game's own camera and its sights line up.
+            let aim_target = if head_on
+                && !overlay_open
+                && !in_veh_now
+                && !third_person_active()
+                && (flags & (F_FLAT | F_AER)) == 0
+                && ADS_HELD.load(Ordering::Relaxed)
+            {
+                match aim_eye() {
+                    1 => 0.5,
+                    2 => -0.5,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            {
+                let now = elapsed_ms();
+                let dt = now.saturating_sub(aim_shift_ms).min(100) as f32;
+                aim_shift_ms = now;
+                let step = dt / 120.0 * 0.5;
+                let diff = aim_target - aim_shift_cur;
+                aim_shift_cur += diff.clamp(-step, step);
+            }
+            // Hand markers, in the render pose's head frame (eyes at -/+ eye_half on x).
+            let mut hand_r = [0u32; 3];
+            let mut hand_l = [0u32; 2];
+            let eye_half = {
+                let a = frame.views[0].pose.position;
+                let b = frame.views[1].pose.position;
+                0.5 * ((b.x - a.x).powi(2) + (b.y - a.y).powi(2) + (b.z - a.z).powi(2)).sqrt()
+            };
+            if head_on && !overlay_open && cs.active && hand_markers() {
+                let a = frame.views[0].pose.position;
+                let b = frame.views[1].pose.position;
+                let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
+                let inv = q_conj(q_norm(atw_render_q));
+                let local = |p: XrVector3f| q_rotate(inv, [p.x - mid[0], p.y - mid[1], p.z - mid[2]]);
+                if cs.right_pos_valid {
+                    let c = local(cs.right_pos);
+                    let fwd = if cs.right_aim_valid {
+                        q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -0.15])
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let tip = local(XrVector3f {
+                        x: cs.right_pos.x + fwd[0],
+                        y: cs.right_pos.y + fwd[1],
+                        z: cs.right_pos.z + fwd[2],
+                    });
+                    hand_r = [pack_f16x2(c[0], c[1]), pack_f16x2(c[2], tip[0]), pack_f16x2(tip[1], tip[2])];
+                    flags |= F_HANDS;
+                }
+                if cs.left_pos_valid {
+                    let c = local(cs.left_pos);
+                    hand_l = [pack_f16x2(c[0], c[1]), pack_f16x2(c[2], 0.0)];
+                    flags |= F_HANDS;
+                }
+            }
             // Suppress sub-0.17 deg IMU roll jitter on repeated game frames so `StereoResources`
             // hits its cached eye textures and skips redundant 72/90Hz `CS_Splat` + `CS_Warp`!
             let eff_roll = if head_on && !overlay_open && copy_val == last_warp_copy_val && (roll - last_warp_roll).abs() < 0.003 {
@@ -3226,6 +3354,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // HUD centering is now applied directly on the title's 3840x2160 HUD render pass in
                 // `draw.rs::hud_viewport()` (covers both SDR & HDR without double-shrinking).
                 ui_scale: 1.0,
+                aim_shift: aim_shift_cur,
+                hand_r,
+                hand_l,
+                eye_half,
             };
 
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];

@@ -1826,6 +1826,7 @@ impl State {
             let aiming = combined.left_trigger > 0.15 || combined.right_trigger > 0.15;
             larp_gpu::vr::set_gamepad_right_stick_active(rs_active);
             larp_gpu::vr::set_gamepad_aiming(aiming);
+            larp_gpu::vr::set_ads_held(combined.left_trigger > 0.15);
         }
         self.update(devices, PAD, Some(Value::Pad(combined)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

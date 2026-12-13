@@ -10,7 +10,8 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
-const CONSTANTS: u32 = 55;
+// 62 constants + 1 descriptor table = 63 of the 64 root-signature DWORDs.
+const CONSTANTS: u32 = 62;
 const SRVS: u32 = 5;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
@@ -28,6 +29,8 @@ pub(crate) const F_OUT_LINEAR: u32 = 1 << 7;
 pub(crate) const F_AER: u32 = 1 << 8;
 pub(crate) const F_RETICLE: u32 = 1 << 9;
 pub(crate) const F_HIDE_UI_CENTER: u32 = 1 << 10;
+/// Draw the VR hand markers (`hand_r` / `hand_l`).
+pub(crate) const F_HANDS: u32 = 1 << 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -80,6 +83,15 @@ pub(crate) struct StereoConstants {
     pub clamp_th: f32,
     /// HUD/UI scale toward FOV center (`0.45..=1.0`, default `0.68` in VR gameplay).
     pub ui_scale: f32,
+    /// Aiming eye split added to each eye's disparity factor (`+0.5` = right eye on the game's
+    /// camera, `-0.5` = left eye, `0` = symmetric).
+    pub aim_shift: f32,
+    /// Right hand in the render pose's head frame, packed halves: `(cx, cy)`, `(cz, tip x)`, `(tip y, tip z)`.
+    pub hand_r: [u32; 3],
+    /// Left hand centre, packed halves: `(cx, cy)`, `(cz, 0)`.
+    pub hand_l: [u32; 2],
+    /// Half the distance between the eye poses (metres, unscaled).
+    pub eye_half: f32,
 }
 const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 
@@ -243,7 +255,7 @@ pub(crate) struct StereoResources {
     cache_eyes: [ID3D12Resource; 2],
     tag: u16,
     needs_clear: bool,
-    last_splat_key: Option<(u64, u32, u32, u32, u32, u32, u32, u32)>,
+    last_splat_key: Option<(u64, u32, u32, u32, u32, u32, u32, u32, u32)>,
     last_warp_key: Option<(u64, u64, [u32; CONSTANTS as usize])>,
 }
 
@@ -427,6 +439,8 @@ impl StereoResources {
             constants.near_z.to_bits(),
             constants.far_z.to_bits(),
             constants.flags & (F_DEPTH_INVERTED | F_FLAT | F_AER),
+            // The aiming eye moves where each eye's marks land.
+            constants.aim_shift.to_bits(),
         );
         let run_splat = want_splat && (depth_seq == 0 || self.last_splat_key != Some(splat_key));
         if run_splat {
@@ -717,6 +731,10 @@ mod tests {
             clamp_tw: 1.12,
             clamp_th: 0.84,
             ui_scale: 1.0,
+            aim_shift: 0.0,
+            hand_r: [0; 3],
+            hand_l: [0; 2],
+            eye_half: 0.032,
         };
 
         let mut fval = 0u64;
