@@ -702,19 +702,24 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         {
             float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
             // Strip horizontal full-width black cinematic letterbox bars (both solid and fading
-            // in/out) from the HUD plane. Probe left & right margins away from centered subtitles
-            // so subtitles appearing on the bottom bar never cause the bar to flash back in!
-            if (h.a > 0.05 && max(h.r, max(h.g, h.b)) < 0.015)
+            // in/out) from the HUD plane at ANY `hud_scale` (0.50..1.00). Probe outer, mid-outer,
+            // and inner-margin columns so bars shrunk by viewport HUD scaling are still caught
+            // while centered subtitles and full-screen menus (`mid.a >= 0.50`) remain intact!
+            if (h.a > 0.05 && max(h.r, max(h.g, h.b)) < 0.025)
             {
                 float4 pl0 = ui_tex.SampleLevel(lin_clamp, float2(0.08, ui_uv.y), 0.0);
-                float4 pl1 = ui_tex.SampleLevel(lin_clamp, float2(0.26, ui_uv.y), 0.0);
-                float4 pr0 = ui_tex.SampleLevel(lin_clamp, float2(0.74, ui_uv.y), 0.0);
-                float4 pr1 = ui_tex.SampleLevel(lin_clamp, float2(0.92, ui_uv.y), 0.0);
+                float4 pl1 = ui_tex.SampleLevel(lin_clamp, float2(0.28, ui_uv.y), 0.0);
+                float4 pl2 = ui_tex.SampleLevel(lin_clamp, float2(0.36, ui_uv.y), 0.0);
+                float4 pr0 = ui_tex.SampleLevel(lin_clamp, float2(0.64, ui_uv.y), 0.0);
+                float4 pr1 = ui_tex.SampleLevel(lin_clamp, float2(0.72, ui_uv.y), 0.0);
+                float4 pr2 = ui_tex.SampleLevel(lin_clamp, float2(0.92, ui_uv.y), 0.0);
                 float4 mid = ui_tex.SampleLevel(lin_clamp, float2(0.50, 0.50), 0.0);
-                bool left_blk  = (pl0.a > 0.05 && max(pl0.r, max(pl0.g, pl0.b)) < 0.015)
-                              || (pl1.a > 0.05 && max(pl1.r, max(pl1.g, pl1.b)) < 0.015);
-                bool right_blk = (pr0.a > 0.05 && max(pr0.r, max(pr0.g, pr0.b)) < 0.015)
-                              || (pr1.a > 0.05 && max(pr1.r, max(pr1.g, pr1.b)) < 0.015);
+                bool left_blk  = (pl0.a > 0.05 && max(pl0.r, max(pl0.g, pl0.b)) < 0.025)
+                              || (pl1.a > 0.05 && max(pl1.r, max(pl1.g, pl1.b)) < 0.025)
+                              || (pl2.a > 0.05 && max(pl2.r, max(pl2.g, pl2.b)) < 0.025);
+                bool right_blk = (pr0.a > 0.05 && max(pr0.r, max(pr0.g, pr0.b)) < 0.025)
+                              || (pr1.a > 0.05 && max(pr1.r, max(pr1.g, pr1.b)) < 0.025)
+                              || (pr2.a > 0.05 && max(pr2.r, max(pr2.g, pr2.b)) < 0.025);
                 if (left_blk && right_blk && mid.a < 0.50)
                     h = 0.0;
             }
