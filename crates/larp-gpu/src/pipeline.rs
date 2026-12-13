@@ -938,17 +938,28 @@ pub(crate) fn is_skipped(this: This) -> bool {
         // so every RT shader still writes clean miss/fallback outputs each frame with ZERO frozen
         // RT lighting ghosts stuck to the headset!
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
-        // ONLY truly world-space caches (IrradianceCache + DensityShadowMapMips) are safe to reuse
-        // on Pass 1; skipping screen-space RT_REFL / RT_SHADOWS / ScreenProbes_TraceRays causes
-        // 40-pixel stereo silhouette halos & reflection ghosting around foreground object edges!
+        // Reuse world-space GI caches (IrradianceCache + DensityShadowMapMips) AND the 8
+        // `ScreenProbes_TraceRays*` RTGI probe raytracers on Pass 1 so the Right eye (`dt = 0`,
+        // shifted 63 mm) never overwrites/pollutes the Left eye's single-history temporal RTGI
+        // probe buffer (which causes indoor GI shadows to jump back and forth every frame!).
+        // Keep `RT_REFL` running on BOTH eyes so reflections stay crisp with zero 40-px smudge.
         if crate::vr::pass1_reuse_safe_active() {
-            const PASS1_WORLD_SHADERS: [&str; 6] = [
+            const PASS1_WORLD_SHADERS: [&str; 14] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
                 "a74a0746279f960d", // IrradianceCache_GatherVBuffer
                 "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
                 "5f13c9550dc4ab39", // IrradianceCache_ShadowTrace
                 "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
                 "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
+                // All 8 ScreenProbes_TraceRays variants (Series X + Series S / Mixed + Shared)
+                "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+                "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+                "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+                "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+                "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+                "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+                "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
             ];
             if shaders.iter().any(|s| PASS1_WORLD_SHADERS.contains(&s.hash.as_str())) {
                 return true;

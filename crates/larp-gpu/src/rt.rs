@@ -1394,17 +1394,58 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     let vr_rt = if crate::vr::active() { crate::vr::rt_mode() } else { 0 };
     let is_rt_shadow = matches!(
         hash,
-        "0873f80dd84a3c5c"
-            | "17829ac71aab4e8d"
-            | "32ed072b9f845048"
-            | "559d9f0184e15fe3"
-            | "a1b20bc47e3c9597"
-            | "afeea48bbb9913ad"
-            | "e8c962358d862e3f"
+        // Distant / directional / laser / mixed / shared RT shadows
+        "0873f80dd84a3c5c"     // RaytraceShadows_Mixed
+            | "51ada146938b49a2" // RaytraceShadows_Shared
+            | "17829ac71aab4e8d" // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+            | "32ed072b9f845048" // LaserLightShadowRaytracing
+            | "a1b20bc47e3c9597" // CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped
+            | "afeea48bbb9913ad" // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+            | "b0f711280e298008" // RTDistantLODLightShadow
+            | "e8c962358d862e3f" // CS_RTDistantShadowTraceLeakPlug32_Tiled_d6296256_Wrapped
+            // Local / checkerboard / adaptive RT shadow ray tracers
+            | "002e93a6cc2aa355" // CS_TraceShadowRays_Half
+            | "07c93bfb77fecebb" // CS_TraceShadowRays_Full
+            | "0e64f14fae060d04" // CS_TraceShadowRays_Quarter
+            | "4e816e1ef600ddcf" // TraceShadowRays_Fullres
+            | "559d9f0184e15fe3" // CS_TraceShadowRays_Checkerboard
+            | "96ccb14ef981fd85" // CS_TraceShadowRays_Eighth
+            | "dbdbf36298727135" // TraceShadowRays_FullAdaptive
+            // Temporal & HQ RT shadow tracers (1/2, 1/4, 1/8 RPP — Series X & Series S)
+            | "1250dc0656b3c091" // RTShadowTrace32TemporalHQ_Tiled
+            | "221925bf9ed4e06e" // RTShadowTrace32TemporalHQ_OneOver8RPP_TiledFarOnly
+            | "22f3f0f74693bff9" // RTShadowTrace32TemporalHQ_OneOver4RPP_TiledFarOnly
+            | "43ce3255529b200a" // RTShadowTrace32TemporalHQ
+            | "534b3645dd344ab2" // RTShadowTrace32HQ_TiledFarOnly
+            | "693d1d787d4a22eb" // RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled
+            | "7ec122fc9eedf367" // RTShadowTrace32TemporalHQ_OneOver8RPP_Tiled
+            | "813783478ebb80e6" // RTShadowTrace32TemporalHQ_TiledFarOnly
+            | "881646f629ed5b13" // RTShadowTrace32HQFarOnly
+            | "9701445db7a7e2f9" // RTShadowTrace32TemporalHQ_OneOver4RPPFarOnly
+            | "9ad3577822ed8af2" // RTShadowTrace32TemporalHQ_OneOver4RPP
+            | "a41f0b553a07e79d" // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly
+            | "a96bb7e19625fc8d" // RTShadowTrace32TemporalHQ_OneOver2RPPFarOnly
+            | "b1e1f8b58b12a8bb" // RTShadowTrace32TemporalHQFarOnly
+            | "c2d3fdeffa839418" // RTShadowTrace32TemporalHQ_OneOver2RPP
+            | "d50c03da6d935d87" // RTShadowTrace32TemporalHQ_OneOver8RPP
+            | "e9c39e7efe3c508d" // RTShadowTrace32HQ
+            | "f656e96a62bb116b" // RTShadowTrace32TemporalHQ_OneOver8RPPFarOnly
+            | "fb515ca95d694c18" // RTShadowTrace32HQ_Tiled
+            | "ffd9788ba9fec033" // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled
     );
     let is_rt_refl = matches!(
         hash,
-        "6d7fe7745ab9c6d8" | "3592426e3e9142d8" | "36f04a4ed0ad1d9b"
+        "08e50a381bf0a55d"       // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+            | "0fa0a1fcb90a8d21" // RaytraceVBuffer_ShaderBinning
+            | "3592426e3e9142d8" // Primary_GatherVBuffer_WithFar
+            | "36f04a4ed0ad1d9b" // GatherAlphaVBuffer_WithFar
+            | "381ef16494cc782d" // RaytraceVBuffer_ShaderBinning_WithFar
+            | "3d121c93c7f9a057" // GatherAlphaVBuffer
+            | "41d9434155880e8a" // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+            | "6d7fe7745ab9c6d8" // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+            | "8e5d070d8d4793ea" // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+            | "aeb93e0888250bd3" // Primary_GatherVBuffer
+            | "be59cd593738e557" // PPR_Raytrace
     );
     let vr_empty_tlas = vr_rt == 3
         || (vr_rt >= 1 && is_rt_shadow)
