@@ -25,7 +25,7 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
 
-1. Enable DLSS Super Resolution or DLAA. Use Auto or 1/2 refresh for 2x frame generation.
+1. Enable DLSS Super Resolution or DLAA. Use 1/2 refresh (the default) for 2x frame generation.
 2. For AFW alone, select **AER + PureDark AFW** in **F10 → VR → Stereo Projection**. AFW starts automatically. This original mode keeps DLSS frame generation off. Switching away restores the previous choice.
 3. Close the menu, enter head-tracked gameplay and check `%LOCALAPPDATA%\larp\vr.log`. The activation message and periodic `pd_afw=true` indicate that the DLL supplied the other eye. `afw=true` alone also includes native AFW. Menus and startup frames can report false.
 4. Existing AER settings (stereo_mode = 2) automatically activate AFW. The ofxr_mode setting stores the preference for other stereo modes. If an old file contains 5 or 6, the other modes start with Auto. For the v0.9.5 defaults, select **Synced Stereo (Non-AER)** and **Auto (DLSS-FG)**.
@@ -36,7 +36,7 @@ Choose **AER + PureDark AFW + DLSS FG** under **F10 → VR → Stereo Projection
 
 This mode requires the supported PureDark DLL, NVIDIA DLSS Frame Generation support and `dlss\nvngx_dlssg.dll`. Use DLSS Super Resolution or DLAA. After PureDark reconstructs a stereo pair, separate DLSS FG contexts interpolate each eye using its own depth, camera and optical flow. The game’s raw vectors go to AFW only in this step because they point to the opposite eye. The UI is applied after interpolation.
 
-Leave **VR Advanced → FPS Lock** on **Auto** (the saved Off setting). While interpolation runs, Auto paces the game at half headset refresh to leave room for one intermediate pair per real frame. At 90 Hz this targets 45 game frames and 90 stereo submissions per second. An explicit 1/3 divider remains in force and can cause repeats. Actual performance depends on GPU headroom. The extra work can increase latency, memory use and motion artifacts.
+Leave **VR Advanced → FPS Lock** on **1/2** (the default). It paces the game at half headset refresh to leave room for one intermediate pair per real frame. At 90 Hz this targets 45 game frames and 90 stereo submissions per second. Runtime spacewarp (Virtual Desktop SSW) cannot do this for the game, which runs on its own clock. 1/3 leaves repeats here, since this mode generates one intermediate pair per real frame. Actual performance depends on GPU headroom. The extra work can increase latency, memory use and motion artifacts.
 
 In head-tracked gameplay, check `%LOCALAPPDATA%\larp\vr.log` for **post-AFW DLSS FG 2x active** and an increasing `midpoints=` count. The older `fg=0` value tracks the pre-AFW generator, which stays off. Menus, missing guides, resets and discontinuities can skip interpolation. If initialization or evaluation fails, the renderer continues with AFW. Select mode 2 to disable interpolation at any time.
 
