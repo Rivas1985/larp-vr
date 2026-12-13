@@ -24,6 +24,7 @@ pub fn set(on: bool) {
     EXPLICIT.store(true, Ordering::Release);
     ON.store(on, Ordering::Release);
     larp_gpu::vr::set_third_person_active(!on);
+    larp_gpu::framewarp::set_first_person(on);
 }
 
 pub fn on() -> bool {

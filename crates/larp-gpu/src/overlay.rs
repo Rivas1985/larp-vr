@@ -20,7 +20,7 @@ mod painted;
 pub mod panels;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,9 @@ pub enum Band {
     Title,
     /// The row the cursor is on.
     Selected,
+    /// A menu row with an inline track between two grid columns. The mark
+    /// is in 65,535ths of the track.
+    Slider { selected: bool, start: u16, end: u16, mark: u16 },
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
@@ -233,6 +236,55 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// F9 size relative to the monitor's text scale (VODKA v0.7.0 setting; kept for the
+/// settings it comes with, the larp-vr F9 panel uses its own small/medium sizes).
+static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
+
+/// Resize the F9 panel on its next drawing, within 75% to 200%.
+pub fn ask_panel_scale(percent: u32) {
+    PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
+}
+
+/// The requested F9 size before fitting the panel to the output.
+pub fn panel_scale() -> u32 {
+    PANEL_PERCENT.load(Ordering::Relaxed)
+}
+
+/// The pointer's fractional column on the settings slider row. During a
+/// drag keep tracking horizontally even if the pointer leaves the row.
+/// The cursor is normalized to the client area, which may stretch the output.
+pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) -> Option<f32> {
+    let slot = &SLOTS[Place::Middle as usize];
+    if !slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    match &guard.as_ref()?.1 {
+        Content::Panel(panel) => slider_column(panel, output, cursor, dragging),
+        _ => None,
+    }
+}
+
+fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<f32> {
+    let s = scale(panel, width, height);
+    if s == 0 {
+        return None;
+    }
+    let look = Look::menu(s);
+    let (w, h) = size(panel, &look);
+    let local = |v: f32, output: u32, extent: u32| (v * output as f32 - ((output - extent * s) / 2) as f32) / s as f32;
+    let y = local(y, height, h);
+    let mut at = top(panel, &look);
+    for row in &panel.rows {
+        let bottom = at + row_height(&row.band, &look);
+        if matches!(row.band, Band::Slider { .. }) && (dragging || (at as f32..bottom as f32).contains(&y)) {
+            return Some((local(x, width, w) - look.margin as f32) / CELL_W as f32);
+        }
+        at = bottom;
+    }
+    None
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -333,7 +385,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Slider { .. } => look.row,
     }
 }
 
@@ -406,7 +458,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Selected | Band::Slider { selected: true, .. } => {
+                fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND)
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
@@ -446,7 +500,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain | Band::Head | Band::Slider { selected: false, .. } => {}
+        }
+        if let Band::Slider { start, end, mark, .. } = row.band {
+            let edge = |col: u16| px(look.margin + u32::from(col) * CELL_W);
+            let (left, right) = (edge(start), edge(end));
+            let mid = y + rh / 2;
+            fill(left, px(mid - 2), right, px(mid + 2), BORDER);
+            let x = left + (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
+            fill(left, px(mid - 2), x, px(mid + 2), accent_rgb());
+            fill(x.saturating_sub(px(3)), px(mid - 8), x + px(3), px(mid + 8), MARK);
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
