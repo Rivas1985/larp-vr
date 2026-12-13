@@ -564,9 +564,9 @@ fn note_headset_frame(now: std::time::Instant) {
 /// takes (`N` normally; `N / 2` under a runtime spacewarp that halves `xrWaitFrame`), if the
 /// worker is live. `None` = use the timer.
 pub(crate) fn fps_lock_headset_frames() -> Option<u64> {
-    let div = match fps_lock_mode() {
-        1 => 2.0f64,
-        2 => 3.0,
+    // N from the lock itself, so the Auto 1/2 of AER + PureDark AFW + DLSS FG counts too.
+    let div = match (fps_lock_period(), display_period()) {
+        (Some(lock), Some(p)) if !p.is_zero() => (lock.as_nanos() as f64 / p.as_nanos() as f64).round(),
         _ => return None,
     };
     if !active() || elapsed_ms().saturating_sub(WAIT_LAST_MS.load(Ordering::Relaxed)) > 250 {
@@ -2924,7 +2924,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             hold_pos = head_pos;
         }
         if frame.predicted_display_period > 0 {
-            let ns = period.observe(frame.predicted_display_period as u64, stereo_aer());
+            let ns = period.observe(frame.predicted_display_period as u64, true);
             let was = DISPLAY_PERIOD_NS.swap(ns, Ordering::Relaxed);
             // A runtime's spacewarp (VD SSW, ASW) may halve the app's rate: log what it reports.
             if was == 0 || (was as i64 - ns as i64).unsigned_abs() > 200_000 {
