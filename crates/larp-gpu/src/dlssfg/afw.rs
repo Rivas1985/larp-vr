@@ -62,9 +62,10 @@ impl Interpolator {
         }
         match self.generate(list, pair) {
             Ok(result) => {
-                if result.is_some() && STATE.swap(1, Relaxed) != 1 {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if result.is_some() && STATE.swap(1, Relaxed) != 1 && !LOGGED.swap(true, Relaxed) {
                     crate::vr::vr_log(
-                        "vr: post-AFW DLSS FG 2x active (independent left/right optical flow)",
+                        "vr: post-AFW DLSS FG 2x active (independent left/right optical flow); later restarts are counted as FG resets",
                     );
                 }
                 result
@@ -181,6 +182,9 @@ impl Interpolator {
             );
             unsafe { list.ResourceBarrier(&[transition(out, write, INPUT_REST)]) };
             res?;
+        }
+        if previous.is_none() {
+            crate::vr::AFW_SKIPS[crate::vr::FG_RESET].fetch_add(1, Relaxed);
         }
         self.last = Some((pair.seq, pair.current, pair.baseline, views, Instant::now()));
         // Reset primes history. The next consecutive frame yields one midpoint.

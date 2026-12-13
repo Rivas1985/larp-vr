@@ -91,6 +91,7 @@ pub(super) fn record(
         }
     }
     if status <= 0 || out.is_null() {
+        AFW_SKIPS[SKIP_PD].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // Plugin owns the output. Clone the borrowed COM pointer for the recording.
@@ -111,6 +112,7 @@ pub(super) fn interpolate(
     // SAFETY: only the VR worker accesses the plugin, which retains all five
     // textures until at least the next frame's fence wait.
     if !unsafe { larp_pd_pair(d.seq, current as i32, raw.as_mut_ptr()) } {
+        AFW_SKIPS[SKIP_PD_PAIR].fetch_add(1, Ordering::Relaxed);
         state.interrupt();
         return None;
     }

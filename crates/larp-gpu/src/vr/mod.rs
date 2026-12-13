@@ -508,9 +508,9 @@ fn note_headset_frame(now: std::time::Instant) {
 /// takes (`N` normally; `N / 2` under a runtime spacewarp that halves `xrWaitFrame`), if the
 /// worker is live. `None` = use the timer.
 pub(crate) fn fps_lock_headset_frames() -> Option<u64> {
-    let div = match fps_lock_mode() {
-        1 => 2.0f64,
-        2 => 3.0,
+    // N from the lock itself, so the Auto 1/2 of AER + PureDark AFW + DLSS FG counts too.
+    let div = match (fps_lock_period(), display_period()) {
+        (Some(lock), Some(p)) if !p.is_zero() => (lock.as_nanos() as f64 / p.as_nanos() as f64).round(),
         _ => return None,
     };
     if !active() || elapsed_ms().saturating_sub(WAIT_LAST_MS.load(Ordering::Relaxed)) > 250 {
@@ -1675,6 +1675,16 @@ pub(crate) fn valid_afw_vectors(vectors: &ID3D12Resource, render: [u32; 2]) -> b
         && stereo::motion_format(d.Format).is_some()
 }
 
+/// Why AFW (and the DLSS FG after it) skipped a pair, counted per 300 submits for vr.log:
+/// eyes more than 80 ms apart, a pair that is not consecutive/compatible, the PureDark warp
+/// declining, PureDark having no pair for interpolation, and DLSS FG history resets.
+pub(crate) static AFW_SKIPS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+pub(crate) const SKIP_GAP: usize = 0;
+pub(crate) const SKIP_PAIR: usize = 1;
+pub(crate) const SKIP_PD: usize = 2;
+pub(crate) const SKIP_PD_PAIR: usize = 3;
+pub(crate) const FG_RESET: usize = 4;
+
 fn afw_pair(old: &DepthSnapshot, new: &DepthSnapshot) -> bool {
     old.seq.checked_add(1) == Some(new.seq)
         && old.render == new.render
@@ -2679,7 +2689,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             hold_pos = head_pos;
         }
         if frame.predicted_display_period > 0 {
-            let ns = period.observe(frame.predicted_display_period as u64, stereo_aer());
+            let ns = period.observe(frame.predicted_display_period as u64, true);
             let was = DISPLAY_PERIOD_NS.swap(ns, Ordering::Relaxed);
             // A runtime's spacewarp (VD SSW, ASW) may halve the app's rate: log what it reports.
             if was == 0 || (was as i64 - ns as i64).unsigned_abs() > 200_000 {
@@ -3072,6 +3082,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         && afw_pair(old, new)
                     {
                         afw_old = Some(old.clone());
+                    } else if afw_enabled() && fresh.fence_val != pace_last_copy {
+                        let i = if fresh.pose_ms.saturating_sub(stale.pose_ms) > 80 { SKIP_GAP } else { SKIP_PAIR };
+                        AFW_SKIPS[i].fetch_add(1, Ordering::Relaxed);
                     }
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
@@ -3681,7 +3694,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         lock_label()
                     ));
                     if post_selected {
-                        vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}"));
+                        let take = |i: usize| AFW_SKIPS[i].swap(0, Ordering::Relaxed);
+                        vr_log(&format!(
+                            "vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}, skips: eye gap>80ms={}, pair={}, pd warp={}, pd no pair={}, FG resets={}",
+                            take(SKIP_GAP), take(SKIP_PAIR), take(SKIP_PD), take(SKIP_PD_PAIR), take(FG_RESET)
+                        ));
                     }
                     deferred = 0;
                     repeated_real = 0;
