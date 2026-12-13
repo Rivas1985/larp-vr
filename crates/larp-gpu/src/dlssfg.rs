@@ -190,6 +190,27 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         .map(|most| most_now(generator, most))
 }
 
+/// The most frames NGX DLSS-G generates to one frame (`DLSSG.MultiFrameCountMax`), probed
+/// directly as the VR paths call NGX without Streamline.
+pub(crate) fn ngx_most_generated() -> Result<u32, String> {
+    let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
+    let _held = crate::dlss::lock();
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: NGX capability probe under `crate::dlss::lock()`.
+    let result = unsafe { (ngx.get_capability)(&mut caps) };
+    if !crate::dlss::succeeded(result) || caps.is_null() {
+        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+    }
+    let map = crate::dlss::Map { params: caps, layout: ngx.layout };
+    let avail = map.get_i32(c"FrameGeneration.Available");
+    let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
+    unsafe { (ngx.destroy)(caps) };
+    if avail != Some(1) {
+        return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
+    }
+    Ok(most)
+}
+
 /// The most frames DLSS generates to one of the title's, the highest
 /// Streamline has said with its frame generation on (0: not said yet).
 /// [`prepare`] asks before the swap chain is made, when Streamline may not
@@ -477,22 +498,7 @@ fn available_dlss() -> Result<u32, String> {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
     if crate::vr::active() {
-        let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
-        let _held = crate::dlss::lock();
-        let mut caps = std::ptr::null_mut();
-        // SAFETY: NGX capability probe under `crate::dlss::lock()`.
-        let result = unsafe { (ngx.get_capability)(&mut caps) };
-        if !crate::dlss::succeeded(result) || caps.is_null() {
-            return Err(format!("NGX gave no capability parameters ({result:#x})"));
-        }
-        let map = crate::dlss::Map { params: caps, layout: ngx.layout };
-        let avail = map.get_i32(c"FrameGeneration.Available");
-        let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
-        unsafe { (ngx.destroy)(caps) };
-        if avail != Some(1) {
-            return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
-        }
-        return Ok(most);
+        return ngx_most_generated();
     }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
