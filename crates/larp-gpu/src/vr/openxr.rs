@@ -752,6 +752,37 @@ pub struct AcquiredFrame {
 }
 
 /// Polled VR controller sticks, triggers, grips, face/menu buttons, and 6DoF hand poses.
+/// Grip hysteresis (`LARP_VR_GRIP_ON` / `LARP_VR_GRIP_OFF`, defaults 0.80 / 0.55).
+static LEFT_GRIP_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RIGHT_GRIP_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn grip_thresholds() -> (f32, f32) {
+    static T: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let read = |key: &str, default: f32| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.05..=1.0).contains(v))
+                .unwrap_or(default)
+        };
+        let on = read("LARP_VR_GRIP_ON", 0.80);
+        let off = read("LARP_VR_GRIP_OFF", 0.55).min(on - 0.05).max(0.0);
+        (on, off)
+    })
+}
+
+fn grip_latch(down: &std::sync::atomic::AtomicBool, value: f32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (on, off) = grip_thresholds();
+    let was = down.load(Relaxed);
+    let now = if was { value > off } else { value >= on };
+    if now != was {
+        down.store(now, Relaxed);
+    }
+    now
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VrControllerState {
     pub active: bool,
@@ -1592,8 +1623,11 @@ impl OpenXrSession {
         let (right_x, right_y) = get_v2(a.right_stick);
         let left_trigger = get_f(a.left_trigger);
         let right_trigger = get_f(a.right_trigger);
-        let left_grip = get_f(a.left_grip) > 0.5;
-        let right_grip = get_f(a.right_grip) > 0.5;
+        // Grips map to LB / RB (RB = Cover on foot). A hand resting on a Touch grip reads ~0.3-0.6
+        // and wobbles across a single 0.5 threshold while the controller moves, tapping RB and
+        // ducking the player into cover. Press firmly to engage, let go further to release.
+        let left_grip = grip_latch(&LEFT_GRIP_DOWN, get_f(a.left_grip));
+        let right_grip = grip_latch(&RIGHT_GRIP_DOWN, get_f(a.right_grip));
         let a_btn = get_b(a.btn_a);
         let b_btn = get_b(a.btn_b);
         let a_touch = get_b(a.btn_a_touch);
