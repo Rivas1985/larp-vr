@@ -400,6 +400,13 @@ static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
 static VR_FPS_LOCK: AtomicU32 = AtomicU32::new(1);
 /// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
 static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
+/// Headset frames the worker has begun (`xrWaitFrame` returns), with a condvar the FPS lock's
+/// headset-synced path waits on, and the measured time between them (EMA, ns). A runtime's
+/// spacewarp (VD SSW / ASW) throttles `xrWaitFrame` to half rate while still reporting the full
+/// display period, so the measured interval is what tells the two apart.
+static WAIT_SEQ: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+static WAIT_INTERVAL_NS: AtomicU64 = AtomicU64::new(0);
+static WAIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
 /// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
 /// (GI history reset every frame: stops GI ghosting but makes RT shadows grainy).
@@ -534,6 +541,59 @@ pub fn set_rt_refl_history(frames: u32) {
 pub(crate) fn display_period() -> Option<std::time::Duration> {
     let ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
     (ns >= 5_000_000 && ns <= 25_000_000).then(|| std::time::Duration::from_nanos(ns))
+}
+
+/// Marks one headset frame begun (the worker, after each `xrWaitFrame`).
+fn note_headset_frame(now: std::time::Instant) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Some(prev) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+        let dt = now.duration_since(prev).as_nanos() as u64;
+        if (3_000_000..=60_000_000).contains(&dt) {
+            let ema = WAIT_INTERVAL_NS.load(Ordering::Relaxed);
+            let next = if ema == 0 { dt } else { (ema * 7 + dt) / 8 };
+            WAIT_INTERVAL_NS.store(next, Ordering::Relaxed);
+        }
+    }
+    WAIT_LAST_MS.store(elapsed_ms(), Ordering::Relaxed);
+    let (lock, cv) = &WAIT_SEQ;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    cv.notify_all();
+}
+
+/// Headset-synced FPS lock (no frame generation): how many headset frames each title frame
+/// takes (`N` normally; `N / 2` under a runtime spacewarp that halves `xrWaitFrame`), if the
+/// worker is live. `None` = use the timer.
+pub(crate) fn fps_lock_headset_frames() -> Option<u64> {
+    let div = match fps_lock_mode() {
+        1 => 2.0f64,
+        2 => 3.0,
+        _ => return None,
+    };
+    if !active() || elapsed_ms().saturating_sub(WAIT_LAST_MS.load(Ordering::Relaxed)) > 250 {
+        return None;
+    }
+    let period = DISPLAY_PERIOD_NS.load(Ordering::Relaxed) as f64;
+    let interval = WAIT_INTERVAL_NS.load(Ordering::Relaxed) as f64;
+    if period <= 0.0 || interval <= 0.0 {
+        return None;
+    }
+    Some(((div * period / interval).round() as u64).max(1))
+}
+
+/// Waits until `frames` more headset frames have begun since `from` (a `headset_frame_seq`
+/// value), at most `timeout`. Returns the sequence number reached.
+pub(crate) fn wait_headset_frames(from: u64, frames: u64, timeout: std::time::Duration) -> u64 {
+    let (lock, cv) = &WAIT_SEQ;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let target = from + frames;
+    let (guard, _) = cv
+        .wait_timeout_while(guard, timeout, |seq| *seq < target)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
+pub(crate) fn headset_frame_seq() -> u64 {
+    *WAIT_SEQ.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// One real game frame's period under the FPS lock (`display_period * 2` or `* 3`), if on.
@@ -2701,7 +2761,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if prep_started { pinned_pair = Some(eyes); }
             true
         }) {
-            Ok(Some(f)) => f,
+            Ok(Some(f)) => {
+                note_headset_frame(std::time::Instant::now());
+                f
+            }
             Ok(None) => {
                 if prep_started { post.interrupt(); discarded += 1; }
                 std::thread::sleep(Duration::from_millis(10));
