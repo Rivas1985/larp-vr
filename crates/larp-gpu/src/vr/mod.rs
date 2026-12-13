@@ -344,6 +344,11 @@ static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
 /// display period, so the measured interval is what tells the two apart.
 static WAIT_SEQ: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 static WAIT_INTERVAL_NS: AtomicU64 = AtomicU64::new(0);
+/// Experimental (SSW tests, F10 -> VR Adv -> Submit Pose): which pose the eye pair is
+/// submitted with. `0` = stamped (the head orientation the frame was rendered with; image roll
+/// from the current head), `1` = the frame's own located views (what most OpenXR apps submit),
+/// `2` = stamped, with the image's roll taken from the same stamped pose (pose and image agree).
+static SUBMIT_POSE_MODE: AtomicU32 = AtomicU32::new(0);
 static WAIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// RT denoiser history fix for True Stereo (AER / Synced), applied at start (needs a restart):
 /// `0` = Off (game default), `1` = Reflections only (GI history kept), `2` = Reflections + GI
@@ -528,6 +533,17 @@ pub(crate) fn wait_headset_frames(from: u64, frames: u64, timeout: std::time::Du
         .wait_timeout_while(guard, timeout, |seq| *seq < target)
         .unwrap_or_else(|e| e.into_inner());
     *guard
+}
+
+pub fn submit_pose_mode() -> u32 {
+    SUBMIT_POSE_MODE.load(Ordering::Relaxed)
+}
+
+pub fn set_submit_pose_mode(m: u32) {
+    let m = m.min(2);
+    if SUBMIT_POSE_MODE.swap(m, Ordering::Relaxed) != m {
+        vr_log(&format!("vr: submit pose mode -> {m}"));
+    }
 }
 
 pub(crate) fn headset_frame_seq() -> u64 {
@@ -3397,6 +3413,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             // Suppress sub-0.17 deg IMU roll jitter on repeated game frames so `StereoResources`
             // hits its cached eye textures and skips redundant 72/90Hz `CS_Splat` + `CS_Warp`!
+            // Submit Pose 2: the image's roll from the stamped pose it is submitted with.
+            let roll = if head_on && submit_pose_mode() == 2 {
+                quat_to_ypr(q_norm(q_mul(q_conj(active_ref), atw_render_q))).2
+            } else {
+                roll
+            };
             let eff_roll = if head_on && !overlay_open && copy_val == last_warp_copy_val && (roll - last_warp_roll).abs() < 0.003 {
                 last_warp_roll
             } else {
@@ -3558,7 +3580,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         }
 
         let mut render_poses = [frame.views[0].pose, frame.views[1].pose];
-        if head_on {
+        if head_on && submit_pose_mode() != 1 {
             render_poses[0].orientation = atw_render_q;
             render_poses[1].orientation = atw_render_q;
         }

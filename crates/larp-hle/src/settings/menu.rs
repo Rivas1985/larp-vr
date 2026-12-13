@@ -73,6 +73,7 @@ enum VrRow {
     StereoMode,
     OfxrMode,
     FgHalfLock,
+    SubmitPose,
     FoveatedDlss,
     DlssNr,
     Vrs,
@@ -126,6 +127,7 @@ const VR_ROWS: &[VrRow] = &[
 const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::ConsoleProfile,
     VrRow::FgHalfLock,
+    VrRow::SubmitPose,
     VrRow::RtHistoryFix,
     VrRow::RtReflHistory,
     VrRow::EdgeFade,
@@ -204,6 +206,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "DLSS-FG (Game MVs)".into(),
             "Depth ASW (No DLSS-FG)".into(),
             "ATW Only (No FG / ASW)".into(),
+        ],
+        VrRow::SubmitPose => vec![
+            "Stamped (Default)".into(),
+            "Frame Views (Typical App)".into(),
+            "Stamped + Matching Roll".into(),
         ],
         VrRow::FgHalfLock => {
             // Live from the headset: Quest 3 runs 72/80/90/96/100/120/144 Hz.
@@ -301,6 +308,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::StereoMode => (vr::stereo_mode() as usize).min(4),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::FgHalfLock => (vr::fps_lock_mode() as usize).min(2),
+        VrRow::SubmitPose => (vr::submit_pose_mode() as usize).min(2),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
@@ -365,6 +373,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             }
         }
         VrRow::FgHalfLock => vr::set_fps_lock_mode(idx as u32),
+        VrRow::SubmitPose => vr::set_submit_pose_mode(idx as u32),
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
         VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
@@ -448,6 +457,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "Parallel/Converged Depth 3D, True Stereo (AER), Synced Stereo (Non-AER), or Mono 2D VR."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Auto/DLSS-FG modes also enable DLSS Frame Generation in Picture settings; Depth ASW / ATW Only disable FG."),
+        VrRow::SubmitPose => ("Submit Pose (SSW test)", "Experimental, live: the head pose each eye pair is submitted with, to find what Virtual Desktop SSW expects. Stamped = pose the frame was rendered with; Frame Views = the pose OpenXR gave for this frame; Stamped + Matching Roll = stamped, image roll from the same pose."),
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
