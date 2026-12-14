@@ -52,6 +52,9 @@ use windows::core::Interface;
 use crate::console::Console;
 use crate::object::This;
 
+mod bias_mask;
+pub mod nr;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` leaves the title's own, unhooked.
@@ -591,6 +594,13 @@ impl Map {
 pub(crate) struct Ngx {
     pub(crate) get_capability: GetParams,
     pub(crate) allocate: GetParams,
+    /// `NVSDK_NGX_D3D12_GetCapabilityParameters`: a map of the caller's own
+    /// with the core's capabilities in it ([`crate::dlss::nr`] makes its
+    /// feature with one).
+    pub(crate) capability: GetParams,
+    /// Keep the model directory distinct from the other NGX search paths.
+    model_dir: Option<String>,
+    extra_dirs: Vec<String>,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
@@ -608,6 +618,7 @@ unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
+/// The core, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
 }
@@ -650,7 +661,7 @@ fn core_folders() -> Vec<String> {
 }
 
 /// A text value under `HKEY_LOCAL_MACHINE`.
-fn registry_text(key: &str, value: &str) -> Option<String> {
+pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let key = wide(key);
     let value = wide(value);
@@ -817,10 +828,7 @@ pub fn prepare() -> Result<String, String> {
             let dir = std::env::current_exe().ok()?.parent()?.join("dlss");
             dir.is_dir().then(|| dir.to_string_lossy().into_owned())
         });
-    let mut search_dirs: Vec<String> = Vec::new();
-    if let Some(ref p) = model {
-        search_dirs.push(p.clone());
-    }
+    let mut extra_dirs: Vec<String> = Vec::new();
     for extra in [
         std::env::var("LARP_LATEWARP_PATH").ok(),
         std::env::var("LARP_STREAMLINE_DIR").ok(),
@@ -830,14 +838,15 @@ pub fn prepare() -> Result<String, String> {
     .flatten()
     {
         let t = extra.trim();
-        if !t.is_empty() && !search_dirs.iter().any(|d| d.eq_ignore_ascii_case(t)) {
-            search_dirs.push(t.to_owned());
+        if !t.is_empty() && !model.iter().chain(&extra_dirs).any(|d| d.eq_ignore_ascii_case(t)) {
+            extra_dirs.push(t.to_owned());
         }
     }
     // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        search_dirs
+        model
             .iter()
+            .chain(&extra_dirs)
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect::<Vec<_>>()
             .into_boxed_slice(),
@@ -871,6 +880,7 @@ pub fn prepare() -> Result<String, String> {
     if !succeeded(result) {
         return Err(format!("NGX init refused ({result:#x}; core {core})"));
     }
+    let held = lock();
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -886,6 +896,7 @@ pub fn prepare() -> Result<String, String> {
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
+    drop(held);
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
     }
@@ -901,6 +912,9 @@ pub fn prepare() -> Result<String, String> {
     let _ = NGX.set(Ngx {
         get_capability,
         allocate,
+        capability: get_capability,
+        model_dir: model.clone(),
+        extra_dirs,
         destroy,
         create,
         evaluate,
@@ -1558,13 +1572,22 @@ impl<T> FeatureSlot<T> {
     }
 }
 
-impl Feature {
-    fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
-        reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
-    }
-
-    fn evaluated(&self, dispatch: u64, result: u32) {
-        self.last_evaluated.store(if succeeded(result) { dispatch } else { 0 }, Relaxed);
+// Adapted from vaststudios #672 (e52c97c1). Return the reset NGX actually
+// used only on success. A failed RR attempt leaves SR's history independent.
+fn evaluate_with_history(
+    last_evaluated: &AtomicU64,
+    dispatch: u64,
+    reset: bool,
+    evaluate: impl FnOnce(bool) -> u32,
+) -> Result<bool, u32> {
+    let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
+    let result = evaluate(reset);
+    if succeeded(result) {
+        last_evaluated.store(dispatch, Relaxed);
+        Ok(reset)
+    } else {
+        last_evaluated.store(0, Relaxed);
+        Err(result)
     }
 }
 
@@ -1633,11 +1656,19 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    resolved_input(list, resource, crate::resource::alias_of(resource))
+}
+
+fn resolved_input<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    source: Option<This>,
+) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -1667,6 +1698,56 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+// Adapted from ZerefDragnee1l's LarpCity #1558. The title can leave the
+// reactive mask in its producer's UAV layout. input() tracks use, while
+// transitions on title textures must be recorded as enhanced barriers.
+const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+const MASK_OFFSET: usize = 0xD8;
+const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(MASK_STATE == 0x100);
+
+/// RR and its SR fallback borrow the same title texture. Restore the
+/// producer's layout once, including on a failed fallback's early return.
+struct RestoreMask<F: Fn(u32, u32)> {
+    transition: F,
+    before: u32,
+}
+
+impl<F: Fn(u32, u32)> Drop for RestoreMask<F> {
+    fn drop(&mut self) {
+        (self.transition)(MASK_READ, self.before);
+    }
+}
+
+fn reactive_input<T, F: Fn(u32, u32)>(
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
+    let Some(state) = state else { return (None, None) };
+    let Some(before) = crate::ffx::texture_legacy_state(state) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+            );
+        }
+        return (None, None);
+    };
+    // For a format alias the input path copies into an untracked placed
+    // texture in COMMON. The producer layout does not describe that copy.
+    let restore = (!placed_alias && before & MASK_READ == 0).then(|| {
+        transition(before, MASK_READ);
+        RestoreMask { transition, before }
+    });
+    match input() {
+        Some(resource) => (Some(resource), restore),
+        None => (None, None), // drop any restore guard before returning
+    }
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1691,7 +1772,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let reactive = resource(0xD8);
+    let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1809,7 +1890,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let mut code = FFX_ERROR;
+    let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
@@ -1845,7 +1926,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        let reactive = input(list, reactive);
+        let mask_state = (bias_mask::use_title()
+            && !title_mask.is_null()
+            && crate::resource::host_side(title_mask).is_some())
+            .then(|| read::<u32>(desc, MASK_STATE));
+        let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+        let (reactive, restore_mask) = reactive_input(
+            mask_state,
+            mask_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+        );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1914,28 +2005,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
-                let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
-                let (result, rr_reset) = {
+                let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                let result = {
                     let _held = lock();
-                    let rr_reset = feature.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
-                    map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                    map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                    map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                    map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
-                    map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                    feature.evaluated(dispatch, result);
-                    (result, rr_reset)
+                    evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                        map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                        map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                        map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        // SAFETY: open host list, live RR feature, guide textures and parameter map.
+                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                    })
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                if succeeded(result) {
+                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                if evaluated_reset.is_some() {
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.features[0]);
                         release_idle(&ctx.features[1]);
@@ -1959,11 +2050,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
-                    EVALUATED.fetch_add(1, Relaxed);
-                    RESETS.fetch_add(u64::from(rr_reset), Relaxed);
-                    code = FFX_OK;
-                } else {
-                    crate::rr::eval_failed(result);
                 }
             } else {
                 if made || guides.converted {
@@ -1973,12 +2059,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        if code != FFX_OK {
+        if evaluated_reset.is_none() {
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
             }
             // CheekyFoveated DLSS: when active in VR (`foveated_dlss_pct() < 100`), run NGX DLSS
-            // strictly on the sharp center subrect and fill/feather the periphery via fast bilinear
+            // strictly on the sharp center subrect and fill/feather with highlight-limited bilinear
             // compute shaders, cutting DLSS-SR GPU time by 45-80%!
             let fov_pct = if crate::vr::active() { crate::vr::foveated_dlss_pct() } else { 100 };
             let (gaze_uv, _) = crate::vr::eye_gaze_uv();
@@ -2031,9 +2117,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             } else {
                 false
             };
-            let (result, sr_reset) = {
+            let result = {
                 let _held = lock();
-                let sr_reset = feature.needs_reset(eye_dispatch, base_reset) || subrect_moved;
+                evaluate_with_history(&feature.last_evaluated, eye_dispatch, base_reset || subrect_moved, |sr_reset| {
                 set_eval_common(&map, color, dlss_out, depth, sr_vectors, exposure, jitter, scale, eval_render, eval_frame_ms, pre_exposure, sr_reset);
                 if let Some(r) = fov_rect {
                     map.set_u32(c"DLSS.Input.Color.Subrect.Base.X", r.ren_base[0]);
@@ -2056,34 +2142,32 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 // When CheekyFoveated subrects are active, omit the un-offset reactive mask
                 // (matching pre-rebase behavior so NGX doesn't read top-left reactive pixels into the fovea).
-                let sr_reactive = if fov_rect.is_some() { std::ptr::null_mut() } else { reactive.unwrap_or(std::ptr::null_mut()) };
+                let sr_reactive = if fov_rect.is_some() { std::ptr::null_mut() } else { bias_mask::for_dispatch(false, reactive, None).unwrap_or(std::ptr::null_mut()) };
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive);
                 // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.evaluated(eye_dispatch, result);
-                (result, sr_reset)
+                unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                })
             };
             // Note: DLSS-NR (DLSS 5 Neural Rendering) runs post-tonemap in `host.rs::present`
             // via `evaluate_dlss_nr()` on the display-referred sRGB HUDless frame (not here on
             // pre-tonemap linear HDR, which caused double-tonemapped / wrong colors).
-            if fov_pass_ready && succeeded(result) {
+            if fov_pass_ready && result.is_ok() {
                 if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
                     foveated::run_feather(&list.list, cres, ores, r, jitter);
                 }
             }
             state.after_foreign(list);
             list.hold(Box::new(feature));
-            if succeeded(result) {
+            evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
+            if evaluated_reset.is_some() {
                 crate::rr::took(false);
-                EVALUATED.fetch_add(1, Relaxed);
-                RESETS.fetch_add(u64::from(sr_reset), Relaxed);
-                code = FFX_OK;
-            } else {
-                once_failed("evaluating", result);
             }
         }
 
-        if code == FFX_OK {
+        drop(restore_mask);
+        if let Some(reset) = evaluated_reset {
+            EVALUATED.fetch_add(1, Relaxed);
+            RESETS.fetch_add(u64::from(reset), Relaxed);
             if dispatch == 1 {
                 tracing::info!(
                     input = format_args!("{}x{}", render[0], render[1]),
@@ -2129,7 +2213,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
-    code
+    if evaluated_reset.is_some() {
+        FFX_OK
+    } else {
+        crate::dlssfg::missed_upscale(ran.then_some(title_list));
+        FFX_ERROR
+    }
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
@@ -2182,6 +2271,140 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {
+        use super::{AtomicU64, evaluate_with_history};
+        let sr = AtomicU64::new(0);
+        let rr = AtomicU64::new(0);
+        // The caller supplies the title reset or a change of mode. A gap
+        // in this feature's dispatch numbers can also force a reset.
+        for (feature, dispatch, requested, expected) in [
+            (&sr, 1, false, false),
+            (&sr, 2, false, false),
+            (&sr, 4, false, true),
+            (&sr, 5, false, false),
+            (&sr, 6, true, true),
+            (&rr, 7, true, true),
+            (&rr, 8, false, false),
+            (&sr, 9, true, true),
+            (&sr, 10, false, false),
+        ] {
+            let published = evaluate_with_history(feature, dispatch, requested, |reset| {
+                assert_eq!(reset, expected, "NGX dispatch {dispatch}");
+                1
+            });
+            assert_eq!(published, Ok(expected), "generation dispatch {dispatch}");
+        }
+    }
+
+    #[test]
+    fn frame_history_only_publishes_the_successful_fallback() {
+        use super::{AtomicU64, evaluate_with_history};
+        const FAILED: u32 = 0xBAD0_0001;
+        // A failed switch away from continuous SR must not reset SR.
+        // Conversely, falling back from continuous RR must reset SR.
+        for was_rr in [false, true] {
+            let rr = AtomicU64::new(if was_rr { 5 } else { 4 });
+            let sr = AtomicU64::new(if was_rr { 4 } else { 5 });
+            let attempt = evaluate_with_history(&rr, 6, !was_rr, |reset| {
+                assert_eq!(reset, !was_rr);
+                FAILED
+            });
+            assert_eq!(attempt, Err(FAILED));
+            assert_eq!(evaluate_with_history(&sr, 6, was_rr, |_| 1), Ok(was_rr));
+            assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(false));
+        }
+        let sr = AtomicU64::new(5);
+        assert_eq!(evaluate_with_history(&sr, 6, false, |_| FAILED), Err(FAILED));
+        assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(true));
+    }
+
+    #[test]
+    fn reactive_mask_missing_or_invalid_does_not_bind_or_transition() {
+        // None covers an opt-out, null resource or absent host copy. The
+        // unsupported state must not accidentally turn into COMMON.
+        for state in [None, Some(0), Some(1 << 7), Some(1 << 6), Some(0x8000_0004), Some(2 | 4)] {
+            let (input, restore) = super::reactive_input::<u32, _>(
+                state,
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || panic!("unexpected input"),
+            );
+            assert_eq!(input, None);
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_alias_keeps_the_copy_destination_in_common() {
+        let (input, restore) = super::reactive_input(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            true,
+            |_, _| panic!("producer state does not apply to the alias"),
+            || Some(7),
+        );
+        assert_eq!(input, Some(7));
+        assert!(restore.is_none());
+    }
+
+    #[test]
+    fn reactive_mask_compute_read_needs_no_transition() {
+        for state in [4, 4 | 8, 4 | 16] {
+            let (input, restore) = super::reactive_input(
+                Some(state),
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || Some(7),
+            );
+            assert_eq!(input, Some(7));
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_scopes_both_evaluations_and_restores_on_early_exit() {
+        use std::cell::RefCell;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step { Barrier(u32, u32), Lookup, Rr, Sr }
+        use Step::*;
+        for (state, before) in [(1, 0), (2, 8), (8, 0x80), (16, 0x800), (32, 0x400), (256, 4), (512, 0x10)] {
+            for (found, rr_ok, sr_ready) in [(false, false, false), (true, true, false), (true, false, false), (true, false, true)] {
+                let trace = RefCell::new(Vec::new());
+                let execute = || {
+                    let (input, restore) = super::reactive_input(
+                        Some(state),
+                        false,
+                        |from, to| trace.borrow_mut().push(Barrier(from, to)),
+                        || {
+                            trace.borrow_mut().push(Lookup);
+                            found.then_some(7)
+                        },
+                    );
+                    if !found {
+                        assert_eq!(input, None);
+                        assert!(restore.is_none());
+                        return;
+                    }
+                    assert_eq!(input, Some(7));
+                    trace.borrow_mut().push(Rr);
+                    if !rr_ok {
+                        if !sr_ready {
+                            return; // failure to create the fallback feature
+                        }
+                        trace.borrow_mut().push(Sr);
+                    }
+                    drop(restore);
+                };
+                execute();
+                let mut expected = vec![Barrier(before, 0x40), Lookup];
+                if found { expected.push(Rr); }
+                if sr_ready { expected.push(Sr); }
+                expected.push(Barrier(0x40, before));
+                assert_eq!(trace.into_inner(), expected);
+            }
+        }
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
@@ -2336,9 +2559,9 @@ mod tests {
 }
 
 /// Native CheekyFoveated DLSS D3D12 compute pass:
-/// 1. `CS_Periph`: fast bilinear upscale of `color` into the peripheral border of `out`.
+/// 1. `CS_Periph`: highlight-limited bilinear upscale of `color` into the peripheral border of `out`.
 /// 2. NGX DLSS runs exclusively on the sharp centered subrect (`fov_ren` -> `fov_out`).
-/// 3. `CS_Feather`: smooth 48 px seam feather inside the subrect boundary.
+/// 3. `CS_Feather`: smooth up to 24 px seam feather inside the subrect boundary.
 mod foveated {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -2371,12 +2594,46 @@ Texture2D<float4> src_color : register(t0);
 RWTexture2D<float4> dst_out : register(u0);
 SamplerState lin_clamp      : register(s0);
 
-float2 map_uv(uint2 p) {
+float2 render_pixel(uint2 p) {
     // Compensate for TAA subpixel render jitter so the peripheral region stays rock-steady
     // instead of shimmering at 30-60 Hz!
     float2 ren_px = ((float2(p) + 0.5) / float2((float)out_w, (float)out_h)) * float2((float)ren_w, (float)ren_h);
     ren_px = clamp(ren_px - float2(jitter_x, jitter_y), float2(0.5, 0.5), float2((float)ren_w - 0.5, (float)ren_h - 0.5));
-    return ren_px / float2((float)tex_w, (float)tex_h);
+    return ren_px;
+}
+
+float brightness(float3 c) {
+    return max(0.0, dot(c,float3(0.2126,0.7152,0.0722)));
+}
+
+float nearby(float2 p) {
+    // Never sample unrendered allocation padding, including at gaze limits.
+    float2 uv=clamp(p,0.5,float2(ren_w,ren_h)-0.5)/float2(tex_w,tex_h);
+    return brightness(src_color.SampleLevel(lin_clamp,uv,0).rgb);
+}
+
+float4 peripheral(uint2 id) {
+    float2 p=render_pixel(id);
+    float4 c=src_color.SampleLevel(lin_clamp,p/float2(tex_w,tex_h),0);
+    float y=brightness(c.rgb);
+    // Look beyond even a 4x4 coarse shading block. Supporting samples
+    // on opposite sides keep extended highlights and thin lines intact.
+    // Early exits avoid diagonal fetches in flat regions.
+    const float r=2.5;
+    float floorY=0.015;
+    [branch] if(y>floorY) {
+        float support=min(nearby(p+float2(r,0)),nearby(p-float2(r,0)));
+        support=max(support,min(nearby(p+float2(0,r)),nearby(p-float2(0,r))));
+        [branch] if(y>2.0*support+floorY) {
+            support=max(support,min(nearby(p+float2(r,r)),nearby(p-float2(r,r))));
+            support=max(support,min(nearby(p+float2(r,-r)),nearby(p-float2(r,-r))));
+            // Preserve hue and alpha. Compress only excess peak energy.
+            float limit=2.0*support+floorY;
+            float excess=max(0.0,y-limit);
+            c.rgb*=min(1.0,(limit+excess/(1.0+excess/(0.5*limit)))/y);
+        }
+    }
+    return c;
 }
 
 [RootSignature(RS)]
@@ -2386,7 +2643,7 @@ void CS_Periph(uint3 tid : SV_DispatchThreadID) {
         return;
     if (tid.x >= sub_x0 && tid.x < sub_x0 + sub_w && tid.y >= sub_y0 && tid.y < sub_y0 + sub_h)
         return;
-    dst_out[tid.xy] = src_color.SampleLevel(lin_clamp, map_uv(tid.xy), 0.0);
+    dst_out[tid.xy] = peripheral(tid.xy);
 }
 
 [RootSignature(RS)]
@@ -2401,7 +2658,7 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         return;
     uint2 op = uint2(sub_x0 + tid.x, sub_y0 + tid.y);
     float t = smoothstep(0.0, 1.0, ((float)d + 0.5) / (float)feather);
-    float4 periph = src_color.SampleLevel(lin_clamp, map_uv(op), 0.0);
+    float4 periph = peripheral(op);
     float4 dlss = dst_out[op];
     dst_out[op] = lerp(periph, dlss, t);
 }
@@ -2614,7 +2871,7 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
                 static LOGGED_PERIPH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED_PERIPH.swap(true, Relaxed) {
                     crate::vr::log_msg(&format!(
-                        "vr: Cheeky CS_Periph active (color_fmt={}, out_fmt={}, ren={}x{}, out={}x{}, sub=[{},{} {}x{}])",
+                        "vr: Cheeky CS_Periph highlight filter active (color_fmt={}, out_fmt={}, ren={}x{}, out={}x{}, sub=[{},{} {}x{}])",
                         cdesc.Format.0, odesc.Format.0, r.render[0], r.render[1], r.upscale[0], r.upscale[1],
                         r.out_base[0], r.out_base[1], r.fov_out[0], r.fov_out[1]
                     ));
@@ -2635,6 +2892,9 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
     pub(super) fn run_feather(list: &ID3D12GraphicsCommandList, color: &ID3D12Resource, out: &ID3D12Resource, r: FoveatedRect, jitter: [f32; 2]) {
         let _ = bind_and_dispatch(list, color, out, r, jitter, true);
     }
+
+    #[cfg(test)]
+    mod hdr_test { include!("cheeky_test.rs"); }
 
     #[test]
     fn verify_shaders_compile() {
@@ -2799,7 +3059,7 @@ mod neural_rendering {
         ngx: &Ngx,
         list: &HostList,
         shown: &crate::resource::HostTexture,
-        inputs: &crate::dlssfg::NrInputs,
+        inputs: &crate::dlssfg::VrNrInputs,
         size: [u32; 2],
         fov_rect: Option<super::foveated::FoveatedRect>,
         nr_mode: u32,
@@ -3811,4 +4071,3 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
     }
 }
-

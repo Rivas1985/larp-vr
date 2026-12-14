@@ -8,6 +8,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::transition;
 
+#[path="hybrid.rs"]
+pub(crate) mod hybrid;
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
 // 63 constants + one descriptor table use all 64 root-signature DWORDs.
@@ -17,6 +19,7 @@ const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 const TABLES: u32 = 32;
 
+pub(crate) const F_PREDICT:u32=1<<15;
 pub(crate) const F_HYBRID: u32 = 1 << 13;
 pub(crate) const F_FOLLOW: u32 = 1 << 14;
 pub(crate) const F_AFW: u32 = 1 << 12;
@@ -778,6 +781,11 @@ mod tests {
             let model = std::env::var_os("LARP_MODEL").is_some();
             c.flags = F_HIDE_UI_CENTER | F_HAS_UI | F_AER;
             if !idle { c.flags |= F_RETICLE; }
+            let yaw = if std::env::var_os("LARP_TEST_PREDICT").is_some(){
+                c.flags |= F_PREDICT | F_AFW;
+                c.asw_r[0]=0.025;
+                0.025
+            }else{0.};
             let (x,y) = if std::env::var_os("LARP_OFFSET").is_some() { (0.28f32,-0.18f32) } else { (0.,0.) };
             c.reticle_tx = x;
             c.reticle_ty = y;
@@ -813,7 +821,8 @@ mod tests {
                         fp.Footprint.RowPitch as usize * j).cast::<u32>(),eye_w as usize);
                     let center = (if eye==0 {1.0} else {0.85}) * eye_w as f32 / 1.85;
                     let dx = if eye==0 {0.0026} else {-0.0026};
-                    let projected = (k*(x+dx)+s)/(k-s*(x+dx));
+                    let target=(x+dx-yaw)/(1.+yaw*(x+dx));
+                    let projected = (k*target+s)/(k-s*target);
                     let px = (center + projected * eye_w as f32 / 1.85) as usize;
                     let py = ((0.95-y/(k-s*(x+dx)))*eye_h as f32/1.9) as usize;
                     let pixel = row(py)[px];

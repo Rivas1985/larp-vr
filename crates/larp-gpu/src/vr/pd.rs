@@ -24,6 +24,11 @@ unsafe extern "C" {
         jx: f32,
         jy: f32,
         jittered: i32,
+        prior: *mut c_void,
+        prior_depth: *mut c_void,
+        cutoff: f32,
+        old_x: f32,
+        old_y: f32,
     ) -> i32;
 }
 
@@ -35,6 +40,8 @@ pub(super) fn record(
     color: &ID3D12Resource,
     d: &DepthSnapshot,
     c: &StereoConstants,
+    prior: &ID3D12Resource,
+    old: &DepthSnapshot,
 ) -> Option<ID3D12Resource> {
     if !d.depth_inverted || c.asw_stale_eye > 1 {
         return None;
@@ -43,8 +50,19 @@ pub(super) fn record(
     let motion = d.motion.as_ref()?;
     let cam = d.cam_mtx.as_ref()?;
     let mut out = std::ptr::null_mut();
+    let distance = match afw_near() {
+        0 => 0.,
+        n => (n + 1) as f32 * 0.25 * world_scale(),
+    };
+    let prior_depth = old.depth.as_ref()?;
+    let cutoff = if distance > 0. && old.render == d.render
+        && unsafe { prior_depth.GetDesc().Format == depth.GetDesc().Format
+            && prior.GetDesc().Format == color.GetDesc().Format }
+    {
+        d.near / distance
+    } else { 0. };
     // SAFETY: the bridge records synchronously and retains only its own textures.
-    // The VR worker holds all three inputs through fence completion.
+    // The VR worker holds the current and prior inputs through fence completion.
     let status = unsafe {
         larp_pd_warp(
             device.as_raw(),
@@ -68,6 +86,7 @@ pub(super) fn record(
             d.jitter[0],
             d.jitter[1],
             i32::from(d.vectors_jittered),
+            prior.as_raw(), prior_depth.as_raw(), cutoff, old.jitter[0], old.jitter[1],
         )
     };
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

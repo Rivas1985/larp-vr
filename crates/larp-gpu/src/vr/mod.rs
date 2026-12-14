@@ -13,8 +13,10 @@
 
 pub mod openxr;
 mod stereo;
+mod prediction;
+pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
+pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
 pub(crate) mod cadence;
 #[cfg(test)]
@@ -94,7 +96,7 @@ static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
 /// Unused legacy atomic kept for API compatibility (Vertical FOV is controlled by `CAM_FOV_DEG`).
 static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
 /// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = AER + AFW, 3 = Synced Stereo,
-/// 4 = Mono, 5 = AER + AFW + post-reconstruction DLSS FG (default).
+/// 4 = Mono, 5 = AFW + DLSS FG (default), 6 = Hybrid, 7 = Hybrid + DLSS FG.
 static STEREO_MODE: AtomicU32 = AtomicU32::new(AFW_FG_STEREO);
 /// OFXR / VR Frame Reprojection mode:
 ///   0 = Auto (Depth3D Game-MV FG, Synced DLSS-FG Optical Flow)
@@ -673,6 +675,8 @@ pub fn active() -> bool {
             let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.00, 0.5, 2.5);
             let cam_fov = parse_f32_env("LARP_VR_CAM_FOV", 95.0, 0.0, 115.0);
             let stereo_mode = match std::env::var("LARP_VR_STEREO").ok().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "hybrid" || s == "6" => 6,
+                Some(ref s) if s == "hybrid_fg" || s == "7" => 7,
                 Some(ref s) if s == "afw_fg" || s == "5" => 5u32,
                 Some(ref s) if s == "mono" || s == "flat" || s == "2d" || s == "4" => 4u32,
                 Some(ref s) if s == "synced" || s == "seq" || s == "3" => 3u32,
@@ -790,6 +794,8 @@ pub fn save_settings() {
          adaptive_lod = {}\n\
          pacing_trace = {}\n\
          hud_follow = {}\n\
+         camera_prediction = {}\n\
+         afw_near = {}\n\
          hybrid_fill = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
@@ -832,6 +838,8 @@ pub fn save_settings() {
         adaptive_lod(),
         pacing_trace(),
         hud_follow(),
+        camera_prediction(),
+        afw_near(),
         hybrid_fill(),
         wrist_pitch_deg(),
         tracked_hands(),
@@ -910,6 +918,8 @@ fn load_saved_settings() {
             "adaptive_lod" => if let Ok(n) = val.parse::<u32>() { set_adaptive_lod(n); loaded += 1; },
             "pacing_trace" => if let Ok(n) = val.parse::<u32>() { set_pacing_trace(n); loaded += 1; },
             "hud_follow" => if let Ok(n) = val.parse::<u32>() { set_hud_follow(n); loaded += 1; },
+            "camera_prediction" => if let Ok(n) = val.parse::<u32>() { set_camera_prediction(n); loaded += 1; },
+            "afw_near" => if let Ok(n) = val.parse::<u32>() { set_afw_near(n); loaded += 1; },
             "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
@@ -1133,10 +1143,61 @@ pub fn set_vfov_clamp_deg(deg: u32) {
 pub fn stereo_mode() -> u32 {
     STEREO_MODE.load(Ordering::Relaxed)
 }
+// Snapshot both settings independently. Theater sizes are display IDs only.
+#[derive(Clone,Copy)]
+struct FrameModes { display: u32, stereo: u32 }
+
+impl FrameModes {
+    fn tangents(self, vfov:f32, aspect:f32, overlay_open:bool, head_on:bool,
+        fixed_tw:f32, fscale:f32, hfov_deg:u32, menu_deg:u32) -> (f32,f32) {
+        if overlay_open {
+            // F10 menu: compact 0.70x panel right in front of you.
+            let th = ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0);
+            (th * aspect, th)
+        } else if self.display != 0 {
+            // Explicit 3D Screen (Theater) mode with user-chosen screen size.
+            let screen_scale = match self.display {
+                1 => 0.60, // Small
+                2 => 0.85, // Medium
+                3 => 1.15, // Large
+                _ => 1.50, // IMAX
+            };
+            let th = ((vfov * 0.5).tan() * screen_scale).clamp(0.20, 2.5);
+            (th * aspect, th)
+        } else if !head_on {
+            // In-game title/pause menus & cutscenes: a floating screen of a fixed height
+            // (F10 -> VR -> Menu & Cutscene Screen), or 0.70x the title's FOV if set to follow it.
+            let deg = menu_deg;
+            let th = if deg > 0 {
+                (deg as f32 * 0.5).to_radians().tan()
+            } else {
+                ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0)
+            };
+            (th * aspect, th)
+        } else if fixed_tw > 0.1 {
+            (fixed_tw, fixed_tw / aspect)
+        } else {
+            // Exact 1:1 pinhole match to the title's rendered Vertical FOV (`th = tan(vfov/2)`),
+            // with optional direct Horizontal FOV override (`hfov_clamp_deg`).
+            let th = ((vfov * 0.5).tan() * fscale.max(0.5)).clamp(0.25, 2.5);
+            let tw = if hfov_deg > 0 {
+                (hfov_deg as f32 * 0.5).to_radians().tan().clamp(0.35, 3.0)
+            } else {
+                (th * aspect).clamp(0.35, 3.0)
+            };
+            (tw, th)
+        }
+    }
+}
+
 const AFW_MODE: u32 = 6;
 const AFW_FG_STEREO: u32 = 5;
+const HYBRID:u32=6;
+const HYBRID_FG:u32=7;
+pub fn hybrid_selected()->bool { matches!(stereo_mode(),HYBRID|HYBRID_FG) }
+/// Both post-reconstruction modes share the per-eye generator and cadence.
 pub fn afw_fg_selected() -> bool {
-    stereo_mode() == AFW_FG_STEREO
+    matches!(stereo_mode(),AFW_FG_STEREO|HYBRID_FG)
 }
 
 fn frame_gen_preference(mode: u32) -> u32 {
@@ -1146,7 +1207,7 @@ fn frame_gen_preference(mode: u32) -> u32 {
 // Derive the effective mode on every path, including startup and INI reload.
 // Never write the temporary AER override over the user's other modes' preference.
 fn effective_ofxr(stereo: u32, preference: u32) -> u32 {
-    if matches!(stereo, 2 | AFW_FG_STEREO) { AFW_MODE } else { preference }
+    if matches!(stereo, 2 | AFW_FG_STEREO | HYBRID | HYBRID_FG) { AFW_MODE } else { preference }
 }
 
 pub fn ofxr_mode() -> u32 {
@@ -1174,13 +1235,13 @@ pub fn ofxr_allow_asw() -> bool {
     ofxr_mode() != 4
 }
 pub fn set_stereo_mode(mode: u32) {
-    STEREO_MODE.store(mode.min(AFW_FG_STEREO), Ordering::Relaxed);
+    STEREO_MODE.store(mode.min(HYBRID_FG), Ordering::Relaxed);
 }
 pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
 }
 pub fn stereo_aer() -> bool {
-    matches!(stereo_mode(), 2 | AFW_FG_STEREO)
+    matches!(stereo_mode(), 2 | AFW_FG_STEREO | HYBRID | HYBRID_FG)
 }
 pub fn stereo_synced() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 3
@@ -1190,7 +1251,7 @@ pub fn stereo_mono() -> bool {
 }
 /// True when either True Geometric Stereo mode (AER or Synced Sequential) is active.
 pub fn stereo_true() -> bool {
-    matches!(stereo_mode(), 2 | 3 | AFW_FG_STEREO)
+    matches!(stereo_mode(), 2 | 3 | AFW_FG_STEREO | HYBRID | HYBRID_FG)
 }
 pub fn synced_next_pass() -> u32 {
     let next = SYNCED_PASS.fetch_add(1, Ordering::AcqRel) & 1;
@@ -1651,6 +1712,7 @@ pub fn clear_head_delta() {
 
 #[derive(Clone)]
 pub(crate) struct DepthSnapshot {
+    pub reset: bool,
     pub depth: Option<Arc<ID3D12Resource>>,
     pub motion: Option<Arc<ID3D12Resource>>,
     pub motion_scale: [f32; 2],
@@ -1688,14 +1750,35 @@ pub(crate) fn valid_afw_vectors(vectors: &ID3D12Resource, render: [u32; 2]) -> b
         && stereo::motion_format(d.Format).is_some()
 }
 
-fn afw_pair(old: &DepthSnapshot, new: &DepthSnapshot) -> bool {
+// Hybrid must never fall through to presenting two unrelated raw eyes.
+// Keep stereo with current depth alone during a history reset. If the game
+// stops supplying depth, hold one consistent eye for both views temporarily.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HybridPath { Pair, Fresh, Shared }
+fn hybrid_path(pair:bool, depth:bool)->HybridPath {
+    if pair { HybridPath::Pair } else if depth { HybridPath::Fresh } else { HybridPath::Shared }
+}
+#[derive(Default)]
+struct HybridFov { last:Option<(u64,f32)> }
+impl HybridFov {
+    fn observe(&mut self,now:u64,measured:f32,has_depth:bool)->f32 {
+        if !has_depth && let Some((at,prev))=self.last
+            && now.saturating_sub(at)<120 && (measured-prev).abs()>0.12 {
+            return prev;
+        }
+        self.last=Some((now,measured));
+        measured
+    }
+}
+
+fn afw_pair(old: &DepthSnapshot, new: &DepthSnapshot, hybrid:bool) -> bool {
     old.seq.checked_add(1) == Some(new.seq)
         && old.render == new.render
         && old.depth_inverted == new.depth_inverted
         && (old.fov_rad - new.fov_rad).abs() < 0.01
         && (old.near - new.near).abs() < 0.001
         && old.depth.is_some() && new.depth.is_some()
-        && new.motion.is_some()
+        && (if hybrid { !new.reset } else { new.motion.is_some() })
 }
 
 static LATEST_DEPTH: Mutex<Option<DepthSnapshot>> = Mutex::new(None);
@@ -2485,6 +2568,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut last_game_pitch: Option<f32> = None;
     let mut gpu_inputs = Vec::<DepthSnapshot>::new();
     let mut post = crate::dlssfg::afw::Interpolator::default();
+    let mut hybrid_state = None;
+    let mut hybrid_fov=HybridFov::default();
+    let mut recovery_counts=[0u32;2];
+    let mut last_projection = stereo_mode();
+    let mut hybrid_error = false;
     let mut post_frames = 0u64;
     let mut period = cadence::Period::default();
     let mut eye_spacing = cadence::EyeSpacing::default();
@@ -2644,7 +2732,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             prev_raw_head = None;
         }
         let overlay_open = crate::overlay::menu_shown();
-        let mode = DISPLAY_MODE.load(Ordering::Relaxed);
+        let modes = FrameModes { display: DISPLAY_MODE.load(Ordering::Relaxed), stereo: stereo_mode() };
         if RECENTER_REQ.swap(false, Ordering::AcqRel) || pose_snapped || ref_quat.is_none() {
             RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
             recenter_level_frames = 45;
@@ -2770,7 +2858,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             recenter_gen: RECENTER_GEN.load(Ordering::Relaxed),
         };
 
-        let head_on = mode == 0 && camera_hook_recently_live() && !overlay_open;
+        let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open;
         // Re-zero 6DoF origin whenever gameplay head-tracking starts (so headset sitting on desk
         // during loading never leaves the player 0.75 m too tall!).
         if head_on && !was_head_on && frame.position_valid {
@@ -2998,7 +3086,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
         }
 
-        let post_selected = afw_fg_selected();
+        let projection=modes.stereo;
+        let hybrid=matches!(projection,HYBRID|HYBRID_FG);
+        let post_selected=matches!(projection,AFW_FG_STEREO|HYBRID_FG);
+        if projection!=last_projection && gpu_inputs.is_empty() {
+            // Never pair frames across reconstruction methods.
+            post=Default::default();
+            hybrid_state=None;
+            hybrid_error=false;
+            midpoint_time=None;
+            mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
+            mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+            meter.publish(elapsed_ms(),None);
+            last_projection=projection;
+        }
         if !post_selected && gpu_inputs.is_empty() && post.has_resources() {
             meter.publish(elapsed_ms(), None);
             post = Default::default();
@@ -3016,6 +3117,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
         let previous_midpoint = midpoint_time.take();
         let mut afw_old = None;
+        let mut recovery=HybridPath::Pair;
+        if !hybrid || !use_aer { hybrid_fov=HybridFov::default(); }
         let aer_pair = if use_aer {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
             // pick_ready leaves the selected pair at the queue fronts. When the
@@ -3088,14 +3191,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let (stale, fresh) = if stale_eye == 0 { (fl, fr) } else { (fr, fl) };
                     if afw_enabled() && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 80
                         && let (Some(old), Some(new)) = (&stale.depth, &fresh.depth)
-                        && afw_pair(old, new)
+                        && afw_pair(old, new, hybrid)
                     {
                         afw_old = Some(old.clone());
+                    }
+                    if hybrid {
+                        recovery=hybrid_path(afw_old.is_some(),fresh.depth.as_ref().is_some_and(|d| d.depth.is_some()));
+                        if recovery==HybridPath::Fresh {
+                            afw_old=fresh.depth.clone();
+                        }
                     }
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
                     let mut asw_r = [0.0f32; 3];
-                    if afw_old.is_none() && crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
+                    if !hybrid && afw_old.is_none() && crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
                         // Compute smooth camera-local velocity strictly from consecutive LEFT-eye
                         // frames (`fl_curr - fl_prev`) instead of cross-eye `fl - fr`, so Synced
                         // Sequential (`dt = 0` on Pass 1) never oscillates between 0 and 2x or
@@ -3153,7 +3262,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     } else {
                         fresh.ui.clone()
                     };
-                    Some((
+                    if recovery==HybridPath::Shared {
+                        // Normally use the left image even on a right-eye tick.
+                        // Do not freeze on a stale left queue after a cut.
+                        let one=if fresh.pose_ms.saturating_sub(fl.pose_ms)<=65 {fl}else{fresh};
+                        Some((one.color.clone(),None,one.ui.clone(),one.format,one.width,one.height,
+                            None,one.live_fov_rad,one.fence_val,one.pose_ms,one.pose_ms,one.stamped_q,None,
+                            dt_game_ms,[0.;3],[0.;3],2u32))
+                    } else { Some((
                         fl.color.clone(),
                         Some(fr.color.clone()),
                         pair_ui,
@@ -3171,13 +3287,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         asw_l,
                         asw_r,
                         stale_eye,
-                    ))
+                    )) }
                 }
                 _ => None,
             }
         } else {
             None
         };
+        if hybrid && use_aer && aer_pair.is_none() {recovery=HybridPath::Shared;}
         if previous_midpoint.is_some() && aer_pair.is_none() {
             mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
@@ -3283,6 +3400,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 .map(|d| (d.render[0].max(1), d.render[1].max(1)))
                 .unwrap_or((src_w.max(1), src_h.max(1)));
 
+            // Keep the work textures across missing-depth frames. Reallocating
+            // two full-resolution eye buffers twice during a cut causes a hitch.
+            let (rw,rh)=if recovery==HybridPath::Shared && depth_snap.is_none(){
+                (stereo.rw,stereo.rh)
+            }else{(rw,rh)};
             if stereo.rw != rw || stereo.rh != rh {
                 if fence_val > 0 {
                     unsafe {
@@ -3317,6 +3439,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 .or_else(|| depth_snap.as_ref().map(|d| d.fov_rad))
                 .filter(|&f| f.is_finite() && (0.45..=2.8).contains(&f))
                 .unwrap_or(fallback_fov);
+            let vfov=if hybrid && use_aer {
+                let measured=depth_snap.as_ref().map(|d|d.fov_rad)
+                    .filter(|v|(0.45..=2.8).contains(v));
+                hybrid_fov.observe(now_ms,vfov,measured.is_some() && recovery!=HybridPath::Shared)
+            }else{vfov};
             {
                 static LAST_FOV_BITS: AtomicU32 = AtomicU32::new(0);
                 static FOV_LOG_CNT: AtomicU32 = AtomicU32::new(0);
@@ -3337,44 +3464,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             let fixed_tw = FIXED_TW_X1000.load(Ordering::Relaxed) as f32 * 0.001;
             let fscale = fov_scale();
-            let (tw, th) = if overlay_open {
-                // F10 menu: compact 0.70x panel right in front of you.
-                let th = ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0);
-                (th * aspect, th)
-            } else if mode != 0 {
-                // Explicit 3D Screen (Theater) mode with user-chosen screen size.
-                let screen_scale = match mode {
-                    1 => 0.60, // Small
-                    2 => 0.85, // Medium
-                    3 => 1.15, // Large
-                    _ => 1.50, // IMAX
-                };
-                let th = ((vfov * 0.5).tan() * screen_scale).clamp(0.20, 2.5);
-                (th * aspect, th)
-            } else if !head_on {
-                // In-game title/pause menus & cutscenes: a floating screen of a fixed height
-                // (F10 -> VR -> Menu & Cutscene Screen), or 0.70x the title's FOV if set to follow it.
-                let deg = menu_screen_deg();
-                let th = if deg > 0 {
-                    (deg as f32 * 0.5).to_radians().tan()
-                } else {
-                    ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0)
-                };
-                (th * aspect, th)
-            } else if fixed_tw > 0.1 {
-                (fixed_tw, fixed_tw / aspect)
-            } else {
-                // Exact 1:1 pinhole match to the title's rendered Vertical FOV (`th = tan(vfov/2)`),
-                // with optional direct Horizontal FOV override (`hfov_clamp_deg`).
-                let th = ((vfov * 0.5).tan() * fscale.max(0.5)).clamp(0.25, 2.5);
-                let hfov_deg = hfov_clamp_deg();
-                let tw = if hfov_deg > 0 {
-                    (hfov_deg as f32 * 0.5).to_radians().tan().clamp(0.35, 3.0)
-                } else {
-                    (th * aspect).clamp(0.35, 3.0)
-                };
-                (tw, th)
-            };
+            let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
 
             let dx = frame.views[1].pose.position.x - frame.views[0].pose.position.x;
             let dy = frame.views[1].pose.position.y - frame.views[0].pose.position.y;
@@ -3441,7 +3531,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let has_depth_tex = depth_snap.as_ref().is_some_and(|d| d.depth.is_some());
             if color_r.is_some() {
                 flags |= F_AER;
-            } else if stereo_mono() || !has_depth_tex || ipd_m <= 1e-5 {
+            } else if recovery==HybridPath::Shared || stereo_mono() || !has_depth_tex || ipd_m <= 1e-5 {
                 flags |= F_FLAT;
             }
             let mut ui_scale=1.0;
@@ -3609,6 +3699,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let xr_eye_r = &xr.eyes[1].images[frame.image_indices[1] as usize];
             let depth_seq = depth_snap.as_ref().map_or(0, |d| d.seq);
 
+            let mut prediction_active=false;
+            let mut hybrid_active = false;
             let mut pd_active = false;
             let mut midpoint = false;
             let rec = (|| -> Result<bool, String> {
@@ -3621,9 +3713,35 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let mut right = color_r.as_ref();
                 let reconstructed;
                 let generated;
-                if stereo_aer() && let Some((_, fresh)) = afw && let Some(r) = right {
+                let hybrid_output;
+                if hybrid && let Some((old,fresh))=afw && let Some(r)=right {
+                    let history=recovery==HybridPath::Pair;
+                    let newest=if asw_stale==0 {r}else{left};
+                    let inputs=if history {[left,r]}else{[newest,newest]};
+                    if !history && post_selected {post.interrupt();}
+                    match stereo::hybrid::Hybrid::record(&mut hybrid_state,&device,&list,inputs,old,fresh,&c,(history && post_selected).then_some(&mut post)) {
+                        Ok(result)=>{
+                            hybrid_output=result;
+                            if asw_stale==0 { left=&hybrid_output.0; } else { right=Some(&hybrid_output.0); }
+                            if let Some(pair)=&hybrid_output.1 {
+                                left=&pair[0];right=Some(&pair[1]);midpoint=true;
+                            }
+                            c.asw_stale_eye=2;
+                            c.flags |= 1<<16; // distinguish cached Hybrid and AFW images
+                            hybrid_active=true;
+                        }
+                        Err(reason)=>{
+                            if !hybrid_error {vr_log(&format!("vr: Hybrid unavailable, using one shared image: {reason}"));hybrid_error=true;}
+                            c.flags &= !(stereo::F_AFW|stereo::F_HYBRID|F_AER);
+                            c.flags |= F_FLAT;
+                            right=None;
+                            recovery=HybridPath::Shared;
+                            if let Some(q)=stamped_l {atw_render_q=q;}
+                        }
+                    }
+                } else if !hybrid && matches!(projection,2|AFW_FG_STEREO) && let Some((old, fresh)) = afw && let Some(r) = right {
                     let current = if asw_stale == 0 { r } else { left };
-                    reconstructed = pd::record(&device, &vr_queue, &list, current, fresh, &c);
+                    reconstructed = pd::record(&device, &vr_queue, &list, current, fresh, &c, if asw_stale == 0 { left } else { r }, old);
                     if let Some(other) = &reconstructed {
                         if asw_stale == 0 { left = other; } else { right = Some(other); }
                         if post_selected {
@@ -3640,7 +3758,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         pd_active = true;
                     }
                 }
-                if post_selected && !pd_active { post.interrupt(); }
+                if post_selected && !pd_active && !hybrid_active { post.interrupt(); }
+                if (hybrid_active || pd_active) && camera_prediction()!=0 && head_on && !overlay_open {
+                    // A displayed midpoint is half a game frame older than the
+                    // fresh endpoint. Both eyes must use exactly the same horizon.
+                    let age=now_ms.saturating_sub(pose_ms_l.max(pose_ms_r))
+                        + if midpoint {dt_game_ms/2} else {0}
+                        + (frame.predicted_display_period.max(0) as u64 / 2_000_000);
+                    if let Some((pos,angles))=prediction::offset(age) {
+                        prediction_active=true;
+                        c.flags |= stereo::F_PREDICT;
+                        c.asw_l=pos;
+                        c.asw_r=angles;
+                    }
+                }
                 let hit = stereo.record(
                     &device,
                     &list,
@@ -3693,6 +3824,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 }
                 gpu_inputs.extend(depth_snap.iter().cloned());
                 gpu_inputs.extend(afw_old.iter().cloned());
+                match recovery {
+                    HybridPath::Fresh=>recovery_counts[0]+=1,
+                    HybridPath::Shared=>recovery_counts[1]+=1,
+                    _=>{}
+                }
                 let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
                 if pace_last_copy != 0 {
                     if copy_val == pace_last_copy {
@@ -3712,6 +3848,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         "vr: pacing (last 300 submits): repeats={pace_repeats}, skipped={pace_skipped}, longest repeat run={pace_run_max}, lock={}",
                         lock_label()
                     ));
+                    if hybrid {
+                        vr_log(&format!("vr: Hybrid recovery last 300 submits: current depth only={}, shared view={}",recovery_counts[0],recovery_counts[1]));
+                    }
+                    recovery_counts=[0;2];
                     if post_selected {
                         let resets = post.take_resets();
                         vr_log(&format!("vr: FG history restarts [start, sequence, eye, spacing, FOV, timeout]={resets:?}, IPD={:.1}mm filtered_samples={}",ipd_mm(),eye_spacing.suppressed));
@@ -3734,8 +3874,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let shown = cadence::shown_fps().unwrap_or(0.0);
                     let off = six_dof_offset();
                     let (gaze, et) = eye_gaze_uv();
+                    let display_id=modes.display;
+                    if hybrid_active && let Some((old,d))=afw {
+                        let delta = d.cam_mtx.zip(old.cam_mtx).map(|(a,b)| {
+                            let side=if asw_stale==0 {-1.0}else{1.0};
+                            (0..3).map(|i|(b[3][i]-a[3][i])*a[0][i]).sum::<f32>()*side*1000.
+                        });
+                        vr_log(&format!("vr: Hybrid guides seq={} stale={} mv={} scale={:?} jittered={} near={:.5} far={:.1} inverted={} depth_fov={:.2} lateral_mm={delta:?}",
+                            d.seq,asw_stale,d.motion.is_some(),d.motion_scale,d.vectors_jittered,d.near,d.far,d.depth_inverted,d.fov_rad.to_degrees()));
+                    }
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, hybrid={hybrid_active}, prediction={prediction_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, display={display_id}, tangents=[{tw:.4},{th:.4}])",
                         vfov.to_degrees(),
                         head_on,
                         stereo_mode(),
@@ -3787,12 +3936,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hybrid_recovery_replays_depth_dropout_and_fov_spike() {
+        let mut fov=HybridFov::default();
+        let normal=90f32.to_radians();
+        let spike=39.2f32.to_radians();
+        for (time,pair,depth,angle,path) in [
+            (0,true,true,normal,HybridPath::Pair),
+            (14,false,false,spike,HybridPath::Shared),
+            (28,false,false,normal,HybridPath::Shared),
+            (42,false,true,normal,HybridPath::Fresh),
+            (56,true,true,normal,HybridPath::Pair)
+        ] {
+            assert_eq!(hybrid_path(pair,depth),path);
+            assert_eq!(fov.observe(time,angle,depth),normal);
+        }
+        assert_eq!(fov.observe(200,spike,false),spike);
+        assert_eq!(fov.observe(214,normal,true),normal);
+    }
+
+    #[test]
+    fn immersive_turns_keep_camera_scale_in_every_stereo_mode() {
+        let aspect = 2688.0 / 2496.0;
+        let fov = 90f32.to_radians();
+        for stereo in 0..=7 {
+            let modes = FrameModes { display: 0, stereo };
+            let (tw,th) = modes.tangents(fov,aspect,false,true,0.,1.,0,0);
+            assert!((th-1.).abs()<1e-6 && (tw-aspect).abs()<1e-6);
+            // Project stationary points into the title's 90-degree image
+            // after a turn, then back to the headset through the warp.
+            for deg in [-40f32,-20.,0.,15.,35.] {
+                let angle=deg.to_radians();
+                let ndc=angle.tan()/aspect;
+                assert!(((ndc*tw).atan()-angle).abs()<1e-5);
+                assert!(((angle.tan()*th).atan()-angle).abs()<1e-5);
+            }
+            for (display,scale) in [(1,0.60),(2,0.85),(3,1.15),(4,1.50)] {
+                let theater=FrameModes{display,stereo};
+                let (_,height)=theater.tangents(fov,aspect,false,false,0.,1.,0,0);
+                assert!((height-scale).abs()<1e-6);
+            }
+            assert_eq!(modes.tangents(fov,aspect,false,true,1.2,1.,0,0),(1.2,1.2/aspect));
+            assert!((modes.tangents(fov,aspect,true,false,0.,1.,0,0).1-0.70).abs()<1e-6);
+        }
+    }
+
+    #[test]
     fn aer_controls_afw_without_overwriting_the_frame_gen_preference() {
         for saved in 0..=6 {
             let pref = frame_gen_preference(saved);
             assert_eq!(pref, if saved <= 4 { saved } else { 0 });
             assert_eq!(effective_ofxr(2, pref), AFW_MODE);
             assert_eq!(effective_ofxr(5, pref), AFW_MODE);
+            assert_eq!(effective_ofxr(6,pref),AFW_MODE);
+            assert_eq!(effective_ofxr(7,pref),AFW_MODE);
             for other in [0, 1, 3, 4] {
                 assert_eq!(effective_ofxr(other, pref), pref);
             }

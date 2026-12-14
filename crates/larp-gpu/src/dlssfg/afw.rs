@@ -4,6 +4,13 @@ use super::*;
 
 static STATE: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn status() -> &'static str {
+    if crate::vr::hybrid_selected() {
+        return match STATE.load(Relaxed) {
+            1=>"DLSS FG 2x after Hybrid",
+            2=>"DLSS FG unavailable (Hybrid only)",
+            _=>"DLSS FG waiting for Hybrid",
+        };
+    }
     match STATE.load(Relaxed) {
         1 => "DLSS FG 2x after AFW",
         2 => "DLSS FG unavailable (AFW only)",
@@ -69,7 +76,7 @@ impl Interpolator {
             Ok(result) => {
                 if result.is_some() && STATE.swap(1, Relaxed) != 1 {
                     crate::vr::vr_log(
-                        "vr: post-AFW DLSS FG 2x active (independent left/right optical flow)",
+                        if crate::vr::hybrid_selected() {"vr: post-Hybrid DLSS FG 2x active"} else {"vr: post-AFW DLSS FG 2x active (independent left/right optical flow)"},
                     );
                 }
                 result
@@ -78,7 +85,7 @@ impl Interpolator {
                 self.failed = true;
                 STATE.store(2, Relaxed);
                 crate::vr::vr_log(&format!(
-                    "vr: post-AFW DLSS FG unavailable: {reason}. Using AFW only."
+                    "vr: post-reconstruction DLSS FG unavailable: {reason}. Using real stereo pairs."
                 ));
                 None
             }
@@ -98,6 +105,8 @@ impl Interpolator {
             flags: 0,
         };
         let mut inputs = Inputs {
+            serial: 0,
+            nr_epoch: 0,
             copies: Arc::new(InputCopies {
                 depth: pair.depth[0].clone(),
                 vectors: pair.motion.clone(),

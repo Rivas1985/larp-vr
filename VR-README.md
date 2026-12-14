@@ -1,21 +1,27 @@
 # LarpCity VR (`larp-vr`) — Standalone PCVR Mod
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.3)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
 > **No game files are included.** Supply your own game files (`Game` folder). The core components — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — are bundled in the standalone release zip.
 
 ---
 
+## Update from v0.9.7
+
+Close LARP. Move the old **shader-replace** folder outside the installation. Extract **larp-vr-v0.9.8-update-from-v0.9.7-win64.zip** over your v0.9.7 folder and keep the existing D3D12, dlss and fsr folders. Use the standalone archive for older versions.
+
+Lucia tracking has been tested with simulated alternate skeletons. In-game confirmation is pending. Hybrid can still show judder in some interiors.
+
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.7-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.9.8-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
    - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
-## PureDark AFW for LARP VR v0.9.7
+## PureDark AFW for LARP VR v0.9.8
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
 
@@ -26,7 +32,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on 
 
 ### Experimental 2x frame generation
 
-Choose **AER + PureDark AFW + DLSS FG** at the end of **F10 → VR → Stereo Projection**. This is mode 5 (`LARP_VR_STEREO=afw_fg`). The original **AER + PureDark AFW** stays at mode 2. Both hide Frame Gen / OFXR. Leave the Picture frame-generation setting alone.
+Choose **AER + PureDark AFW + DLSS FG** under **F10 → VR → Stereo Projection**. This is mode 5 (`LARP_VR_STEREO=afw_fg`). The original **AER + PureDark AFW** stays at mode 2. Both hide Frame Gen / OFXR. Leave the Picture frame-generation setting alone.
 
 This mode requires the supported PureDark DLL, NVIDIA DLSS Frame Generation support and `dlss\nvngx_dlssg.dll`. Use DLSS Super Resolution or DLAA. After PureDark reconstructs a stereo pair, separate DLSS FG contexts interpolate each eye using its own depth, camera and optical flow. The game’s raw vectors go to AFW only in this step because they point to the opposite eye. The UI is applied after interpolation.
 
@@ -80,6 +86,18 @@ For a GPU smoke test, build `scripts/pd_readback.cpp` using the instructions in 
 
 ---
 
+### Kestrel Hybrid and camera prediction
+
+Choose either experimental mode in **F10 → VR → Stereo Projection**. Both use alternating real eye renders and need a valid depth buffer. Neither needs the PureDark DLL. These modes are independent of the older **Hybrid edge fill** switch for native AFW.
+
+- **Kestrel Hybrid** (mode 6, `LARP_VR_STEREO=hybrid`) projects the newest eye into the opposite view using depth. The nearer surface wins where pixels overlap. To reduce side-to-side shimmer on stationary edges, Hybrid checks depth and colors in both views before reusing a matching edge from the previous real eye, adjusted for camera movement. For larger horizontal errors, Hybrid uses game motion vectors when available to locate a current-frame sample, checking surface depth and color in both eyes. Slowly moving edges can briefly lag. Uncovered pixels come from the older real view of that eye, adjusted for camera motion. Previously hidden areas can briefly show old detail. During a scene change Hybrid can reconstruct from current depth alone. If depth disappears, both eyes temporarily share one image until stereo recovers.
+- **Kestrel Hybrid + DLSS FG** (mode 7, `LARP_VR_STEREO=hybrid_fg`) adds 2× DLSS frame generation independently to each reconstructed eye. Use a DLSS FG capable GPU with DLSS Super Resolution or DLAA. If generation is unavailable, Hybrid continues without generated pairs. Auto FPS lock targets half refresh while interpolation runs.
+- **F10 → VR Advanced → Camera Motion Prediction** is off by default. It predicts translation and rotation for Hybrid or PureDark AFW, with or without post-reconstruction FG. It samples the center camera, removes tracked head turns and limits extrapolation to 45 ms. Try it during smooth stick turns. Turn it off if you see shimmer around nearby objects or overshoot on sudden stops.
+
+Check `%LOCALAPPDATA%\larp\vr.log` during gameplay for `hybrid=true`, `prediction=true` and increasing `midpoints` when FG is running. The Hybrid guides log records vector availability, depth parameters and the lateral camera displacement between renders (including movement). Switching modes clears interpolation history. The default remains **AER + PureDark AFW + DLSS FG**.
+
+This implementation adapts the [Hybrid rendering approach](https://github.com/niansi12580/kestrel-next/blob/021b70bb2b77b07370dcdbe8bb6bfc3242b89d3b/crates/kn-gpu/src/vr.rs#L1885-L1895) and [camera prediction concept](https://github.com/niansi12580/kestrel-next/blob/021b70bb2b77b07370dcdbe8bb6bfc3242b89d3b/crates/kn-gpu/src/vr/motion.rs) from Kestrel Next to LARP's D3D12 renderer.
+
 ### Optional VR controls
 
 Open **F10 → VR** for 6DoF Motion Controls and Wrist Pitch. The other options are under **VR Advanced**. These settings save to the current VR profile. HUD follow defaults to Head. Changing them leaves the stereo selection and FPS divider intact.
@@ -90,8 +108,9 @@ Open **F10 → VR** for 6DoF Motion Controls and Wrist Pitch. The other options 
 | Adaptive LOD → Grass, clutter + distance | Allows two more steps after the six grass and clutter levels. Each takes four more low-rate seconds. Object distance can drop to 80% and then 60% of the selected scale, which can cause pop-in. Individual manual field overrides take precedence. Switching off restores baseline values. Adaptive LOD pauses outside tracked gameplay and is disabled in Synced Stereo. |
 | Pacing diagnostics | Every five seconds, check the timing line in `%LOCALAPPDATA%\larp\vr.log`. It records real eye copies per second (two per pair in Synced Stereo), estimated missing intervals in OpenXR predicted times, CPU worker times in microseconds including waits after frame acquisition, over-budget counts and detail tier. These are estimates of app timing. Physical scanout and GPU execution time are separate measurements. |
 | HUD follow | **Head** keeps the existing HUD. **Lazy** holds the interface during small turns and follows larger ones. **Room** anchors it to the recentered direction and can move it outside your view. Use F8 to recenter. Only the separately captured gameplay UI moves. Baked-in prompts and the F9 overlay can stay put. |
+| Disable AFW up close | PureDark AFW with or without DLSS FG. Off by default. Try 0.75 m to keep the previous real view of each eye for hands and nearby objects. The distance applies to everything within that view depth. Faster movements may show alternating-eye judder. Kestrel and native AFW fallback are unaffected. |
 | Hybrid edge fill | Experimental. On the native AFW fallback, compare old-eye depth to nearby current background samples at stereo edges. May produce seams. PureDark reconstruction bypasses this pass. |
-| 6DoF Motion Controls | Experimental skeletal IK. Enable **F10 → VR → 6DoF Motion Controls** to switch to first person and save that camera preference. Switching back to third person pauses arm tracking. **Controller Aim (LT)** is a separate option. Each wrist follows its OpenXR grip position and pointing orientation on foot. Turn off VR Hand Markers for a clear view. |
+| 6DoF Motion Controls | Experimental skeletal IK. Enable **F10 → VR → 6DoF Motion Controls** to switch to first person and save that camera preference. Switching back to third person pauses arm tracking. **Controller Aim (LT)** is a separate option. Changing characters automatically binds tracking to the active player. The mod checks arm lengths and finger branches when a model has extra joints. If tracking fails after a switch, check vr.log for “IK player rig” or “IK cannot identify”. Controller roll twists the forearm and, to a lesser extent, the upper arm. Each wrist follows its OpenXR grip position and pointing orientation on foot. Turn off VR Hand Markers for a clear view. |
 | Wrist Pitch | Start at **Auto (0 deg)**. For controllers with a residual offset, negative values tilt both wrists downward and positive values tilt them upward in 5-degree steps. |
 
 With first-person 6DoF Controller Aim, the game camera follows the visible model's direction when its attachment is available. The red dot shows the game camera's direction in the VR view. It disappears when that sample is unavailable. It does not predict impacts. First-person attachments retain their wrist-relative transform during movement. If a newer controller or camera pose arrives before the model is drawn, the renderer updates its wrist position and rotation together. The HUD center remains hidden while a right-hand model is attached, which can also hide prompts.
@@ -103,10 +122,10 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 ## Key Features
 
 - **All-in-One Standalone Package** — Bundles `larp.exe`, DirectX 12 Agility SDK, NVIDIA DLSS (Super Resolution, Ray Reconstruction, Frame Generation, and DLSS 5 Neural Rendering), AMD FSR 3.1.6, and DXIL replacement shaders.
-- **Updated to VODKA v0.7.0** — Includes Radeon GPU support, background saves, camera controls, sparse alias-pool & streamed texture heap compaction (VRAM savings for 8 GB GPUs), GPU compute BC texture detiling, FIFO async submission, aligned DLSS reflection tiles, and DX12 pipeline upgrades.
-- **Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — Supports **AER + PureDark AFW + DLSS FG (default)**, **Synced Sequential**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes, with automatic live headset IPD from OpenXR, cutscene letterbox removal, and a single `FOV` slider (auto 1:1 horizontal FOV).
+- **Updated to VODKA v0.7.3** — Includes Radeon GPU support, background saves, camera controls, sparse alias-pool & streamed texture heap compaction (VRAM savings for 8 GB GPUs), GPU compute BC texture detiling, FIFO async submission, aligned DLSS reflection tiles, and DX12 pipeline upgrades.
+- **Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — Supports **AER + PureDark AFW + DLSS FG (default)**, **Kestrel Hybrid** with optional DLSS FG, **Synced Sequential**, **Alternating Eye (AER)**, **Halo-Free Depth 3D**, and **Virtual Screen** modes, with automatic live headset IPD from OpenXR, cutscene letterbox removal, and a single `FOV` slider (auto 1:1 horizontal FOV).
 - **Eye-Tracked Foveated Rendering**:
-  - **CheekyFoveated DLSS** — Runs DLSS (or DLAA) strictly on the eye-tracked foveal subrect with fast peripheral fill & feathering.
+  - **CheekyFoveated DLSS** — Runs DLSS (or DLAA) strictly on the eye-tracked foveal subrect with peripheral upscaling and feathering. A highlight filter automatically reduces isolated bright specks outside the sharp region and along the blend. Very small bright details can appear dimmer.
   - **Variable Rate Shading (VRS)** — Color-format-safe foveated VRS (skips integer Visibility Buffers and motion vectors to eliminate peripheral triangle artifacts).
   - **Post-Tonemap DLSS 5 Neural Rendering (DLSS-NR)** — Runs NVIDIA Feature 18 on the display-referred, HUDless sRGB buffer for accurate colors, sharp untouched UI, and eye-tracked foveation.
 - **Smooth VR DLSS Frame Generation** — Per-eye GPU-fence-anchored pacing and bit-exact eye tagging; selecting DLSS-FG in `F10 → VR` automatically enables DLSS Frame Generation in the main Picture settings.
@@ -167,13 +186,13 @@ cargo build --release -p larp
 
 To package the standalone zip:
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.7
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.9.8
 ```
 
 ---
 
 ## Credits
-- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
+- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
 - **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline.
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
 - **[kagian2 (`kagian2/larp-vr`)](https://github.com/kagian2/larp-vr)** — Halo-free epipolar disocclusion search, 2×2 nearest-depth filtering, and adaptive footprint supersampling for Depth 3D stereo warp.

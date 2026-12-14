@@ -102,6 +102,7 @@ float2 unpack_h2(uint v)
     return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16));
 }
 
+static const uint F_PREDICT = 1u << 15;
 static const uint F_HYBRID = 1u << 13;
 static const uint F_FOLLOW = 1u << 14;
 static const uint F_AFW = 1u << 12;
@@ -521,6 +522,12 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
+    if ((flags & F_PREDICT) != 0u)
+    {
+        // Only game-camera rotation. Runtime timewarp still owns head movement.
+        float3 delta = float3(asw_rx,asw_ry,0);
+        wr += float3(-wr.z * delta.xy, dot(wr.xy,delta.xy));
+    }
     float2 t = float2(wr.x, -wr.y) / max(-wr.z, 1e-6);
     float eff_tw = (clamp_tw > 0.01) ? min(tw, clamp_tw) : tw;
     float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
@@ -657,6 +664,17 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
 
     float2 q = q0 + (mm - ex) * dv;
     q = translated_sample(e, q0, q);
+    if ((flags & F_PREDICT) != 0u)
+    {
+        // Conservative inverse reprojection. Taper close to silhouettes to
+        // avoid dragging foreground into a different depth layer.
+        float z = afw_z(dep.Load(int3(texel_at(q),0)));
+        float2 proj = float2(t.x,-t.y);
+        float2 move = (float2(asw_lx,asw_ly) - proj*asw_lz) / max(z+asw_lz,0.65);
+        float2 delta = clamp(move*float2(src_w/(2*tw),-float(src_h)/(2*th)),-48.,48.);
+        float other = afw_z(dep.Load(int3(texel_at(q+delta),0)));
+        q += delta * (1-smoothstep(0.08,0.35,abs(z-other)/max(z,0.01)));
+    }
     int source_eye = e;
     if ((flags & F_AFW) != 0u && e == (int)asw_stale)
         afw_gather(e, q, source_eye);

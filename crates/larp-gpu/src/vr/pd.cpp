@@ -192,7 +192,9 @@ void setView(View &v, XMMATRIX world, XMMATRIX proj)
 extern "C" int larp_pd_warp(ID3D12Device *device, ID3D12CommandQueue *queue, List *list, Resource *color,
                             Resource *depth, Resource *motion, UINT rw, UINT rh, const float *matrix, float fov,
                             float nearZ, float farZ, float baseline, float scaleX, float scaleY, int eye, UINT64 seq,
-                            Resource **out, float jx = 0, float jy = 0, int jittered = 0) noexcept
+                            Resource **out, float jx = 0, float jy = 0, int jittered = 0,
+                            Resource *prior = nullptr, Resource *priorDepth = nullptr, float cutoff = 0,
+                            float oldX = 0, float oldY = 0) noexcept
 {
     try
     {
@@ -306,7 +308,7 @@ extern "C" int larp_pd_warp(ID3D12Device *device, ID3D12CommandQueue *queue, Lis
         if (!e.output->depth.tex)
             return s.status = -8;
         s.prepare.record(device, list, e.output->depth.tex, e.output->color.tex, DXGI_FORMAT_R32_FLOAT, fmt, f, 0, 0,
-                         color, fmt, w, h, 0, 0, 1, 1, 0, 0, s.filled.tex);
+                         color, fmt, w, h, 0, 0, 1, 1, 0, 0, s.filled.tex, prior, priorDepth, df, cutoff, rw, rh, oldX, oldY);
         s.prevX = jx;
         s.prevY = jy;
         s.prevFov = fov;

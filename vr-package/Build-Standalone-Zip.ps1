@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.9.7",
+    [string]$Version = "v0.9.8",
     [string]$OutDir = "dist"
 )
 $ErrorActionPreference = 'Stop'

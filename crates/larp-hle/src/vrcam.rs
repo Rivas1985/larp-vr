@@ -292,6 +292,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
         }
 
+        larp_gpu::vr::observe_camera(*f,hd);
+
         // 2. True in-engine 6DoF head position offset along drawn camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
         let mut total_delta = [0.0f32; 3];

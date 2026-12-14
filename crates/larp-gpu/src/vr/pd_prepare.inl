@@ -15,11 +15,16 @@ RWTexture2D<float> outDepth : register(u0);
 RWTexture2D<float2> outMotion : register(u1);
 RWTexture2D<float4> result : register(u2);
 Texture2D<float4> color : register(t2);
+Texture2D<float4> prior : register(t3);
+Texture2D<float> priorDepth : register(t4);
 cbuffer Mapping : register(b0) {
     uint2 activeSize;
     float2 jitter;
     float2 gameScale;
     float2 jitterDelta;
+    float cutoff;
+    uint2 priorSize;
+    float oldX, oldY;
 };
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -30,6 +35,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     // alpha a coverage mask even if the original backbuffer used zero alpha.
     [branch] if(activeSize.x==0) {
         int2 p=int2(id.xy);
+        // Mask both silhouettes. One covers the old hand, the other
+        // removes its displaced AFW copy when the hand is moving.
+        [branch] if(cutoff>0) {
+            float2 at=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
+            int2 q=clamp(int2(at),0,int2(priorSize)-1);
+            float z=max(priorDepth.Load(int3(q,0)),depth.Load(int3(p,0)));
+            if(z>=cutoff) {
+                result[id.xy]=float4(prior.Load(int3(p,0)).rgb,1);
+                return;
+            }
+        }
         float4 pixel=motion.Load(int3(p,0));
         [branch] if(pixel.a < .5) {
             float bestZ=2;
@@ -99,14 +115,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     outDepth[id.xy]=guide.x;
     outMotion[id.xy]=clamp(guide.yz*ratio,-65504.0,65504.0);
 })";
-        D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
-                                           {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 3}};
+        D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0},
+                                           {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 5}};
         D3D12_ROOT_PARAMETER table{};
         table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         table.DescriptorTable = {2, ranges};
         D3D12_ROOT_PARAMETER params[2] = {table, {}};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants = {0, 0, 8};
+        params[1].Constants = {0, 0, 13};
         D3D12_ROOT_SIGNATURE_DESC desc{2, params};
         Microsoft::WRL::ComPtr<ID3DBlob> signature, code;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr)) ||
@@ -118,7 +134,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature = root.Get();
         ps.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12,
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16,
                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
         return SUCCEEDED(device->CreateComputePipelineState(&ps, IID_PPV_ARGS(&pso))) &&
                SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)));
@@ -127,12 +143,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The VR worker retires the previous command list before reusing the table.
     void record(ID3D12Device *device, List *list, Resource *depth, Resource *motion, DXGI_FORMAT df, DXGI_FORMAT mf,
                 Frame &f, UINT rw, UINT rh, Resource *color, DXGI_FORMAT cf, UINT w, UINT h, float jx, float jy,
-                float sx, float sy, float dx, float dy, Resource *filled = nullptr)
+                float sx, float sy, float dx, float dy, Resource *filled = nullptr,
+                Resource *prior = nullptr, Resource *priorDepth = nullptr, DXGI_FORMAT priorFormat = DXGI_FORMAT_R32_FLOAT,
+                float cutoff = 0, UINT oldW = 0, UINT oldH = 0, float oldX = 0, float oldY = 0)
     {
         auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
         const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if (filled)
-            cpu.ptr += 6 * step;
+            cpu.ptr += 8 * step;
         auto srv = [&](Resource *r, DXGI_FORMAT format) {
             D3D12_SHADER_RESOURCE_VIEW_DESC view{};
             view.Format = format;
@@ -145,6 +163,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         srv(depth, df);
         srv(motion, mf);
         srv(color, cf);
+        srv(prior, cf);
+        srv(priorDepth, priorFormat);
         Resource *outputs[] = {f.depth.tex, f.motion.tex, filled ? filled : f.color.tex};
         D3D12_RESOURCE_BARRIER barriers[3]{};
         UINT count = 0;
@@ -170,14 +190,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         list->SetPipelineState(pso.Get());
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         if (filled)
-            gpu.ptr += 6 * step;
+            gpu.ptr += 8 * step;
         list->SetComputeRootDescriptorTable(0, gpu);
         struct
         {
             UINT rw, rh;
             float jx, jy, sx, sy, dx, dy;
-        } mapping{rw, rh, jx, jy, sx, sy, dx, dy};
-        list->SetComputeRoot32BitConstants(1, 8, &mapping, 0);
+            float cutoff;
+            UINT oldW, oldH;
+            float oldX, oldY;
+        } mapping{rw, rh, jx, jy, sx, sy, dx, dy, cutoff, oldW, oldH, oldX, oldY};
+        list->SetComputeRoot32BitConstants(1, 13, &mapping, 0);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         for (auto &b : barriers)
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);

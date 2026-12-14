@@ -140,6 +140,10 @@ pub fn camera(cam: Matrix) {
             COUNT.load(Relaxed)
         ));
     }
+    publish(frame);
+}
+
+fn publish(frame: Option<Frame>) {
     let player = frame.map_or(0, |x| x.player);
     let instance = frame.map_or(0, |x| x.instance);
     let mut current = ACTOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -270,7 +274,7 @@ struct Arm {
 type Rig = [Arm; 2];
 
 // Finger branches identify the two wrists even if the hands cross.
-fn discover(parents: &[i16]) -> Option<Rig> {
+fn discover(parents: &[i16], poses: &[Bone], map: &[i16]) -> Option<Rig> {
     let n = parents.len();
     let mut children = vec![Vec::new(); n];
     for (i, &p) in parents.iter().enumerate() {
@@ -278,21 +282,74 @@ fn discover(parents: &[i16]) -> Option<Rig> {
             children.get_mut(p as usize)?.push(i);
         }
     }
-    let mut hands = (0..n).filter(|&i| {
+    let point = |i: usize| {
+        let b = *poses.get(usize::try_from(*map.get(i)?).ok()?)?;
+        valid(b).then(|| position(b))
+    };
+    // Some player models have additional branching chains (hair, cloth)
+    // or short helper bones in the arm. Require a plausible pair of limbs
+    // on opposite shoulders. Never pick the first two branches by index.
+    let parent_joint = |mut i: usize| -> Option<usize> {
+        let end = point(i)?;
+        for _ in 0..=2 {
+            i = usize::try_from(*parents.get(i)?).ok()?;
+            let len = length(sub(point(i)?, end));
+            if len >= 0.06 {
+                return (len >= 0.105 && len < 0.55).then_some(i);
+            }
+        }
+        None
+    };
+    // Preserve the unambiguous original layout even when an outfit
+    // omits model-space entries for some individual fingers.
+    let mut classic = (0..n).filter(|&i| {
         children[i]
             .iter()
             .filter(|&&j| children[j].iter().any(|&k| !children[k].is_empty()))
             .count()
             >= 4
     });
-    let wrists = [hands.next()?, hands.next()?];
-    if hands.next().is_some() {
-        return None;
-    }
-    let mut visited = vec![false; n];
-    let mut chain = |w: usize| -> Option<Arm> {
+    let direct = |w: usize| -> Option<[usize; 3]> {
         let e = usize::try_from(parents[w]).ok()?;
         let s = usize::try_from(*parents.get(e)?).ok()?;
+        (parent_joint(w)? == e && parent_joint(e)? == s).then_some([s, e, w])
+    };
+    let original = match (classic.next(), classic.next(), classic.next()) {
+        (Some(a), Some(b), None) => direct(a).zip(direct(b)),
+        _ => None,
+    };
+    let mut limbs = [None; 2];
+    if let Some((a, b)) = original {
+        limbs = [Some(a), Some(b)];
+    } else {
+        for w in 0..n {
+            if children[w].len() < 4 {
+                continue;
+            }
+            let Some(hand) = point(w) else { continue };
+            let fingers = children[w]
+                .iter()
+                .filter(|&&j| {
+                    !children[j].is_empty() && point(j).is_some_and(|p| length(sub(p, hand)) < 0.19)
+                })
+                .count();
+            if fingers < 4 {
+                continue;
+            }
+            let Some(e) = parent_joint(w) else { continue };
+            let Some(s) = parent_joint(e) else { continue };
+            let shoulder = point(s)?;
+            if !(0.045..0.48).contains(&shoulder[0].abs()) {
+                continue;
+            }
+            let side = usize::from(shoulder[0] > 0.);
+            if limbs[side].replace([s, e, w]).is_some() {
+                return None;
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut chain = |[s, e, w]: [usize; 3]| -> Option<Arm> {
         let mut pending = vec![(s, 0)];
         let mut members = Vec::new();
         while let Some((i, part)) = pending.pop() {
@@ -315,7 +372,7 @@ fn discover(parents: &[i16]) -> Option<Rig> {
             members,
         })
     };
-    Some([chain(wrists[0])?, chain(wrists[1])?])
+    Some([chain(limbs[0]?)?, chain(limbs[1]?)?])
 }
 
 fn position(b: Bone) -> V {
@@ -366,6 +423,29 @@ fn solve([s, e, w]: [V; 3], goal: V) -> Option<[V; 3]> {
     ])
 }
 
+// Bone poses are in model space, so these are absolute segment turns,
+// not parent-relative rotations. Keep the exact tracked hand transform.
+fn share_roll(turns: &mut [Q; 3], [s, e, w]: [V; 3]) -> Option<()> {
+    let lower = unit(sub(w, e))?;
+    let upper = unit(sub(e, s))?;
+    // Remove the forearm's reach swing, then project the remaining
+    // quaternion onto its long axis. Pure wrist flexion has no twist.
+    let [x, y, z, real] = qmul(turns[2], conj(turns[1]));
+    let axial = dot([x, y, z], lower);
+    let norm = axial * axial + real * real;
+    // Smoothly limit extreme rolls. This periodic response is identical
+    // for q and -q and has no discontinuity at a half turn.
+    let sin = 2. * axial * real / norm.max(0.05);
+    let cos = (real * real - axial * axial) / norm.max(0.05);
+    let roll = sin * (1.20 - 0.40 * cos);
+    for (i, axis, weight) in [(0, upper, 0.30), (1, lower, 1.0)] {
+        let (sn, cs) = (0.5 * weight * roll).sin_cos();
+        let [a, b, c] = scale(axis, sn);
+        turns[i] = qnorm(qmul([a, b, c, cs], turns[i]));
+    }
+    Some(())
+}
+
 fn plan(
     rig: &Rig,
     poses: &[Bone],
@@ -395,11 +475,12 @@ fn plan(
         sides[side] = true;
         let Some(goal) = targets[side] else { continue };
         let new = solve(old, goal.wrist)?;
-        let turns = [
+        let mut turns = [
             qbetween(sub(old[1], old[0]), sub(new[1], new[0]))?,
             qbetween(sub(old[2], old[1]), sub(new[2], new[1]))?,
             qmul(goal.rotation, conj(qnorm(orientation(joints[2])))),
         ];
+        share_roll(&mut turns, new)?;
         let mut wrist = Wrist {
             chain: old,
             from: old[2],
@@ -463,6 +544,7 @@ fn region(at: usize, len: usize, write: bool) -> bool {
 }
 
 struct Cache {
+    data: usize,
     parents: Vec<i16>,
     rig: Rig,
 }
@@ -489,12 +571,12 @@ impl Drop for Restore {
 
 // SAFETY: supplied by a live palette call. No references to game data escape
 // that call. Model transforms follow the local run, with a signed index map.
-unsafe fn apply(s: usize, frame: Frame) -> Option<Restore> {
+unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
     let buffer = read::<usize>(s)?;
     let data = read::<usize>(s.checked_add(0x18)?)?;
     let bones = read::<i32>(s.checked_add(0x1d0)?)?;
     let model = read::<i32>(s.checked_add(0x1d8)?)?;
-    if !(200..4096).contains(&bones) || !(bones..4096).contains(&model) || buffer % 4 != 0 {
+    if !(32..4096).contains(&bones) || !(bones..4096).contains(&model) || buffer % 4 != 0 {
         return None;
     }
     let guard = BUSY[(buffer >> 6) % BUSY.len()].try_lock().ok()?;
@@ -517,10 +599,27 @@ unsafe fn apply(s: usize, frame: Frame) -> Option<Restore> {
         let poses = unsafe { std::slice::from_raw_parts(first as *const Bone, m) };
         let indices = unsafe { std::slice::from_raw_parts(table as *const i16, n) };
         let mut cache = RIG.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.as_ref().is_none_or(|c| c.parents != p) {
+        if cache
+            .as_ref()
+            .is_none_or(|c| c.data != data || c.parents != p)
+        {
+            let Some(rig) = discover(p, poses, indices) else {
+                static REJECTED: AtomicUsize = AtomicUsize::new(0);
+                if REJECTED.swap(data, Relaxed) != data {
+                    vr::log_msg(&format!(
+                        "vr: IK cannot identify two distinct arms bones={n} model={m}"
+                    ));
+                }
+                return None;
+            };
+            vr::log_msg(&format!(
+                "vr: IK player rig bones={n} model={m} arms={:?}",
+                rig.each_ref().map(|a| a.joints)
+            ));
             *cache = Some(Cache {
+                data,
                 parents: p.to_vec(),
-                rig: discover(p)?,
+                rig,
             });
         }
         plan(
@@ -544,6 +643,17 @@ unsafe fn apply(s: usize, frame: Frame) -> Option<Restore> {
         }
     }
     // Publish only from the same player rig used by the main render palette.
+    let actor = ACTOR.lock().unwrap_or_else(|e| e.into_inner());
+    if !actor
+        .as_ref()
+        .is_some_and(|a| a.player == frame.player && a.instance == frame.instance)
+    {
+        return Some(saved);
+    }
+    if bind {
+        SKELETON.store(s, Release);
+        DATA.store(data, Release);
+    }
     if s == SKELETON.load(Acquire) {
         *WRISTS.lock().unwrap_or_else(|e| e.into_inner()) = wrists.map(|w| {
             w.map(|motion| Motion {
@@ -573,17 +683,21 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
     if instance == 0 {
         return None;
     }
-    let main = primary(instance, out);
+    let mut main = primary(instance, out);
     let player = PLAYER.load(Acquire);
     let known = s == SKELETON.load(Acquire);
-    // Fast reject for scene objects. Only accept secondary palettes with the
-    // player's actual matrix pointer AND the primary rig's data pointer.
+    // A different player model can submit its first palette in another slot.
+    // Only bootstrap it from the exact local actor matrix, never from a
+    // shared skeleton definition or a nearby NPC's world position.
     if !main && !known {
-        let data = DATA.load(Acquire);
-        if data == 0
-            || unsafe { ((s + 0x18) as *const usize).read_unaligned() } != data
+        if player == 0
             || unsafe { ((s + 8) as *const usize).read_unaligned() } != player.checked_add(0x40)?
         {
+            return None;
+        }
+        let data = DATA.load(Acquire);
+        main = data == 0;
+        if !main && unsafe { ((s + 0x18) as *const usize).read_unaligned() } != data {
             return None;
         }
     }
@@ -605,13 +719,10 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
         return None;
     }
     let data = read::<usize>(s.checked_add(0x18)?)?;
-    if main {
-        SKELETON.store(s, Release);
-        DATA.store(data, Release);
-    } else if DATA.load(Acquire) != data {
+    if !main && DATA.load(Acquire) != data {
         return None;
     }
-    let guard = unsafe { apply(s, frame) }?;
+    let guard = unsafe { apply(s, frame, main && (!known || DATA.load(Acquire) != data)) }?;
     let count = COUNT.fetch_add(1, Relaxed);
     if count % 600 == 0 {
         vr::log_msg(&format!(
@@ -659,6 +770,29 @@ mod tests {
         close(convert(cam, player, grip).unwrap().wrist, [-0.23, 0.2, 1.3]);
         cam[3][0] = 100.;
         assert!(convert(cam, player, grip).is_none());
+    }
+
+    #[test]
+    fn roll_reaches_both_segments_without_changing_reach_or_hand() {
+        let id = [0., 0., 0., 1.];
+        for side in [-1.0f32, 1.] {
+            let arm = [[0.; 3], [side, 0., 0.], [side, 1., 0.]];
+            for sign in [-1.0f32, 1.] {
+                let k = sign * std::f32::consts::FRAC_1_SQRT_2;
+                let hand = [0., side * k, 0., k];
+                let mut turns = [id, id, hand];
+                share_roll(&mut turns, arm).unwrap();
+                assert_eq!(turns[2], hand);
+                close(qrot(turns[0], arm[1]), arm[1]);
+                close(qrot(turns[1], [0., 1., 0.]), [0., 1., 0.]);
+                let normal = [0., 0., 1.];
+                assert!(qrot(turns[0], normal)[1] < -0.3);
+                assert!(qrot(turns[1], normal)[0] * side > 0.9);
+            }
+            let mut flex = [id, id, [0.6, 0., 0., 0.8]];
+            share_roll(&mut flex, arm).unwrap();
+            assert_eq!(flex[..2], [id, id]);
+        }
     }
 
     #[test]
@@ -752,8 +886,8 @@ mod tests {
     #[test]
     fn refreshed_attachment_matches_new_palette_across_reach_limits() {
         let (parents, poses) = fixture();
-        let rig = discover(&parents).unwrap();
         let map: Vec<i16> = (0..poses.len() as i16).collect();
+        let rig = discover(&parents, &poses, &map).unwrap();
         let pose = |goal| {
             let mut wrists = [None, None];
             plan(&rig, &poses, &map, [None, Some(goal)], &mut wrists).unwrap();
@@ -844,10 +978,53 @@ mod tests {
     }
 
     #[test]
+    fn alternate_body_with_extra_branches_and_short_helpers() {
+        let (mut parents, mut poses) = fixture();
+        // A compact body with extra non-hand branches and intervening
+        // helper joints. Bone numbers here belong only to the fixture.
+        for i in 0..4 {
+            let start = 70 + i * 3;
+            parents[start] = 60;
+            parents[start + 1] = start as i16;
+            parents[start + 2] = start as i16 + 1;
+        }
+        for (w, helper) in [(3, 50), (33, 51)] {
+            parents[helper] = parents[w];
+            parents[w] = helper as i16;
+            poses[helper] = poses[w];
+        }
+        for b in &mut poses {
+            for n in &mut b[4..7] {
+                *n *= 0.87;
+            }
+        }
+        let map: Vec<i16> = (0..96).collect();
+        let rig = discover(&parents[..96], &poses[..96], &map).unwrap();
+        assert_eq!(rig.each_ref().map(|a| a.joints), [[1, 2, 3], [31, 32, 33]]);
+        let mut wrists = [None, None];
+        let changes = plan(
+            &rig,
+            &poses,
+            &map,
+            [Some(target(-1.)), Some(target(1.))],
+            &mut wrists,
+        )
+        .unwrap();
+        assert!(changes.iter().all(|(i, _)| *i < 60));
+        for (i, sign) in [(3, -1.), (33, 1.)] {
+            close(
+                position(changes.iter().find(|x| x.0 == i).unwrap().1),
+                target(sign).wrist,
+            );
+        }
+        assert!(wrists.iter().all(Option::is_some));
+    }
+
+    #[test]
     fn one_hand_only_and_bad_maps() {
         let (mut parents, pose) = fixture();
-        let rig = discover(&parents).unwrap();
         let mut indices = (0..N as i16).collect::<Vec<_>>();
+        let rig = discover(&parents, &pose, &indices).unwrap();
         let t = [None, Some(target(1.))];
         let changes = plan(&rig, &pose, &indices, t, &mut [None, None]).unwrap();
         assert_eq!(changes.len(), 18);
@@ -858,7 +1035,7 @@ mod tests {
         indices[33] = 32;
         assert!(plan(&rig, &pose, &indices, t, &mut [None, None]).is_none());
         parents[33] = 500;
-        assert!(discover(&parents).is_none());
+        assert!(discover(&parents, &pose, &indices).is_none());
         assert!(!primary(0, 0x268));
         assert!(primary(0x10000, 0x102a8));
         assert!(!primary(0x10000, 0x102b0));
@@ -892,9 +1069,9 @@ mod tests {
             targets: [Some(target(-1.)), Some(target(1.))],
         };
         for _ in 0..4 {
-            let guard = unsafe { apply(s, frame) }.unwrap();
+            let guard = unsafe { apply(s, frame, false) }.unwrap();
             assert_eq!(guard.entries.len(), 36);
-            assert!(unsafe { apply(s, frame) }.is_none());
+            assert!(unsafe { apply(s, frame, false) }.is_none());
             for (w, sign) in [(3, -1.), (33, 1.)] {
                 let wrist = buffer[N + 1 + w];
                 close(position(wrist), target(sign).wrist);
@@ -1024,6 +1201,43 @@ mod tests {
             });
             assert!(unsafe { before(s, out) }.is_none());
             assert_eq!(draw(), prop);
+            // Switch the active player, then render a different slot.
+            let mut second = [0usize; 32];
+            second[5] = 0x567800;
+            let next = second.as_ptr() as usize;
+            BASE.store(std::ptr::addr_of!(next) as usize - PLAYER_SLOT, Release);
+            publish(Some(Frame {
+                player: next,
+                instance: second[5],
+                when: Instant::now(),
+                ..frame
+            }));
+            assert!(WRISTS.lock().unwrap().iter().all(Option::is_none));
+            assert!(unsafe { before(s, out) }.is_none());
+            let mut alt = skeleton;
+            alt[1] = next + 0x40;
+            let alt_s = alt.as_ptr() as usize;
+            let guard =
+                unsafe { before(alt_s, second[5] + 0x380) }.expect("alternate player palette");
+            assert_eq!(guard.entries.len(), 36);
+            drop(guard);
+            assert_eq!(saved, buffer);
+            assert!(
+                WRISTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|w| w.as_ref().is_some_and(|v| v.player == next))
+            );
+            assert!(unsafe { before(s, out) }.is_none());
+            BASE.store(base, Release);
+            publish(Some(Frame {
+                when: Instant::now(),
+                ..frame
+            }));
+            assert!(unsafe { before(alt_s, second[5] + 0x380) }.is_none());
+            drop(unsafe { before(s, out) }.expect("original player restored"));
+            assert_eq!(saved, buffer);
             vr::set_tracked_hands(0);
             assert!(unsafe { before(s, out) }.is_none());
             BASE.store(0, Release);
@@ -1031,7 +1245,7 @@ mod tests {
             assert_eq!(buffer, saved);
         }
         skeleton[0x1d8 / 8] = N - 1;
-        assert!(unsafe { apply(skeleton.as_ptr() as usize, frame) }.is_none());
+        assert!(unsafe { apply(skeleton.as_ptr() as usize, frame, false) }.is_none());
         assert_eq!(buffer, saved);
     }
 }
