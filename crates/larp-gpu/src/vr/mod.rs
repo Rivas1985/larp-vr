@@ -19,6 +19,7 @@ mod comfort;
 pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
+pub mod pose_export;
 pub(crate) mod cadence;
 #[cfg(test)]
 mod afw_fg_test;
@@ -2923,6 +2924,23 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
         *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
+        if pose_export::enabled() {
+            let hands = xr.locate_hands(frame.predicted_display_time);
+            let mut flags = 0;
+            if third_person_active() {
+                flags |= pose_export::FLAG_THIRD_PERSON;
+            }
+            if in_vehicle() {
+                flags |= pose_export::FLAG_IN_VEHICLE;
+            }
+            if tracked_hands() != 0 {
+                flags |= pose_export::FLAG_LARP_SKELETAL_IK;
+            }
+            if crate::overlay::menu_shown() {
+                flags |= pose_export::FLAG_MENU_SHOWN;
+            }
+            pose_export::publish(pose_export::build(&frame, &cs, &hands, flags));
+        }
 
         let head_q = q_norm(frame.views[0].pose.orientation);
         *LATEST_HEAD_Q.lock().unwrap_or_else(|e| e.into_inner()) = head_q;
