@@ -2164,9 +2164,11 @@ fn submit_frame_inner(
             if !WORKER_STARTED.swap(true, Ordering::AcqRel) {
                 let device = host.device.clone();
                 let mb = Arc::clone(&mailbox);
+                let src_desc = unsafe { shown.GetDesc() };
+                let src_max_dim = (src_desc.Width as u32).max(src_desc.Height);
                 let _ = std::thread::Builder::new()
                     .name("larp-vr".into())
-                    .spawn(move || vr_worker_thread(device, mb));
+                    .spawn(move || vr_worker_thread(device, mb, src_max_dim));
             }
             Ok(CopyRing {
                 ring: std::array::from_fn(|_| None),
@@ -2488,7 +2490,7 @@ fn submit_frame_inner(
 // Dedicated OpenXR + Stereo compute worker thread
 // ---------------------------------------------------------------------------
 
-fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
+fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: u32) {
     vr_log("vr: starting dedicated OpenXR worker thread");
     tracing::info!("vr: starting dedicated OpenXR worker thread");
 
@@ -2519,7 +2521,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     vr_log("vr: dedicated D3D12 queue created");
 
     let eye_scale = EYE_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01;
-    let mut xr = match OpenXrSession::new(&device, &vr_queue, eye_scale) {
+    let mut xr = match OpenXrSession::new(&device, &vr_queue, eye_scale, src_max_dim) {
         Ok(s) => s,
         Err(e) => {
             vr_log(&format!("vr: OpenXR init failed: {e}"));

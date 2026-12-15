@@ -903,7 +903,7 @@ pub struct OpenXrSession {
 unsafe impl Send for OpenXrSession {}
 
 impl OpenXrSession {
-    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32) -> Result<Self, String> {
+    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
         let (module, loaded_path) = load_openxr_library()?;
         tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
 
@@ -1183,11 +1183,23 @@ impl OpenXrSession {
             });
 
         let scale = eye_scale.clamp(0.5, 1.5);
+        let auto_max_eye = if (512..=4096).contains(&src_max_dim) {
+            src_max_dim
+        } else {
+            3600
+        };
         let max_eye: u32 = std::env::var("LARP_VR_MAX_EYE")
             .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
+            .and_then(|v| {
+                let t = v.trim();
+                if t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    t.parse::<u32>().ok()
+                }
+            })
             .filter(|&v| (512..=4096).contains(&v))
-            .unwrap_or(3600);
+            .unwrap_or(auto_max_eye);
         let make_eye = |v: &XrViewConfigurationView| -> Result<EyeSwapchain, String> {
             let mut w = (v.recommendedImageRectWidth as f32 * scale).round() as u32;
             let mut h = (v.recommendedImageRectHeight as f32 * scale).round() as u32;
