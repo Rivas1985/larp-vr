@@ -94,17 +94,16 @@ fn vr_aniso_enabled() -> bool {
     })
 }
 
-/// Upgrades standard trilinear and lower-degree anisotropic texture samplers to 16x
-/// anisotropic filtering in VR for crisper distant roads and angled facades, while
-/// leaving point, comparison, min/max reduction, and flat-LOD samplers untouched.
+/// Upgrades already-anisotropic texture samplers to 16x in VR for crisper distant
+/// roads and angled facades without changing filter types on 3D volume / compute
+/// `MIN_MAG_MIP_LINEAR` samplers (which can trigger `DXGI_ERROR_DEVICE_HUNG`).
 fn upgrade_aniso(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
     if reduction != 0 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER || desc.MinLOD >= desc.MaxLOD {
         return desc;
     }
-    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR || (filter & 0x40) != 0 {
-        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+    if (filter & 0x40) != 0 {
         desc.MaxAnisotropy = desc.MaxAnisotropy.max(16);
     }
     desc
