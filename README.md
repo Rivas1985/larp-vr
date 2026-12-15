@@ -8,6 +8,12 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 ---
 
+## New in LarpCity VR 0.9.12 (on larp-vr v0.9.11)
+
+- **Fix: frequent screen shaking in every DLSS FG mode, worst at 72 Hz.** The FPS lock released the game's frames on its own timer, which drifts against the headset. Every few seconds a frame landed one refresh early or late: a real pair was shown twice, the next game frame was skipped, and the skipped frame broke the Hybrid/AFW frame chain. Each break restarted DLSS FG's history for both eyes (`FG history restarts [start…]` in vr.log, up to ~8 a second). The lock now releases each game frame on the headset's own frames (`xrWaitFrame`), in every stereo mode, with or without DLSS FG.
+- The FPS Lock has no Auto: **Off / 1/2 (default) / 1/3** apply the same way in every mode. Auto followed DLSS FG's live state, which drops for a moment on every history restart, so the cap kept switching off.
+- Intermittent doubled display periods (VD SSW, missed refreshes) are ignored in every stereo mode.
+
 ## New in v0.9.8
 
 - Updated to VODKA v0.7.3 with matching replacement shaders.
