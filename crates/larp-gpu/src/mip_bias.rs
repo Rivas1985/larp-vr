@@ -71,10 +71,43 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// The mode configured by `LARP_MIP_BIAS` at startup.
+/// The mode configured by `LARP_MIP_BIAS` at startup (defaults to `auto-soft` in VR
+/// so DLSS samples crisp distant texture mips, `off` on flatscreen).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) => parse(&v),
+        Err(_) if crate::vr::active() => Mode::AutoSoft,
+        Err(_) => Mode::Off,
+    })
+}
+
+/// Whether VR 16x anisotropic filtering upgrade is enabled (`LARP_VR_ANISO=0` disables).
+fn vr_aniso_enabled() -> bool {
+    static ANISO: OnceLock<bool> = OnceLock::new();
+    *ANISO.get_or_init(|| {
+        crate::vr::active()
+            && std::env::var("LARP_VR_ANISO").map_or(true, |v| {
+                let s = v.trim();
+                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+            })
+    })
+}
+
+/// Upgrades standard trilinear and lower-degree anisotropic texture samplers to 16x
+/// anisotropic filtering in VR for crisper distant roads and angled facades, while
+/// leaving point, comparison, min/max reduction, and flat-LOD samplers untouched.
+fn upgrade_aniso(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    if reduction != 0 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER || desc.MinLOD >= desc.MaxLOD {
+        return desc;
+    }
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR || (filter & 0x40) != 0 {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(16);
+    }
+    desc
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -212,7 +245,10 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
-pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+pub(crate) fn adjust(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if vr_aniso_enabled() {
+        desc = upgrade_aniso(desc);
+    }
     let mode = mode();
     if mode == Mode::Off {
         return desc;
