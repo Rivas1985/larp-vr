@@ -97,6 +97,7 @@ enum VrRow {
     FgHalfLock,
     FoveatedDlss,
     DlssNr,
+    DlssNrStyle,
     Vrs,
     RayTracing,
     RtHistoryFix,
@@ -127,6 +128,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::OfxrMode,
     VrRow::FoveatedDlss,
     VrRow::DlssNr,
+    VrRow::DlssNrStyle,
     VrRow::Vrs,
     VrRow::RayTracing,
     VrRow::TimeOfDay,
@@ -286,6 +288,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Balanced (1.0x - Foveated)".into(),
             "Strong (1.5x - Foveated)".into(),
         ],
+        VrRow::DlssNrStyle => vec![
+            "Style A (Standard)".into(),
+            "Style B (Natural)".into(),
+            "Style C (Cinematic)".into(),
+        ],
         VrRow::Vrs => vec![
             "Off (1x1 Native)".into(),
             "Quality (Eye-Tracked 2x2)".into(),
@@ -365,6 +372,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::FgHalfLock => (vr::fps_lock_mode() as usize).min(2),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
+        VrRow::DlssNrStyle => (vr::dlss_nr_style() as usize).min(2),
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
@@ -452,6 +460,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::FgHalfLock => vr::set_fps_lock_mode(idx as u32),
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
         VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
+        VrRow::DlssNrStyle => vr::set_dlss_nr_style(idx as u32),
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
         VrRow::RayTracing => {
             vr::set_rt_mode(idx as u32);
@@ -544,6 +553,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
+        VrRow::DlssNrStyle => ("DLSS-NR Style", "Selects DLSS 5 Neural Rendering style profile (Style A = 0, Style B = 1, Style C = 2). Applies live."),
         VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial eye-tracked foveated shading rate on color passes."),
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
         VrRow::RtHistoryFix => ("RT Stereo History Fix", "Restart to apply. True Stereo (AER / Synced) only. Shortens RT denoiser history to cut cross-eye ghosting while keeping GI shadows stable."),

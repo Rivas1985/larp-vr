@@ -3096,6 +3096,7 @@ mod neural_rendering {
         handle: usize,
         params: usize,
         size: [u32; 2],
+        style: u32,
         last_subrect_base: AtomicU64,
     }
 
@@ -3199,6 +3200,7 @@ mod neural_rendering {
             2 => 1.0f32,
             _ => 1.5f32,
         };
+        let style = crate::vr::dlss_nr_style().min(2);
         let raw = list.list.as_raw();
         let odesc = unsafe { shown.texture.GetDesc() };
         let full_dims = [odesc.Width as u32, odesc.Height];
@@ -3207,7 +3209,7 @@ mod neural_rendering {
 
         let (feature, nr_in, nr_out) = {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let feat = if st.feature.as_ref().is_some_and(|f| f.size == sub_size) {
+            let feat = if st.feature.as_ref().is_some_and(|f| f.size == sub_size && f.style == style) {
                 st.feature.clone()
             } else if st.refused == Some(sub_size) {
                 None
@@ -3231,7 +3233,7 @@ mod neural_rendering {
                         map.set_u32(c"DLSSNR.Enabled", 1);
                         map.set_f32(c"DLSSNR.ScalingRatio", 1.0);
                         map.set_u32(c"DLSSNR.UseAutoMask", 1);
-                        map.set_u32(c"DLSSNR.Style", 0);
+                        map.set_u32(c"DLSSNR.Style", style);
                         map.set_f32(c"DLSSNR.LocalToneStrength", 0.0);
                         map.set_i32(c"FreeMemOnReleaseFeature", 1);
                         let mut handle = std::ptr::null_mut();
@@ -3241,6 +3243,7 @@ mod neural_rendering {
                                 handle: handle as usize,
                                 params: params as usize,
                                 size: sub_size,
+                                style,
                                 last_subrect_base: AtomicU64::new(u64::MAX),
                             }))
                         } else {
@@ -3253,8 +3256,9 @@ mod neural_rendering {
                     Ok(f) => {
                         st.refused = None;
                         st.feature = Some(f.clone());
+                        let style_ch = match style { 1 => 'B', 2 => 'C', _ => 'A' };
                         crate::vr::log_msg(&format!(
-                            "vr: Post-tonemap DLSS-NR (Feature 18) active ({}x{}, fmt={}, intensity={intensity:.1})",
+                            "vr: Post-tonemap DLSS-NR (Feature 18) active ({}x{}, fmt={}, intensity={intensity:.1}, style={style_ch})",
                             sub_size[0], sub_size[1], fmt_raw
                         ));
                         Some(f)
@@ -3343,6 +3347,7 @@ mod neural_rendering {
                 map.set_f32(c"DLSSNR.MVecScaleY", inputs.vectors_scale[1]);
                 map.set_u32(c"DLSSNR.Enabled", 1);
                 map.set_f32(c"DLSSNR.Intensity", intensity);
+                map.set_u32(c"DLSSNR.Style", style);
                 map.set_f32(c"DLSSNR.LocalToneStrength", 0.0);
                 map.set_u32(c"DLSSNR.Reset", u32::from(nr_reset));
                 map.set_u32(c"DLSSNR.ColorSubrectBaseX", sub_base[0]);

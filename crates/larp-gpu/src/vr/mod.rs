@@ -126,6 +126,8 @@ static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
 /// CheekyFoveated DLSS-NR (DLSS 5 Neural Rendering, NGX Feature 18): 0 = Off, 1 = Subtle (0.5), 2 = Balanced (1.0), 3 = Strong (1.5).
 static DLSS_NR_MODE: AtomicU32 = AtomicU32::new(0);
+/// DLSS-NR Style profile (`DLSSNR.Style`): 0 = Style A (Standard), 1 = Style B (Natural), 2 = Style C (Cinematic).
+static DLSS_NR_STYLE: AtomicU32 = AtomicU32::new(0);
 /// D3D12 Hardware Eye-Tracked VRS Tier 2: 0 = Off (Default), 1 = Quality (2x2 outer), 2 = Balanced (4x4 outer), 3 = Performance (tight fovea + 4x4 outer).
 static VRS_MODE: AtomicU32 = AtomicU32::new(0);
 /// Live OpenXR eye-gaze target UV (`0..10000` -> `0.0..1.0`) for dynamic eye-tracked foveation.
@@ -842,6 +844,7 @@ pub fn save_settings() {
          throttle_mirror = {}\n\
          foveated_dlss_pct = {}\n\
          dlss_nr_mode = {}\n\
+         dlss_nr_style = {}\n\
          vrs_mode = {}\n\
          rt_mode = {}\n\
          pass1_reuse_mode = {}\n\
@@ -886,6 +889,7 @@ pub fn save_settings() {
         u8::from(throttle_desktop_mirror()),
         foveated_dlss_pct(),
         dlss_nr_mode(),
+        dlss_nr_style(),
         vrs_mode(),
         rt_mode(),
         pass1_reuse_mode(),
@@ -952,6 +956,7 @@ fn load_saved_settings() {
             "throttle_mirror" => { set_throttle_desktop_mirror(b); loaded += 1; }
             "foveated_dlss_pct" => if let Ok(n) = val.parse::<u32>() { set_foveated_dlss_pct(n); loaded += 1; },
             "dlss_nr_mode" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_mode(n); loaded += 1; },
+            "dlss_nr_style" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_style(n); loaded += 1; },
             "vrs_mode" => if let Ok(n) = val.parse::<u32>() { set_vrs_mode(n); loaded += 1; },
             "rt_mode" => if let Ok(n) = val.parse::<u32>() { set_rt_mode(n); loaded += 1; },
             "pass1_reuse_mode" => { /* always kept at high-performance mode (1) */ }
@@ -1032,6 +1037,12 @@ pub fn dlss_nr_mode() -> u32 {
 }
 pub fn set_dlss_nr_mode(m: u32) {
     DLSS_NR_MODE.store(m.min(3), Ordering::Relaxed);
+}
+pub fn dlss_nr_style() -> u32 {
+    DLSS_NR_STYLE.load(Ordering::Relaxed)
+}
+pub fn set_dlss_nr_style(s: u32) {
+    DLSS_NR_STYLE.store(s.min(2), Ordering::Relaxed);
 }
 pub fn vrs_mode() -> u32 {
     VRS_MODE.load(Ordering::Relaxed)
