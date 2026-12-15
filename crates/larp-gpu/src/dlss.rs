@@ -3232,6 +3232,7 @@ mod neural_rendering {
                         map.set_f32(c"DLSSNR.ScalingRatio", 1.0);
                         map.set_u32(c"DLSSNR.UseAutoMask", 1);
                         map.set_u32(c"DLSSNR.Style", 0);
+                        map.set_f32(c"DLSSNR.LocalToneStrength", 0.0);
                         map.set_i32(c"FreeMemOnReleaseFeature", 1);
                         let mut handle = std::ptr::null_mut();
                         let r1 = unsafe { (ngx.create)(raw, NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) };
@@ -3342,6 +3343,7 @@ mod neural_rendering {
                 map.set_f32(c"DLSSNR.MVecScaleY", inputs.vectors_scale[1]);
                 map.set_u32(c"DLSSNR.Enabled", 1);
                 map.set_f32(c"DLSSNR.Intensity", intensity);
+                map.set_f32(c"DLSSNR.LocalToneStrength", 0.0);
                 map.set_u32(c"DLSSNR.Reset", u32::from(nr_reset));
                 map.set_u32(c"DLSSNR.ColorSubrectBaseX", sub_base[0]);
                 map.set_u32(c"DLSSNR.ColorSubrectBaseY", sub_base[1]);
