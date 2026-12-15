@@ -1234,10 +1234,14 @@ impl FrameModes {
             (th * aspect, th)
         } else if !head_on {
             // In-game title/pause menus & cutscenes: a floating screen of a fixed height
-            // (F10 -> VR -> Menu & Cutscene Screen), or 0.70x the title's FOV if set to follow it.
+            // (F10 -> VR -> Menu & Cutscene Screen), capped to the title's own vertical FOV so
+            // narrow close-up cutscene lenses are never magnified past 1x; or 0.70x the title's
+            // FOV if set to follow it (`menu_deg == 0`).
             let deg = menu_deg;
             let th = if deg > 0 {
-                (deg as f32 * 0.5).to_radians().tan()
+                let cap = (deg as f32 * 0.5).to_radians().tan();
+                let title = (vfov * 0.5).tan().clamp(0.20, 2.0);
+                cap.min(title)
             } else {
                 ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0)
             };
