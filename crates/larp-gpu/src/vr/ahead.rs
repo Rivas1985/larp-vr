@@ -18,10 +18,16 @@ pub(super) fn command_pair(
 }
 
 pub(super) fn consecutive(previous: u64, ids: [u64; 2], completed: u64) -> bool {
+    let newest = ids[0].max(ids[1]);
     previous != 0
         && ids[0].min(ids[1]) == previous
-        && ids[0].max(ids[1]) == completed
-        && previous.checked_add(1) == Some(completed)
+        && previous.checked_add(1) == Some(newest)
+        && completed >= newest
+        // Allow 1 newer game copy to finish during `xrWaitFrame` without discarding
+        // an already-rendered & pinned prepass (which would call `post.interrupt()` and
+        // wipe DLSS-FG history). `pinned_pair` + `endpoint_due` defer the newer copy by
+        // one refresh so `N-0.5 -> N -> N+0.5` plays smoothly; 2+ copies behind catches up.
+        && completed.saturating_sub(newest) <= 1
 }
 
 pub(super) fn shared_left(last: u64, left: u64, age: u64) -> bool {
@@ -137,7 +143,8 @@ mod tests {
     #[test]
     fn newer_copies_and_stale_fallbacks_never_rewind_display() {
         assert!(consecutive(41, [42, 41], 42));
-        assert!(!consecutive(41, [42, 41], 43));
+        assert!(consecutive(41, [42, 41], 43)); // 1 copy ahead during xrWaitFrame is still valid
+        assert!(!consecutive(41, [42, 41], 44)); // 2+ copies behind must catch up
         assert!(!consecutive(42, [42, 41], 42));
         assert!(!consecutive(41, [41, 43], 43));
         assert!(!shared_left(42, 41, 28));
