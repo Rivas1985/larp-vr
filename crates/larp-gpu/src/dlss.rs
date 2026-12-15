@@ -2755,8 +2755,46 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         pub(super) feather: u32,
     }
 
+    /// Lock-free gaze anchor for CheekyFoveated DLSS hysteresis (`u32::to_bits(u) << 32 | v`).
+    /// Keeps the DLSS subrect locked in place while gaze stays inside the central deadzone so
+    /// natural eye-tracker jitter and micro-saccades don't trigger `sr_reset = true` and wipe
+    /// DLSS temporal anti-aliasing every few frames.
+    static GAZE_ANCHOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    fn stabilize_gaze_with(anchor: &std::sync::atomic::AtomicU64, raw: [f32; 2], pct: u32) -> [f32; 2] {
+        use std::sync::atomic::Ordering;
+        let gu = raw[0].clamp(0.0, 1.0);
+        let gv = raw[1].clamp(0.0, 1.0);
+        let pack = |u: f32, v: f32| -> u64 { ((u.to_bits() as u64) << 32) | (v.to_bits() as u64) };
+        let prev = anchor.load(Ordering::Relaxed);
+        if prev == u64::MAX {
+            anchor.store(pack(gu, gv), Ordering::Relaxed);
+            return [gu, gv];
+        }
+        let au = f32::from_bits((prev >> 32) as u32);
+        let av = f32::from_bits(prev as u32);
+        // Deadzone is ±28% of the fovea box width/height around its center (56% inner safe box),
+        // leaving ~22% sharp margin on each side before the feather edge.
+        let deadzone = (pct.clamp(20, 90) as f32 / 100.0) * 0.28;
+        if (gu - au).abs() <= deadzone && (gv - av).abs() <= deadzone {
+            [au, av]
+        } else {
+            anchor.store(pack(gu, gv), Ordering::Relaxed);
+            [gu, gv]
+        }
+    }
+
     impl FoveatedRect {
         pub(super) fn compute(render: [u32; 2], upscale: [u32; 2], pct: u32, gaze_uv: [f32; 2]) -> Option<Self> {
+            if pct >= 95 || render[0] < 320 || render[1] < 240 || upscale[0] < 320 || upscale[1] < 240 {
+                GAZE_ANCHOR.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            let stable = stabilize_gaze_with(&GAZE_ANCHOR, gaze_uv, pct);
+            Self::compute_at(render, upscale, pct, stable)
+        }
+
+        fn compute_at(render: [u32; 2], upscale: [u32; 2], pct: u32, gaze_uv: [f32; 2]) -> Option<Self> {
             if pct >= 95 || render[0] < 320 || render[1] < 240 || upscale[0] < 320 || upscale[1] < 240 {
                 return None;
             }
@@ -2962,6 +3000,28 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         let p = crate::host::compile(SOURCE, s!("CS_Periph"), s!("cs_5_1")).expect("CS_Periph compile");
         let f = crate::host::compile(SOURCE, s!("CS_Feather"), s!("cs_5_1")).expect("CS_Feather compile");
         assert!(!p.is_empty() && !f.is_empty());
+    }
+
+    #[test]
+    fn gaze_hysteresis_holds_subrect_still_across_jitter_and_snaps_on_saccade() {
+        let anchor = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let g0 = stabilize_gaze_with(&anchor, [0.50, 0.50], 35);
+        assert_eq!(g0, [0.50, 0.50]);
+        let r0 = FoveatedRect::compute_at([2048, 1904], [3072, 2848], 35, g0).unwrap();
+        // Micro-saccades / eye-tracker jitter within ±9.8% UV must not move the subrect.
+        for jitter in [[0.54, 0.48], [0.43, 0.57], [0.58, 0.42], [0.49, 0.51]] {
+            let g = stabilize_gaze_with(&anchor, jitter, 35);
+            let r = FoveatedRect::compute_at([2048, 1904], [3072, 2848], 35, g).unwrap();
+            assert_eq!(r.ren_base, r0.ren_base);
+            assert_eq!(r.out_base, r0.out_base);
+        }
+        // A real saccade outside the deadzone re-centers on the new gaze point and locks there.
+        let g1 = stabilize_gaze_with(&anchor, [0.72, 0.50], 35);
+        assert_eq!(g1, [0.72, 0.50]);
+        let r1 = FoveatedRect::compute_at([2048, 1904], [3072, 2848], 35, g1).unwrap();
+        assert_ne!(r1.ren_base, r0.ren_base);
+        let g2 = stabilize_gaze_with(&anchor, [0.76, 0.54], 35);
+        assert_eq!(g2, [0.72, 0.50]);
     }
 }
 
