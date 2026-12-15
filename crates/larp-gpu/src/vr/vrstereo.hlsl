@@ -918,9 +918,9 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         float eye_conv = (e == 0 ? 0.0026 : -0.0026);
         float2 dp = float2(t.x, -t.y) - float2(reticle_tx + eye_conv, reticle_ty);
         float r = length(dp);
-        if (r < 0.0036)
+        if (r < 0.0018)
             c.rgb = float3(1.0, 0.025, 0.025);
-        else if (r < 0.0050)
+        else if (r < 0.0026)
             c.rgb *= 0.20;
     }
 
