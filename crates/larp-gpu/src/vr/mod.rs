@@ -18,6 +18,7 @@ pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
 pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
+mod ahead;
 pub(crate) mod cadence;
 #[cfg(test)]
 mod afw_fg_test;
@@ -309,7 +310,6 @@ static CAM_POSE_SEQ: AtomicU32 = AtomicU32::new(0);
 static CAM_POSE_RING: Mutex<[Option<XrQuaternionf>; CAM_POSE_SLOTS]> = Mutex::new([None; CAM_POSE_SLOTS]);
 /// Monotonic counter incremented on every `vr::update_depth` so `submit_frame_inner` detects when
 /// DLSS/FSR is off (depth not updating) and still alternates AER eyes cleanly.
-static DEPTH_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_AER_DEPTH_SEQ: AtomicU64 = AtomicU64::new(0);
 static AER_FALLBACK_EYE: AtomicU32 = AtomicU32::new(0);
 
@@ -1196,6 +1196,10 @@ const HYBRID:u32=6;
 const HYBRID_FG:u32=7;
 pub fn hybrid_selected()->bool { matches!(stereo_mode(),HYBRID|HYBRID_FG) }
 /// Both post-reconstruction modes share the per-eye generator and cadence.
+pub(crate) fn pd_fg_selected() -> bool {
+    stereo_mode() == AFW_FG_STEREO
+}
+
 pub fn afw_fg_selected() -> bool {
     matches!(stereo_mode(),AFW_FG_STEREO|HYBRID_FG)
 }
@@ -1372,7 +1376,7 @@ pub fn log_msg(msg: &str) {
 static LAST_CAM_HOOK_MS: AtomicU64 = AtomicU64::new(0);
 static START_INSTANT: OnceLock<std::time::Instant> = OnceLock::new();
 
-fn elapsed_ms() -> u64 {
+pub(crate) fn elapsed_ms() -> u64 {
     START_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
@@ -1781,7 +1785,18 @@ fn afw_pair(old: &DepthSnapshot, new: &DepthSnapshot, hybrid:bool) -> bool {
         && (if hybrid { !new.reset } else { new.motion.is_some() })
 }
 
-static LATEST_DEPTH: Mutex<Option<DepthSnapshot>> = Mutex::new(None);
+#[derive(Default)]
+struct SubmittedDepth {
+    seq: u64,
+    snapshot: Option<DepthSnapshot>,
+}
+static LATEST_DEPTH: Mutex<SubmittedDepth> = Mutex::new(SubmittedDepth { seq: 0, snapshot: None });
+
+pub(crate) fn invalidate_depth() {
+    let mut g = LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
+    g.seq += 1;
+    g.snapshot = None;
+}
 
 pub(crate) fn record_vr_copy(
     device: &ID3D12Device,
@@ -1842,13 +1857,15 @@ pub(crate) fn update_depth(mut snap: DepthSnapshot) {
     if !active() {
         return;
     }
-    snap.seq = DEPTH_SEQ.fetch_add(1, Ordering::Release) + 1;
     let mut g = LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(snap);
+    // Publish the sequence and its textures in the same critical section.
+    g.seq += 1;
+    snap.seq = g.seq;
+    g.snapshot = Some(snap);
 }
 
 fn latest_depth() -> Option<DepthSnapshot> {
-    LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -2391,17 +2408,11 @@ fn submit_frame_inner(
     let prev_pose_ms = LAST_SUBMIT_POSE_MS.load(Ordering::Relaxed);
     let pose_ms = raw_pose_ms.max(prev_pose_ms);
     LAST_SUBMIT_POSE_MS.store(pose_ms, Ordering::Relaxed);
-    let dseq = DEPTH_SEQ.load(Ordering::Acquire);
-    let prev_dseq = LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel);
-    let depth_fresh = dseq != prev_dseq;
-    // Only attach `latest_depth()` when the active stereo/ASW mode actually needs depth copies
-    // (`needs_depth_copy()`). Otherwise switching from Depth 3D -> Synced Sequential / AER while
-    // DLSS-FG is active would keep attaching a frozen stale `depth_snap` (with its old FOV!) forever!
-    let depth = if needs_depth_copy() && (depth_fresh || fg_age_ms > 0 || crate::dlssfg::generated_each() > 0) {
-        latest_depth()
-    } else {
-        None
-    };
+    let candidate = latest_depth();
+    let dseq = candidate.as_ref().map_or(0, |d| d.seq);
+    let depth_fresh = LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel) != dseq;
+    let depth = candidate.filter(|_| needs_depth_copy()
+        && (depth_fresh || fg_age_ms > 0 || crate::dlssfg::generated_each() > 0));
     let live_cam = crate::dlssfg::current_camera();
     let live_fov_rad = live_cam
         .map(|c| c.fov_degrees)
@@ -2484,10 +2495,19 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     // Create a dedicated D3D12 direct command queue for OpenXR so vrcompositor
     // never contends with larp's main graphics queue.
     let vr_queue: ID3D12CommandQueue = match unsafe {
-        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        let make_queue = |priority| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: priority,
             ..Default::default()
-        })
+        });
+        if pd_fg_selected() {
+            use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            make_queue(D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0).inspect(|_| {
+                vr_log("vr: AFW FG high priority display queue");
+            }).or_else(|_| make_queue(0))
+        } else {
+            make_queue(0)
+        }
     } {
         Ok(q) => q,
         Err(e) => {
@@ -2574,6 +2594,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut last_projection = stereo_mode();
     let mut hybrid_error = false;
     let mut post_frames = 0u64;
+    let mut ahead_enabled = parse_bool_env("LARP_VR_AFW_AHEAD", true);
+    // Dropped (and joined) before the session and its loader.
+    let mut waiter = ahead_enabled.then(openxr::FrameWaiter::new).flatten();
+    let prep_commands = ahead_enabled.then(|| ahead::command_pair(&device).ok()).flatten();
+    let mut ahead_counts = [0u32; 4];
+    let mut chained = 0u32;
+    let mut discarded = 0u32;
     let mut period = cadence::Period::default();
     let mut eye_spacing = cadence::EyeSpacing::default();
     let mut meter = cadence::Meter::default();
@@ -2581,6 +2608,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut governor = comfort::Governor::default();
     let mut trace = comfort::Trace::default();
     let mut follow = comfort::Follow::default();
+    let mut continuity = cadence::Continuity::default();
+    let mut stereo_holds = 0u32;
+    let mut misses = [0u32; 5];
     let mut deferred = 0u32;
     let mut repeated_real = 0u32;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
@@ -2627,13 +2657,56 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         }
         recenter_was_down = down;
 
-        let frame = match xr.begin_frame() {
+        // A midpoint must be followed by its unmodified endpoint. Do not
+        // overwrite either plugin texture while that endpoint is reserved.
+        let can_prepare = ahead_enabled && prep_commands.is_some() && last_projection == AFW_FG_STEREO
+            && pd_fg_selected() && midpoint_time.is_none() && continuity.pinned()
+            && crate::dlssfg::afw::running() && !crate::overlay::menu_shown()
+            && head_tracking_enabled() && camera_hook_recently_live();
+        let mut prepared = None;
+        let mut prep_started = false;
+        let mut pinned_pair = None;
+        let frame = match xr.begin_frame(if can_prepare { waiter.as_mut() } else { None }, || {
+            // No CPU wait for the producer or for the prior VR command list.
+            if unsafe { fence.GetCompletedValue() } < fence_val { return false; }
+            let Some(eyes) = ahead::pin(&mailbox, pace_last_copy) else { return false };
+            let ipd = IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001 * world_scale();
+            let baseline = if aer_swap_eyes() { -ipd } else { ipd };
+            if baseline == 0.0 { return true; }
+            gpu_inputs.clear();
+            gpu_inputs.extend(eyes.iter().filter_map(|eye| eye.depth.clone()));
+            let (allocator, list) = prep_commands.as_ref().unwrap();
+            let submit = (|| -> windows::core::Result<()> {
+                unsafe {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    prepared = ahead::record(&device, &vr_queue, list, &mut post, &eyes, baseline);
+                    list.Close()?;
+                    let cmd = list.cast()?;
+                    vr_queue.ExecuteCommandLists(&[Some(cmd)]);
+                    fence_val += 1;
+                    vr_queue.Signal(&fence, fence_val)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = submit {
+                vr_log(&format!("vr: early AFW submission disabled: {err}"));
+                ahead_enabled = false;
+                post.interrupt();
+                prepared = None;
+            }
+            prep_started = prepared.is_some();
+            if prep_started { pinned_pair = Some(eyes); }
+            true
+        }) {
             Ok(Some(f)) => f,
             Ok(None) => {
+                if prep_started { post.interrupt(); discarded += 1; }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
+                if prep_started { post.interrupt(); discarded += 1; }
                 vr_log(&format!("vr: OpenXR begin_frame failed: {e}"));
                 tracing::warn!(error = %e, "vr: OpenXR begin_frame failed");
                 std::thread::sleep(Duration::from_millis(50));
@@ -2641,6 +2714,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
         };
 
+        if prep_started {
+            ahead_counts[0] += 1;
+            if unsafe { fence.GetCompletedValue() } >= fence_val { ahead_counts[1] += 1; }
+        }
         let work = (pacing_trace()!=0).then(std::time::Instant::now);
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
@@ -3066,9 +3143,27 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             q_to_mat3(rel_q)
         };
 
-        // Wait for our previous VR frame on `vr_queue` to finish before releasing its `active_slot`
-        // and snapping the next frame.
-        if fence_val > 0 {
+        let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+        let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+        let baseline = if aer_swap_eyes() { -ipd_m } else { ipd_m };
+        // pin() ran only after the previous display fence retired. If these
+        // exact eyes are still current, the GPU can order both passes while
+        // the CPU records the warp. Keep all leases until its final fence.
+        let chain = modes.stereo == AFW_FG_STEREO && use_aer && afw_enabled()
+            && prepared.as_ref().is_some_and(|p| {
+                ahead::consecutive(pace_last_copy, p.ids, unsafe { mailbox.copy_fence.GetCompletedValue() })
+                    && p.matches(Some(p.ids), &StereoConstants { afw_baseline: baseline, ..Default::default() })
+            });
+        if chain {
+            chained += 1;
+        } else if prepared.is_some() {
+            // An unseen prepass must not become the next interpolation anchor.
+            pinned_pair = None;
+            prepared = None;
+            post.interrupt();
+            discarded += 1;
+        }
+        if !chain && fence_val > 0 {
             unsafe {
                 if fence.GetCompletedValue() < fence_val {
                     let _ = fence.SetEventOnCompletion(fence_val, fence_event);
@@ -3080,7 +3175,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             mailbox.active_slot.store(u32::MAX, Ordering::Release);
             // Keep both source slots protected until the endpoint decision below.
-            if midpoint_time.is_none() {
+            if midpoint_time.is_none() && !continuity.pinned() {
                 mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
                 mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
             }
@@ -3089,6 +3184,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         let projection=modes.stereo;
         let hybrid=matches!(projection,HYBRID|HYBRID_FG);
         let post_selected=matches!(projection,AFW_FG_STEREO|HYBRID_FG);
+        // If a PD guide is lost, do not expose the raw mismatched AER pair.
+        // Use the same single-frame depth fallback as Hybrid for this tick.
+        let guarded_stereo=hybrid || (matches!(projection,2|AFW_FG_STEREO) && afw_enabled());
         if projection!=last_projection && gpu_inputs.is_empty() {
             // Never pair frames across reconstruction methods.
             post=Default::default();
@@ -3098,6 +3196,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
             meter.publish(elapsed_ms(),None);
+            continuity = cadence::Continuity::default();
             last_projection=projection;
         }
         if !post_selected && gpu_inputs.is_empty() && post.has_resources() {
@@ -3114,8 +3213,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             q.iter().rev().find(|f| f.fence_val <= copy_done).cloned().or_else(|| q.front().cloned())
         };
-        let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+
         let previous_midpoint = midpoint_time.take();
+        let mut selected_ids = None;
+        let mut held_stereo = false;
         let mut afw_old = None;
         let mut recovery=HybridPath::Pair;
         if !hybrid || !use_aer { hybrid_fov=HybridFov::default(); }
@@ -3123,7 +3224,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
             // pick_ready leaves the selected pair at the queue fronts. When the
             // next copy is one refresh early, leave it queued for the next midpoint.
-            let endpoint = if post_selected
+            // Keep a valid stereo endpoint through a short guide dropout. Never
+            // copy a stale guide onto new color, or hold through a cut/resize.
+            let endpoint = if let Some([l, r]) = pinned_pair.take() {
+                // Keep these inputs at the queue fronts for the following
+                // real endpoint, even if another copy arrived during setup.
+                for (q, id) in g.iter_mut().zip([l.fence_val, r.fence_val]) {
+                    while q.front().is_some_and(|f| f.fence_val < id) { q.pop_front(); }
+                }
+                Some((l,r))
+            } else if projection == AFW_FG_STEREO && continuity.pinned()
+                && let (Some(l), Some(r)) = (g[0].front(), g[1].front())
+                && let Some(next) = g.iter().flatten().filter(|f| f.fence_val <= copy_done)
+                    .max_by_key(|f| f.fence_val)
+                && (next.width, next.height, next.format) == (l.width, l.height, l.format)
+                && next.depth.as_ref().is_none_or(|d| !d.reset && d.motion.is_none()
+                    && l.depth.as_ref().is_some_and(|old| old.render == d.render
+                        && (old.fov_rad - d.fov_rad).abs() < 0.01))
+                && next.live_fov_rad.zip(l.live_fov_rad).is_none_or(|(a,b)| (a-b).abs() < 0.01)
+                && continuity.hold([l.fence_val, r.fence_val], next.fence_val,
+                    frame.predicted_display_time, DISPLAY_PERIOD_NS.load(Ordering::Relaxed))
+            {
+                held_stereo = true;
+                Some((l.clone(), r.clone()))
+            } else if post_selected
                 && let Some(time) = previous_midpoint
                 && let (Some(l), Some(r)) = (g[0].front(), g[1].front())
                 && l.fence_val.max(r.fence_val) == pace_last_copy
@@ -3185,18 +3309,29 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         && fl.height == fr.height
                         && fl.pose_ms.abs_diff(fr.pose_ms) <= 300 =>
                 {
+                    selected_ids = Some([fl.fence_val, fr.fence_val]);
                     mailbox.active_aer_slots[0].store(fl.slot as u32, Ordering::Release);
                     mailbox.active_aer_slots[1].store(fr.slot as u32, Ordering::Release);
                     let stale_eye: u32 = if fl.fence_val < fr.fence_val { 0 } else { 1 };
                     let (stale, fresh) = if stale_eye == 0 { (fl, fr) } else { (fr, fl) };
-                    if afw_enabled() && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 80
+                    if (chain || afw_enabled()) && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 80
                         && let (Some(old), Some(new)) = (&stale.depth, &fresh.depth)
                         && afw_pair(old, new, hybrid)
                     {
                         afw_old = Some(old.clone());
                     }
-                    if hybrid {
+                    if guarded_stereo {
                         recovery=hybrid_path(afw_old.is_some(),fresh.depth.as_ref().is_some_and(|d| d.depth.is_some()));
+                        if projection == AFW_FG_STEREO && recovery != HybridPath::Pair {
+                            let reason = match (&stale.depth, &fresh.depth) {
+                                (_, None) => 0,
+                                (None, _) => 1,
+                                (Some(a), Some(b)) if a.seq + 1 != b.seq => 2,
+                                (_, Some(b)) if b.motion.is_none() => 3,
+                                _ => 4,
+                            };
+                            misses[reason] += 1;
+                        }
                         if recovery==HybridPath::Fresh {
                             afw_old=fresh.depth.clone();
                         }
@@ -3204,7 +3339,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
                     let mut asw_r = [0.0f32; 3];
-                    if !hybrid && afw_old.is_none() && crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
+                    if !guarded_stereo && afw_old.is_none() && crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
                         // Compute smooth camera-local velocity strictly from consecutive LEFT-eye
                         // frames (`fl_curr - fl_prev`) instead of cross-eye `fl - fr`, so Synced
                         // Sequential (`dt = 0` on Pass 1) never oscillates between 0 and 2x or
@@ -3265,7 +3400,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     if recovery==HybridPath::Shared {
                         // Normally use the left image even on a right-eye tick.
                         // Do not freeze on a stale left queue after a cut.
-                        let one=if fresh.pose_ms.saturating_sub(fl.pose_ms)<=65 {fl}else{fresh};
+                        let one = if ahead::shared_left(pace_last_copy, fl.fence_val,
+                            fresh.pose_ms.saturating_sub(fl.pose_ms)) { fl } else { fresh };
                         Some((one.color.clone(),None,one.ui.clone(),one.format,one.width,one.height,
                             None,one.live_fov_rad,one.fence_val,one.pose_ms,one.pose_ms,one.stamped_q,None,
                             dt_game_ms,[0.;3],[0.;3],2u32))
@@ -3294,8 +3430,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         } else {
             None
         };
-        if hybrid && use_aer && aer_pair.is_none() {recovery=HybridPath::Shared;}
-        if previous_midpoint.is_some() && aer_pair.is_none() {
+        if guarded_stereo && use_aer && aer_pair.is_none() {recovery=HybridPath::Shared;}
+        if (previous_midpoint.is_some() || continuity.pinned()) && aer_pair.is_none() {
+            continuity = cadence::Continuity::default();
             mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
         }
@@ -3439,7 +3576,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 .or_else(|| depth_snap.as_ref().map(|d| d.fov_rad))
                 .filter(|&f| f.is_finite() && (0.45..=2.8).contains(&f))
                 .unwrap_or(fallback_fov);
-            let vfov=if hybrid && use_aer {
+            let vfov=if guarded_stereo && use_aer {
                 let measured=depth_snap.as_ref().map(|d|d.fov_rad)
                     .filter(|v|(0.45..=2.8).contains(v));
                 hybrid_fov.observe(now_ms,vfov,measured.is_some() && recovery!=HybridPath::Shared)
@@ -3473,7 +3610,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             if frame.position_valid && let Some(value) = eye_spacing.observe(xr_ipd_mm) {
                 IPD_MM_X10.store(value, Ordering::Relaxed);
             }
-            let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+
             if cs.eye_gaze_valid && tw > 0.05 && th > 0.05 {
                 let u = (0.5 + cs.eye_gaze_tan[0] / (2.0 * tw)).clamp(0.10, 0.90);
                 let v = (0.5 - cs.eye_gaze_tan[1] / (2.0 * th)).clamp(0.10, 0.90);
@@ -3692,7 +3829,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 hand_r,
                 hand_l,
                 eye_half,
-                afw_baseline: if aer_swap_eyes() { -ipd_m } else { ipd_m },
+                afw_baseline: baseline,
             };
 
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
@@ -3714,11 +3851,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let reconstructed;
                 let generated;
                 let hybrid_output;
-                if hybrid && let Some((old,fresh))=afw && let Some(r)=right {
+                if (hybrid || recovery==HybridPath::Fresh) && let Some((old,fresh))=afw && let Some(r)=right {
                     let history=recovery==HybridPath::Pair;
                     let newest=if asw_stale==0 {r}else{left};
                     let inputs=if history {[left,r]}else{[newest,newest]};
-                    if !history && post_selected {post.interrupt();}
+                    if !history && post_selected {
+                        if hybrid || fresh.reset { post.interrupt(); } else { post.guide_gap(); } // sequence checked on resume
+                    }
                     match stereo::hybrid::Hybrid::record(&mut hybrid_state,&device,&list,inputs,old,fresh,&c,(history && post_selected).then_some(&mut post)) {
                         Ok(result)=>{
                             hybrid_output=result;
@@ -3741,11 +3880,23 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     }
                 } else if !hybrid && matches!(projection,2|AFW_FG_STEREO) && let Some((old, fresh)) = afw && let Some(r) = right {
                     let current = if asw_stale == 0 { r } else { left };
-                    reconstructed = pd::record(&device, &vr_queue, &list, current, fresh, &c, if asw_stale == 0 { left } else { r }, old);
+                    let early = prepared.take();
+                    debug_assert!(early.as_ref().is_none_or(|p| Some(p.ids) == selected_ids));
+                    reconstructed = if let Some(pair) = &early {
+                        ahead_counts[2] += 1;
+                        Some(pair.other.clone())
+                    } else {
+                        pd::record(&device, &vr_queue, &list, current, fresh, &c, if asw_stale == 0 { left } else { r }, old)
+                    };
                     if let Some(other) = &reconstructed {
                         if asw_stale == 0 { left = other; } else { right = Some(other); }
                         if post_selected {
-                            generated = pd::interpolate(&mut post, &list, fresh, &c);
+                            generated = if let Some(pair) = early {
+                                ahead_counts[3] += u32::from(pair.generated.is_some());
+                                pair.generated
+                            } else {
+                                pd::interpolate(&mut post, &list, fresh, &c)
+                            };
                             if let Some(pair) = &generated {
                                 left = &pair[0];
                                 right = Some(&pair[1]);
@@ -3758,7 +3909,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         pd_active = true;
                     }
                 }
-                if post_selected && !pd_active && !hybrid_active { post.interrupt(); }
+                if post_selected && !pd_active && !hybrid_active {
+                    if !hybrid && use_aer && recovery == HybridPath::Shared {
+                        post.guide_gap();
+                    } else {
+                        post.interrupt();
+                    }
+                }
                 if (hybrid_active || pd_active) && camera_prediction()!=0 && head_on && !overlay_open {
                     // A displayed midpoint is half a game frame older than the
                     // fresh endpoint. Both eyes must use exactly the same horizon.
@@ -3772,6 +3929,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         c.asw_r=angles;
                     }
                 }
+                // The plugin masks its reconstructed endpoint, but DLSS can
+                // interpolate trails back onto that endpoint's foreground.
+                let distance = pd::bypass_distance();
+                let real_eyes = if pd_active && distance > 0.0 {
+                    color_r.as_ref().map(|r| [&color, r])
+                } else { None };
+                if real_eyes.is_some() {
+                    // Upper 15 bits are distance in millimetres (incl. world scale).
+                    c.flags |= ((distance * 1000.).round() as u32) << 17;
+                }
                 let hit = stereo.record(
                     &device,
                     &list,
@@ -3781,6 +3948,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     afw.and_then(|(_, d)| d.motion.as_deref()),
                     afw.and_then(|(old, _)| old.depth.as_deref()),
                     ui_tex.as_ref(),
+                    real_eyes,
                     [xr_eye_l, xr_eye_r],
                     c,
                     // The generated and real pair have the same source ID.
@@ -3813,6 +3981,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         let _ = vr_queue.Signal(&fence, fence_val);
                     }
                 }
+                let pinned = if projection == AFW_FG_STEREO && pd_active { selected_ids } else { None };
+                continuity.observe(pinned, frame.predicted_display_time);
+                stereo_holds += u32::from(held_stereo);
                 if post_selected { submitted_pair = Some((copy_val, midpoint)); }
                 midpoint_time = midpoint.then_some(frame.predicted_display_time);
                 if post_selected && !midpoint && previous_midpoint.is_none() && copy_val == pace_last_copy {
@@ -3848,14 +4019,26 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         "vr: pacing (last 300 submits): repeats={pace_repeats}, skipped={pace_skipped}, longest repeat run={pace_run_max}, lock={}",
                         lock_label()
                     ));
-                    if hybrid {
-                        vr_log(&format!("vr: Hybrid recovery last 300 submits: current depth only={}, shared view={}",recovery_counts[0],recovery_counts[1]));
+                    if guarded_stereo {
+                        let path=if hybrid {"Hybrid"}else{"AFW"};
+                        vr_log(&format!("vr: {path} recovery last 300 submits: current depth only={}, shared view={}",recovery_counts[0],recovery_counts[1]));
                     }
                     recovery_counts=[0;2];
                     if post_selected {
                         let resets = post.take_resets();
                         vr_log(&format!("vr: FG history restarts [start, sequence, eye, spacing, FOV, timeout]={resets:?}, IPD={:.1}mm filtered_samples={}",ipd_mm(),eye_spacing.suppressed));
-                        vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}"));
+                        vr_log(&format!("vr: AFW FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}, stereo holds={stereo_holds}"));
+                        if projection == AFW_FG_STEREO {
+                            vr_log(&format!("vr: AFW ahead [prepared, ready at acquire, consumed, midpoints]={ahead_counts:?}"));
+                            vr_log(&format!("vr: queued without CPU fence wait={chained}, superseded or invalid={discarded}"));
+                            chained = 0;
+                            discarded = 0;
+                            ahead_counts = [0; 4];
+                            vr_log(&format!("vr: AFW guides [gaze moves preserved, full resets, missing vectors]={:?}", crate::dlssfg::take_afw_guide_stats()));
+                            vr_log(&format!("vr: AFW missing guides [current, previous, sequence, vectors, view]={misses:?} near_setting={}", afw_near()));
+                        }
+                        misses = [0; 5];
+                        stereo_holds = 0;
                     }
                     eye_spacing.suppressed=0;
                     vr_log(&format!("vr: skeletal IK enabled={} first_person={} vehicle={} grips={:?} head_live={head_on}",tracked_hands(),!third_person_active(),in_vehicle(),cs.grips.map(|g|g.is_some())));

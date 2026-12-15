@@ -32,6 +32,13 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+pub(super) fn bypass_distance() -> f32 {
+    match afw_near() {
+        0 => 0.,
+        n => (n + 1) as f32 * 0.25 * world_scale(),
+    }
+}
+
 /// Only called on the single VR worker, after its previous submission has retired.
 pub(super) fn record(
     device: &ID3D12Device,
@@ -50,10 +57,7 @@ pub(super) fn record(
     let motion = d.motion.as_ref()?;
     let cam = d.cam_mtx.as_ref()?;
     let mut out = std::ptr::null_mut();
-    let distance = match afw_near() {
-        0 => 0.,
-        n => (n + 1) as f32 * 0.25 * world_scale(),
-    };
+    let distance = bypass_distance();
     let prior_depth = old.depth.as_ref()?;
     let cutoff = if distance > 0. && old.render == d.render
         && unsafe { prior_depth.GetDesc().Format == depth.GetDesc().Format
@@ -130,7 +134,7 @@ pub(super) fn interpolate(
     // SAFETY: only the VR worker accesses the plugin, which retains all five
     // textures until at least the next frame's fence wait.
     if !unsafe { larp_pd_pair(d.seq, current as i32, raw.as_mut_ptr()) } {
-        state.interrupt();
+        state.guide_gap();
         return None;
     }
     let [Some(l), Some(r), Some(ld), Some(rd), Some(mv)] =

@@ -14,7 +14,7 @@ const SOURCE: &str = include_str!("vrstereo.hlsl");
 
 // 63 constants + one descriptor table use all 64 root-signature DWORDs.
 const CONSTANTS: u32 = 63;
-const SRVS: u32 = 7;
+const SRVS: u32 = 9;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 const TABLES: u32 = 32;
@@ -412,6 +412,7 @@ impl StereoResources {
         motion: Option<&ID3D12Resource>,
         old_depth: Option<&ID3D12Resource>,
         ui_plane: Option<&ID3D12Resource>,
+        real_eyes: Option<[&ID3D12Resource; 2]>,
         xr_eyes: [&ID3D12Resource; 2],
         mut constants: StereoConstants,
         frame_id: u64,
@@ -542,6 +543,10 @@ impl StereoResources {
             device.CreateShaderResourceView(mv, Some(&srv), slot(5));
             srv.Format = old_depth.map_or(DXGI_FORMAT_R8G8B8A8_UNORM, |t| depth_srv_format(t.GetDesc().Format));
             device.CreateShaderResourceView(old, Some(&srv), slot(6));
+            for (i, tex) in real_eyes.unwrap_or([src_color, src_r_res]).into_iter().enumerate() {
+                srv.Format = color_srv_format(tex.GetDesc().Format);
+                device.CreateShaderResourceView(tex, Some(&srv), slot(7 + i as u32));
+            }
         }
 
         let dmap_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -769,6 +774,55 @@ mod tests {
             afw_baseline: 0.064,
         };
 
+        if let Ok(limit) = std::env::var("LARP_TEST_FINAL_NEAR") {
+            let mm = limit.parse::<u32>().unwrap();
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let rgb = | | make_tex(src_w,src_h,DXGI_FORMAT_R8G8B8A8_UNORM,rt);
+            let (a,b,generated) = (rgb(),rgb(),rgb());
+            let z = make_tex(rw,rh,DXGI_FORMAT_R32_FLOAT,rt);
+            let prior = make_tex(rw,rh,DXGI_FORMAT_R32_FLOAT,rt);
+            let mut c = base;
+            c.flags = F_AER | F_AFW | F_DEPTH_INVERTED | (mm << 17);
+            unsafe {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc,None).unwrap();
+                let heap:ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors:5,..Default::default()
+                }).unwrap();
+                let mut handle = heap.GetCPUDescriptorHandleForHeapStart();
+                for (tex,color) in [(&a,[1.,0.,0.,1.]),(&b,[0.,1.,0.,1.]),(&generated,[0.,0.,1.,1.]),
+                    (&z,[0.001;4]),(&prior,[0.0625;4])] {
+                    device.CreateRenderTargetView(tex,None,handle);
+                    list.ClearRenderTargetView(handle,&color,None);
+                    list.ResourceBarrier(&[transition(tex,rt,read)]);
+                    handle.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                }
+                stereo.record(&device,&list,&generated,Some(&generated),Some(&z),None,Some(&prior),None,
+                    Some([&a,&b]),[&xr_l,&xr_r],c,0,1).unwrap();
+                let out = [&xr_l,&xr_r].map(|t| {
+                    list.ResourceBarrier(&[transition(t,rt,copy)]);
+                    crate::capture::read_back(&device,&list,t).unwrap()
+                });
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence,1).unwrap();
+                fence.SetEventOnCompletion(1,Default::default()).unwrap();
+                for (eye,(buf,fp)) in out.into_iter().enumerate() {
+                    let mut p = std::ptr::null_mut();
+                    buf.Map(0,None,Some(&mut p)).unwrap();
+                    let row = p.cast::<u8>().add(fp.Offset as usize + fp.Footprint.RowPitch as usize * (eye_h/2) as usize);
+                    let pixel = *row.cast::<u32>().add((eye_w/2) as usize) & 0xffffff;
+                    buf.Unmap(0,None);
+                    // The prior silhouette is 0.8 m away. Farther pixels keep the generated blue.
+                    assert_eq!(pixel, if mm >= 800 { [0xff,0xff00][eye] } else { 0xff0000 });
+                }
+                windows::Win32::Foundation::CloseHandle(event).unwrap();
+            }
+            return;
+        }
+
         if std::env::var_os("LARP_TEST_RETICLE").is_some() {
             // Synthetic white HUD over black. Check both eye textures after composition.
             let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -805,7 +859,7 @@ mod tests {
                     list.ResourceBarrier(&[transition(tex,rt,read)]);
                     handle.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
                 }
-                stereo.record(&device,&list,&black,Some(&black),Some(&dep),None,None,Some(&white),[&xr_l,&xr_r],c,42,42).unwrap();
+                stereo.record(&device,&list,&black,Some(&black),Some(&dep),None,None,Some(&white),None,[&xr_l,&xr_r],c,42,42).unwrap();
                 let out = [&xr_l,&xr_r].map(|t| {
                     list.ResourceBarrier(&[transition(t,rt,copy)]);
                     crate::capture::read_back(&device,&list,t).unwrap()
@@ -857,7 +911,7 @@ mod tests {
                 }
                 let fid = if vary_frame { 1000 + fval + i } else { 999 };
                 let dseq = if vary_depth { 1000 + fval + i } else { 999 };
-                stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap();
+                stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), None, [&xr_l, &xr_r], c, fid, dseq).unwrap();
                 unsafe {
                     list.Close().unwrap();
                     let cl = list.cast().unwrap();
@@ -877,7 +931,7 @@ mod tests {
                 }
                 let fid = if vary_frame { 2000 + fval + i } else { 999 };
                 let dseq = if vary_depth { 2000 + fval + i } else { 999 };
-                if stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), [&xr_l, &xr_r], c, fid, dseq).unwrap() {
+                if stereo.record(&device, &list, &src_l, use_r.then_some(&src_r), Some(&dep), afw.then_some(&mv), afw.then_some(&dep), Some(&ui), None, [&xr_l, &xr_r], c, fid, dseq).unwrap() {
                     hits += 1;
                 }
                 unsafe {

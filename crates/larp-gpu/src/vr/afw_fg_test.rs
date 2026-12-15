@@ -71,6 +71,7 @@ fn combined_gpu_readback() {
             dev.CreateRenderTargetView(t, None, rtvs[i]);
         }
         let mut pairs = 0;
+        let (warp_alloc, warp_list) = ahead::command_pair(dev).unwrap();
         for seq in 1..=8 {
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -209,6 +210,16 @@ fn combined_gpu_readback() {
                 afw_baseline: 0.06,
                 ..Default::default()
             };
+            let d = if std::env::var_os("LARP_TEST_SUBMISSION").is_some() {
+                assert!(super::active());
+                set_stereo_mode(AFW_FG_STEREO);
+                crate::dlssfg::simulate_vr_submission(d.clone());
+                let actual = latest_depth().unwrap();
+                assert_eq!(actual.seq, seq);
+                assert!(Arc::ptr_eq(actual.depth.as_ref().unwrap(), &depth));
+                assert!(Arc::ptr_eq(actual.motion.as_ref().unwrap(), &mv));
+                actual
+            } else { d };
             assert!(afw_pair(
                 &DepthSnapshot {
                     seq: d.seq - 1,
@@ -258,6 +269,28 @@ fn combined_gpu_readback() {
                 } else {
                     frames
                 }
+            } else if std::env::var_os("LARP_TEST_AHEAD").is_some() {
+                let eyes = std::array::from_fn(|i| {
+                    let fresh = i == eye as usize;
+                    SharedFrame {
+                        color: views[i].clone(), ui: None, format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                        width: w, height: h, depth: Some(if fresh { d.clone() } else { old.clone() }),
+                        live_fov_rad: Some(d.fov_rad), stamped_q: None, is_gen: false,
+                        fence_val: seq + u64::from(fresh), pose_ms: seq * 28, slot: i,
+                    }
+                });
+                let ready = ahead::record(dev, &queue, &list, &mut post, &eyes, 0.06).unwrap();
+                let ids = eyes.each_ref().map(|f| f.fence_val);
+                assert!(ready.matches(Some(ids), &c));
+                assert!(!ready.matches(Some([ids[1],ids[0]]), &c));
+                assert!(!ready.matches(None, &c));
+                // Record display against the pending GPU output on the same queue.
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                warp_alloc.Reset().unwrap();
+                warp_list.Reset(&warp_alloc,None).unwrap();
+                assert!(pd::interpolate(&mut post, &warp_list, &d, &c).is_none());
+                ready.generated
             } else {
                 let other = pd::record(dev, &queue, &list, &color, &d, &c, &prior, &old).expect("PureDark pair");
                 if bypass {
@@ -273,6 +306,7 @@ fn combined_gpu_readback() {
                 );
                 frames
             };
+            let list = if std::env::var_os("LARP_TEST_AHEAD").is_some() { warp_list.clone() } else { list };
             let buffers = frames.as_ref().map(|eyes| {
                 eyes.each_ref().map(|t| {
                     list.ResourceBarrier(&[transition(t, read, copy)]);

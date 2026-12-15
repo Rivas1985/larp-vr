@@ -629,8 +629,8 @@ fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> 
 }
 
 /// Patches the title's SDR display mode table (`+0x615C100`) and `SETTINGS_COPY` (`+0x1D70B98`
-/// -> `+0x55FF285` cave) so custom >4K VR resolutions (e.g. `6144x4608`, `5120x3840`, `4096x3072`)
-/// are accepted by the title's mode picker without clamping back to 4K and tripping `+0x247AF2D`.
+/// -> `+0x55FF285` cave) so custom VR resolutions (e.g. `6144x4608`, `5120x3840`, `4096x3072`)
+/// are accepted by the title's mode picker without clamping to a stock size and tripping `+0x247AF2D`.
 unsafe fn patch_custom_vr_output_mode(base: usize, w: u32, h: u32) {
     const MODE_RVA: usize = 0x0615_c100;
     const STOCK_MODE_HASH: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
@@ -690,7 +690,7 @@ unsafe fn patch_custom_vr_output_mode(base: usize, w: u32, h: u32) {
             tracing::warn!("hook: custom VR output {w}x{h} mode/cave patch failed: {e}");
         } else {
             // Also relax the `+0x247AF2B` slack check (`jbe +1` -> `jmp +1`) so slight host-vs-console
-            // backbuffer alignment differences at >4K VR resolutions never trip `+0x247AF2D`.
+            // backbuffer alignment differences at custom VR resolutions never trip `+0x247AF2D`.
             let check = base + 0x0247_af2b;
             let _ = larp_loader::patch(check, &[0x76, 0x01], &[0xeb, 0x01]);
             tracing::info!("hook: custom VR output {w}x{h}: patched SDR mode + SETTINGS_COPY cave (legacy UI 3840x2160)");
@@ -707,8 +707,9 @@ fn patch_backbuffer_budget(
     ui: Option<(u32, u32)>,
 ) -> bool {
     let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    // Even sub-4K HMD modes need an exact match or the display and allocation sizes disagree.
     static VR_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if larp_gpu::vr::active() && (w > 3840 || h > 2160) && !VR_DONE.swap(true, Ordering::AcqRel) {
+    if larp_gpu::vr::active() && !larp_game::settings::title_lists(w, h) && !VR_DONE.swap(true, Ordering::AcqRel) {
         // SAFETY: called once before device init on the mapped image.
         unsafe { patch_custom_vr_output_mode(base, w, h) };
     }

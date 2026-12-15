@@ -30,6 +30,29 @@ use larp_loader::callhook::{self, Regs};
 /// The build these offsets are of.
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+// The game's saved horizontal inversion can differ between profiles.
+// Correct the final look delta, leaving the raw pad, menus and walking alone.
+static VR_TURN_X: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn record_vr_turn(x: f32) {
+    VR_TURN_X.store(x.to_bits(), Ordering::Relaxed);
+}
+fn vr_turn_heading(h: f32, x: f32) -> f32 {
+    if x.is_finite() && x.abs() > 0.25 && h.is_finite() {
+        h.abs().copysign(-x)
+    } else {
+        h
+    }
+}
+
+#[test]
+fn stick_turn_uses_clockwise_heading_for_right_on_either_profile() {
+    for h in [-0.04, 0.04] {
+        assert_eq!(vr_turn_heading(h, 0.9), -0.04);
+        assert_eq!(vr_turn_heading(h, -0.9), 0.04);
+        assert_eq!(vr_turn_heading(h, 0.1), h);
+    }
+}
+
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
@@ -384,6 +407,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
+            let h = if vr_fp_pitch_lock && !larp_gpu::vr::in_vehicle()
+                && !larp_gpu::vr::synced_freeze_active()
+            {
+                vr_turn_heading(h, f32::from_bits(VR_TURN_X.load(Ordering::Relaxed)))
+            } else { h };
             heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
             if vr_fp_pitch_lock {
                 pitch.write_unaligned(dp);

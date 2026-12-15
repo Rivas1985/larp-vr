@@ -1591,6 +1591,20 @@ fn evaluate_with_history(
     }
 }
 
+// DLSS-SR tracks a moving eye-local rectangle. AFW consumes the original
+// full-frame game vectors, whose coordinate system does not move with gaze.
+// Only a successful continuous evaluation can have a crop-only reset.
+fn evaluate_cropped_sr(
+    last: &AtomicU64,
+    eye_dispatch: u64,
+    base_reset: bool,
+    moved: bool,
+    evaluate: impl FnOnce(bool) -> u32,
+) -> Result<(bool, bool), u32> {
+    evaluate_with_history(last, eye_dispatch, base_reset, |cut| evaluate(cut || moved))
+        .map(|cut| (cut || moved, moved && !cut))
+}
+
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
@@ -1891,6 +1905,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut evaluated_reset = None;
+    let mut crop_only = false;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
@@ -2119,7 +2134,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             let result = {
                 let _held = lock();
-                evaluate_with_history(&feature.last_evaluated, eye_dispatch, base_reset || subrect_moved, |sr_reset| {
+                evaluate_cropped_sr(&feature.last_evaluated, eye_dispatch, base_reset, subrect_moved, |sr_reset| {
                 set_eval_common(&map, color, dlss_out, depth, sr_vectors, exposure, jitter, scale, eval_render, eval_frame_ms, pre_exposure, sr_reset);
                 if let Some(r) = fov_rect {
                     map.set_u32(c"DLSS.Input.Color.Subrect.Base.X", r.ren_base[0]);
@@ -2158,7 +2173,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             state.after_foreign(list);
             list.hold(Box::new(feature));
-            evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
+            evaluated_reset = result.map(|(reset, local)| {
+                crop_only = local;
+                reset
+            }).map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
                 crate::rr::took(false);
             }
@@ -2181,7 +2199,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
-            crate::dlssfg::dispatched(
+            crate::dlssfg::dispatched_with_crop(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
@@ -2199,6 +2217,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
+                crop_only,
             );
         }
     });
@@ -2271,6 +2290,27 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn moving_fovea_preserves_full_frame_history_only_on_continuous_eyes() {
+        use super::{AtomicU64, evaluate_cropped_sr};
+        let eyes = [AtomicU64::new(0), AtomicU64::new(0)];
+        for frame in 1..=300 {
+            for eye in &eyes {
+                let moved = frame % 3 == 0;
+                let cut = frame % 15 == 0;
+                let pair = evaluate_cropped_sr(eye,frame,cut,moved,|reset| {
+                    assert_eq!(reset,cut || moved);
+                    1
+                });
+                assert_eq!(pair,Ok((cut || moved,moved && !cut)));
+            }
+        }
+        // A gap or failed dispatch still invalidates the full-frame pair.
+        assert_eq!(evaluate_cropped_sr(&eyes[0],302,false,true, |_| 1), Ok((true,false)));
+        assert!(evaluate_cropped_sr(&eyes[1],301,false,true, |_| 0xBAD0_0001).is_err());
+        assert_eq!(evaluate_cropped_sr(&eyes[1],302,false,true, |_| 1), Ok((true,false)));
+    }
 
     #[test]
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {

@@ -579,6 +579,68 @@ type PfnPollEvent = unsafe extern "system" fn(XrInstance, *mut XrEventDataBuffer
 type PfnBeginSession = unsafe extern "system" fn(XrSession, *const XrSessionBeginInfo) -> XrResult;
 type PfnEndSession = unsafe extern "system" fn(XrSession) -> XrResult;
 type PfnWaitFrame = unsafe extern "system" fn(XrSession, *const XrFrameWaitInfo, *mut XrFrameState) -> XrResult;
+// The session owner still begins/ends frames and owns every GPU resource.
+// Only xrWaitFrame runs here. One request is always collected before the
+// next, including when the runtime decides not to render.
+type Timing = (XrResult, XrTime, XrDuration, XrBool32);
+
+fn wait_once(wait: PfnWaitFrame, session: XrSession) -> Timing {
+    let info = XrFrameWaitInfo { ty: XR_TYPE_FRAME_WAIT_INFO, next: ptr::null() };
+    let mut state = XrFrameState {
+        ty: XR_TYPE_FRAME_STATE, next: ptr::null_mut(), predictedDisplayTime: 0,
+        predictedDisplayPeriod: 0, shouldRender: XR_FALSE,
+    };
+    let result = unsafe { wait(session, &info, &mut state) };
+    (result, state.predictedDisplayTime, state.predictedDisplayPeriod, state.shouldRender)
+}
+
+pub(super) struct FrameWaiter {
+    requests: Option<std::sync::mpsc::SyncSender<(PfnWaitFrame, XrSession)>>,
+    results: std::sync::mpsc::Receiver<Timing>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameWaiter {
+    pub(super) fn new() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (done, results) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("xr-wait".into()).spawn(move || {
+            while let Ok((wait, session)) = rx.recv() {
+                if done.send(wait_once(wait, session)).is_err() { break; }
+            }
+        }).ok()?;
+        Some(Self { requests: Some(tx), results, worker: Some(worker) })
+    }
+
+    fn overlap(&mut self, wait: PfnWaitFrame, session: XrSession, mut prepare: impl FnMut() -> bool)
+        -> Result<Timing, String>
+    {
+        use std::sync::mpsc::RecvTimeoutError;
+        if self.requests.as_ref().unwrap().send((wait, session)).is_err() {
+            return Ok(wait_once(wait, session));
+        }
+        loop {
+            if let Ok(result) = self.results.try_recv() { return Ok(result); }
+            if prepare() {
+                return self.results.recv().map_err(|_| "OpenXR wait thread exited".to_owned());
+            }
+            // Wake immediately on a display tick. Never sleep on a GPU fence.
+            match self.results.recv_timeout(std::time::Duration::from_micros(500)) {
+                Ok(result) => return Ok(result),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(_) => return Err("OpenXR wait thread exited".to_owned()),
+            }
+        }
+    }
+}
+
+impl Drop for FrameWaiter {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
 type PfnBeginFrame = unsafe extern "system" fn(XrSession, *const XrFrameBeginInfo) -> XrResult;
 type PfnEndFrame = unsafe extern "system" fn(XrSession, *const XrFrameEndInfo) -> XrResult;
 type PfnLocateViews =
@@ -1327,7 +1389,8 @@ impl OpenXrSession {
     }
 
     /// Waits for the next OpenXR frame, begins it, locates stereo views, and acquires both eye swapchain images.
-    pub fn begin_frame(&mut self) -> Result<Option<AcquiredFrame>, String> {
+    pub(super) fn begin_frame(&mut self, waiter: Option<&mut FrameWaiter>, prepare: impl FnMut() -> bool)
+        -> Result<Option<AcquiredFrame>, String> {
         static LOGGED_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static LOGGED_RENDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static LOGGED_FALSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1339,15 +1402,14 @@ impl OpenXrSession {
         if first_wait {
             super::vr_log("vr: calling xrWaitFrame...");
         }
-        let wait_info = XrFrameWaitInfo { ty: XR_TYPE_FRAME_WAIT_INFO, next: ptr::null() };
-        let mut frame_state = XrFrameState {
-            ty: XR_TYPE_FRAME_STATE,
-            next: ptr::null_mut(),
-            predictedDisplayTime: 0,
-            predictedDisplayPeriod: 0,
-            shouldRender: XR_FALSE,
+        let (r, time, period, render) = match waiter {
+            Some(worker) => worker.overlap(self.fns.wait_frame, self.session, prepare)?,
+            None => wait_once(self.fns.wait_frame, self.session),
         };
-        let r = unsafe { (self.fns.wait_frame)(self.session, &wait_info, &mut frame_state) };
+        let frame_state = XrFrameState {
+            ty: XR_TYPE_FRAME_STATE, next: ptr::null_mut(), predictedDisplayTime: time,
+            predictedDisplayPeriod: period, shouldRender: render,
+        };
         if !xr_succeeded(r) {
             return Err(format!("xrWaitFrame failed: {r}"));
         }
@@ -2091,6 +2153,41 @@ fn copy_cstr(dst: &mut [c_char], src: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_overlaps_preparation_without_issuing_extra_frames() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static READY: AtomicU64 = AtomicU64::new(0);
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn fake_wait(id: XrSession, _: *const XrFrameWaitInfo, out: *mut XrFrameState) -> XrResult {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            while READY.load(Ordering::Acquire) != id {
+                if start.elapsed().as_secs() > 1 { return -1; }
+                std::thread::yield_now();
+            }
+            unsafe {
+                (*out).predictedDisplayTime = id as i64;
+                (*out).predictedDisplayPeriod = 13_888_900;
+                (*out).shouldRender = (id % 2) as u32;
+            }
+            XR_SUCCESS
+        }
+        let mut w = FrameWaiter::new().unwrap();
+        for id in 1..=32 {
+            let mut attempts = 0;
+            let got = w.overlap(fake_wait, id, || {
+                attempts += 1;
+                if attempts < 2 { return false; }
+                READY.store(id, Ordering::Release);
+                true
+            }).unwrap();
+            assert_eq!(attempts, 2);
+            assert_eq!(got, (XR_SUCCESS, id as i64, 13_888_900, (id%2) as u32));
+        }
+        drop(w);
+        assert_eq!(CALLS.load(Ordering::Relaxed),32);
+    }
 
     #[test]
     fn openxr_abi_sizes_match_spec() {

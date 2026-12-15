@@ -279,7 +279,9 @@ fn discover(parents: &[i16], poses: &[Bone], map: &[i16]) -> Option<Rig> {
     let mut children = vec![Vec::new(); n];
     for (i, &p) in parents.iter().enumerate() {
         if p >= 0 && p as usize != i {
-            children.get_mut(p as usize)?.push(i);
+            if let Some(kids) = children.get_mut(p as usize) {
+                kids.push(i);
+            }
         }
     }
     let point = |i: usize| {
@@ -295,7 +297,9 @@ fn discover(parents: &[i16], poses: &[Bone], map: &[i16]) -> Option<Rig> {
             i = usize::try_from(*parents.get(i)?).ok()?;
             let len = length(sub(point(i)?, end));
             if len >= 0.06 {
-                return (len >= 0.105 && len < 0.55).then_some(i);
+                // A short inline twist joint is not an elbow. Let the
+                // geometric search inspect its ancestors before binding.
+                return (0.20..0.45).contains(&len).then_some(i);
             }
         }
         None
@@ -322,30 +326,131 @@ fn discover(parents: &[i16], poses: &[Bone], map: &[i16]) -> Option<Rig> {
     if let Some((a, b)) = original {
         limbs = [Some(a), Some(b)];
     } else {
-        for w in 0..n {
-            if children[w].len() < 4 {
+        // Additional multi-branch roots (hair, cloth, face) can look
+        // like palms. Rank by compact articulated digits and limb geometry
+        // instead of failing the whole player on the first extra root.
+        let mut best = [f32::NEG_INFINITY; 2];
+        let mut runner = best;
+        let mut branches = 0;
+        for palm in 0..n {
+            if children[palm].len() < 3 {
                 continue;
             }
-            let Some(hand) = point(w) else { continue };
-            let fingers = children[w]
+            let articulated = children[palm]
                 .iter()
-                .filter(|&&j| {
-                    !children[j].is_empty() && point(j).is_some_and(|p| length(sub(p, hand)) < 0.19)
-                })
+                .filter(|&&j| !children[j].is_empty())
                 .count();
-            if fingers < 4 {
+            if articulated < 3 {
                 continue;
             }
-            let Some(e) = parent_joint(w) else { continue };
-            let Some(s) = parent_joint(e) else { continue };
-            let shoulder = point(s)?;
-            if !(0.045..0.48).contains(&shoulder[0].abs()) {
-                continue;
+            branches += 1;
+            // A palm helper may sit below the wrist. Allow unmapped helpers
+            // and split twist bones, but only move a mapped, valid chain.
+            let mut wrist = palm;
+            for _ in 0..=2 {
+                let w = wrist;
+                let Some(parent) = usize::try_from(parents[w])
+                    .ok()
+                    .filter(|&i| i < n && i != w)
+                else {
+                    break;
+                };
+                wrist = parent;
+                let Some(hand) = point(w) else { continue };
+                if point(palm).is_some_and(|p| length(sub(p, hand)) > 0.135) {
+                    break;
+                }
+                let digits = children[palm]
+                    .iter()
+                    .filter(|&&j| {
+                        !children[j].is_empty()
+                            && std::iter::once(&j)
+                                .chain(children[j].iter())
+                                .filter_map(|&i| point(i))
+                                .any(|p| (0.004..0.19).contains(&length(sub(p, hand))))
+                    })
+                    .count();
+                if digits < 3 {
+                    continue;
+                }
+                let mut joints = [0; 7];
+                let mut count = 0;
+                let mut i = parent;
+                for _ in 0..10 {
+                    if i >= n || i == w || joints[..count].contains(&i) {
+                        break;
+                    }
+                    if point(i).is_some() {
+                        joints[count] = i;
+                        count += 1;
+                        if count == joints.len() {
+                            break;
+                        }
+                    }
+                    let Ok(next) = usize::try_from(parents[i]) else {
+                        break;
+                    };
+                    i = next;
+                }
+                let mut candidate = None;
+                for (k, &e) in joints[..count].iter().enumerate() {
+                    let elbow = point(e)?;
+                    let fore = length(sub(hand, elbow));
+                    if !(0.13..0.45).contains(&fore) {
+                        continue;
+                    }
+                    // An inline helper stays on its segment. Never skip the
+                    // actual bend to treat a twist bone as the elbow.
+                    if joints[..k]
+                        .iter()
+                        .any(|&i| point(i).is_some_and(|p| distance(p, hand, elbow) > 0.045))
+                    {
+                        continue;
+                    }
+                    for j in k + 1..count {
+                        let s = joints[j];
+                        let sh = point(s)?;
+                        if joints[k + 1..j]
+                            .iter()
+                            .any(|&i| point(i).is_some_and(|p| distance(p, elbow, sh) > 0.045))
+                        {
+                            continue;
+                        }
+                        let upper = length(sub(sh, elbow));
+                        if !(0.13..0.46).contains(&upper) || !(0.055..0.42).contains(&sh[0].abs()) {
+                            continue;
+                        }
+                        let score = digits.min(5) as f32 * 2.0
+                            - (fore - 0.255).abs() * 12.
+                            - (upper - 0.29).abs() * 12.
+                            - (sh[0].abs() - 0.18).abs() * 8.
+                            - if w == palm { 0. } else { 0.65 };
+                        if candidate.is_none_or(|(v, _, _)| score > v) {
+                            candidate = Some((score, usize::from(sh[0] > 0.), [s, e, w]));
+                        }
+                    }
+                }
+                if let Some((score, side, chain)) = candidate {
+                    if score > best[side] {
+                        if limbs[side] != Some(chain) {
+                            runner[side] = best[side];
+                        }
+                        best[side] = score;
+                        limbs[side] = Some(chain);
+                    } else if limbs[side] != Some(chain) {
+                        runner[side] = runner[side].max(score);
+                    }
+                }
             }
-            let side = usize::from(shoulder[0] > 0.);
-            if limbs[side].replace([s, e, w]).is_some() {
-                return None;
+        }
+        if (0..2).any(|i| best[i] < 2.5 || best[i] - runner[i] < 0.05) {
+            static FAILED: AtomicUsize = AtomicUsize::new(0);
+            if FAILED.fetch_add(1, Relaxed) % 600 == 0 {
+                vr::log_msg(&format!(
+                    "vr: IK branch groups={branches} candidates={limbs:?} scores={best:?} alternatives={runner:?}"
+                ));
             }
+            return None;
         }
     }
     let mut visited = vec![false; n];
@@ -1021,6 +1126,51 @@ mod tests {
     }
 
     #[test]
+    fn alternate_rig_with_extra_digit_roots_and_split_forearms() {
+        let (mut parents, mut pose) = fixture();
+        parents.resize(596, -1);
+        pose.resize(812, pose[0]);
+        let mut map: Vec<i16> = (0..596).collect();
+        // Split each forearm and hide the first joint of each digit from
+        // the render map. A third branching root must not suppress tracking.
+        for (w, h) in [(3, 50), (33, 51)] {
+            parents[h] = parents[w];
+            parents[w] = h as i16;
+            let mid = scale(add(position(pose[w - 1]), position(pose[w])), 0.5);
+            pose[h][4..7].copy_from_slice(&mid);
+            for j in 0..5 {
+                map[w + 1 + j * 3] = -1;
+            }
+        }
+        for i in 0..4 {
+            let j = 80 + i * 3;
+            parents[j] = 75;
+            parents[j + 1] = j as i16;
+            parents[j + 2] = j as i16 + 1;
+        }
+        let rig = discover(&parents, &pose, &map).unwrap();
+        assert_eq!(rig.each_ref().map(|a| a.joints), [[1, 2, 3], [31, 32, 33]]);
+        for x in [0.05, 0.16] {
+            let mut wrists = [None, None];
+            let mut goal = target(1.);
+            goal.wrist[0] = x;
+            let changes = plan(
+                &rig,
+                &pose,
+                &map,
+                [Some(target(-1.)), Some(goal)],
+                &mut wrists,
+            )
+            .unwrap();
+            close(
+                position(changes.iter().find(|p| p.0 == 33).unwrap().1),
+                goal.wrist,
+            );
+            assert!(changes.iter().all(|p| p.0 < 75));
+        }
+    }
+
+    #[test]
     fn one_hand_only_and_bad_maps() {
         let (mut parents, pose) = fixture();
         let mut indices = (0..N as i16).collect::<Vec<_>>();
@@ -1142,14 +1292,14 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.1, 0.39, 1.25]);
+                    close(xyz(draw()[3]), [0.1, 0.39, 1.235]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.1, 0.39, 1.40]);
+            close(xyz(draw()[3]), [0.1, 0.39, 1.385]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
@@ -1165,7 +1315,7 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.47, 0.41, 1.32]);
+            close(xyz(immediate[3]), [0.47, 0.395, 1.32]);
             close(xyz(immediate[0]), [1., 0., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
@@ -1177,7 +1327,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.1, 0.39, 1.25]);
+            close(xyz(result[3]), [0.1, 0.39, 1.235]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -1551,7 +1701,18 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             wrist.transform(body, rows)
         };
         drop(bindings);
-        if let Some(new) = new {
+        if let Some(mut new) = new {
+            if side == 1 && own >= 0 {
+                // Controller-local +Y is up. Apply once after socket placement,
+                // outside the cached animation offset, so roll follows the hand.
+                let Some(axes) = basis(body) else { return };
+                let up = qrot(wrist.rotation, [0., 1., 0.]);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        new[3][j] -= 0.015 * up[i] * axes[i][j];
+                    }
+                }
+            }
             unsafe {
                 out.write_unaligned(new);
             }

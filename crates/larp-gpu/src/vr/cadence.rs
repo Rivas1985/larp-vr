@@ -38,6 +38,31 @@ impl EyeSpacing {
     }
 }
 
+// Only reuse both protected inputs of an already reconstructed pair. Repeated
+// submissions never extend the deadline. Two normal slots plus two for a gap.
+#[derive(Default)]
+pub(super) struct Continuity {
+    pair: Option<([u64; 2], i64)>,
+}
+impl Continuity {
+    pub(super) fn pinned(&self) -> bool {
+        self.pair.is_some()
+    }
+
+    pub(super) fn observe(&mut self, pair: Option<[u64; 2]>, display: i64) {
+        if self.pair.map(|v| v.0) != pair {
+            self.pair = pair.map(|ids| (ids, display));
+        }
+    }
+
+    pub(super) fn hold(&self, fronts: [u64; 2], next: u64, display: i64, period: u64) -> bool {
+        let Some((ids, start)) = self.pair else { return false };
+        let age = display.saturating_sub(start);
+        ids == fronts && next > ids[0].max(ids[1]) && age > 0
+            && (age as u64) < period.saturating_mul(4).min(75_000_000)
+    }
+}
+
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn shown_fps() -> Option<f64> {
@@ -137,6 +162,27 @@ pub(crate) fn simulate_72hz() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stereo_hold_is_bounded_and_requires_both_original_slots() {
+        for hz in [72, 80, 90, 120] {
+            let p = 1_000_000_000 / hz;
+            let mut c = Continuity::default();
+            let ids = [42, 41];
+            assert!(!c.pinned());
+            c.observe(Some(ids), 0);
+            assert!(!c.hold(ids, 42, p, p as u64));
+            assert!(!c.hold([40, 41], 43, p, p as u64));
+            for tick in 1..=5 {
+                assert_eq!(c.hold(ids, 43, p * tick, p as u64), tick < 4);
+                c.observe(Some(ids), p * tick);
+            }
+            c.observe(Some([42, 43]), 6 * p);
+            assert!(c.hold([42, 43], 44, 7 * p, p as u64));
+            c.observe(None, 7 * p);
+            assert!(!c.pinned());
+        }
+    }
+
     #[test]
     fn eye_spacing_rejects_jitter_but_tracks_real_adjustments() {
         let mut ipd = EyeSpacing::default();

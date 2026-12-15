@@ -1956,6 +1956,7 @@ impl State {
             let rs_active = combined.right_x.abs() > 0.25 || combined.right_y.abs() > 0.25;
             let aiming = combined.left_trigger > 0.15 || combined.right_trigger > 0.15;
             larp_gpu::vr::set_gamepad_right_stick_active(rs_active);
+            crate::mouselook::record_vr_turn(combined.right_x);
             larp_gpu::vr::set_gamepad_aiming(aiming);
             larp_gpu::vr::set_ads_held(combined.left_trigger > 0.15);
         }

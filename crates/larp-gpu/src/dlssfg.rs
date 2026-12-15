@@ -614,6 +614,51 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
+// A worker can record the next eye while the present thread is pacing the
+// previous one. Use the same list identity and submit order as regular FG.
+static VR_PENDING: Mutex<Vec<(usize, Option<crate::vr::DepthSnapshot>)>> = Mutex::new(Vec::new());
+static VR_PENDING_ANY: AtomicBool = AtomicBool::new(false);
+
+fn stage_vr_guide(list: This, guide: Option<crate::vr::DepthSnapshot>) {
+    let key = crate::list::submitted_as(list) as usize;
+    if key == 0 { return; }
+    let mut pending = held(&VR_PENDING);
+    record_pending(&mut pending, key, guide);
+    VR_PENDING_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_vr_submission(guide: crate::vr::DepthSnapshot) {
+    let ids = [0u32; 2];
+    let [current, abandoned]: [This; 2] = ids.each_ref().map(|id| std::ptr::from_ref(id).cast());
+    {
+        let mut pending = held(&VR_PENDING);
+        record_pending(&mut pending, current as usize, Some(guide.clone()));
+        record_pending(&mut pending, abandoned as usize, Some(guide));
+        VR_PENDING_ANY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    discard_recording(abandoned);
+    submitted(&[abandoned, current, current]);
+    assert!(!VR_PENDING_ANY.load(Relaxed));
+}
+
+fn submit_vr_guides(lists: &[This]) {
+    if !VR_PENDING_ANY.load(std::sync::atomic::Ordering::Acquire) { return; }
+    let mut pending = held(&VR_PENDING);
+    submit_pending(&mut pending, lists, |guide| {
+        if crate::vr::pd_fg_selected() {
+            if let Some(snapshot) = guide {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| crate::vr::vr_log("vr: AFW received first submitted depth guide"));
+                crate::vr::update_depth(snapshot);
+            } else {
+                crate::vr::invalidate_depth();
+            }
+        }
+    });
+    VR_PENDING_ANY.store(!pending.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
 /// The last submitted dispatch, until present. Some(None) is an explicit
 /// miss: a recovery before that same present cannot reuse pre-miss history.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
@@ -750,6 +795,22 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    dispatched_with_crop(list, title_list, d, false);
+}
+
+static CROP_KEPT: AtomicU64 = AtomicU64::new(0);
+static GUIDE_RESET: AtomicU64 = AtomicU64::new(0);
+static GUIDE_UNAVAILABLE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_afw_guide_stats() -> [u64; 3] {
+    [CROP_KEPT.swap(0, Relaxed), GUIDE_RESET.swap(0, Relaxed), GUIDE_UNAVAILABLE.swap(0, Relaxed)]
+}
+
+fn reset_vr_guides(reset: bool, crop_only: bool, afw: bool) -> bool {
+    reset && !(afw && crop_only)
+}
+
+pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispatched, crop_only: bool) {
     let vr_needs_depth = crate::vr::active() && crate::vr::needs_depth_copy();
     let fg_active = wants_inputs();
     if !fg_active && !vr_needs_depth {
@@ -799,7 +860,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
                 p.is_finite().then_some(p)
             });
             // Raw AER vectors map current pixels to the previous (opposite) eye.
-            let motion = if crate::vr::afw_enabled() && !d.reset && !d.vectors_at_output
+            let afw = crate::vr::afw_enabled();
+            let pd = afw && crate::vr::pd_fg_selected();
+            let guide_reset = reset_vr_guides(d.reset, crop_only, pd);
+            let motion = if afw && !guide_reset && !d.vectors_at_output
                 && d.vectors_scale.iter().all(|s| s.is_finite())
                 && crate::vr::valid_afw_vectors(vectors, d.render)
             {
@@ -810,8 +874,17 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             if let Some(mv) = &motion {
                 list.hold(Box::new(mv.clone()));
             }
-            crate::vr::update_depth(crate::vr::DepthSnapshot {
-                reset: d.reset,
+            if pd {
+                if guide_reset {
+                    GUIDE_RESET.fetch_add(1, Relaxed);
+                } else if motion.is_none() {
+                    GUIDE_UNAVAILABLE.fetch_add(1, Relaxed);
+                } else if crop_only {
+                    CROP_KEPT.fetch_add(1, Relaxed);
+                }
+            }
+            let snapshot = crate::vr::DepthSnapshot {
+                reset: guide_reset,
                 motion,
                 jitter: d.jitter.map(|j| if j.is_finite() { j.clamp(-1.0, 1.0) } else { 0.0 }),
                 vectors_jittered: d.vectors_jittered,
@@ -825,7 +898,14 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
                 game_pitch_rad,
                 cam_mtx: cam.map(|c| c.matrix),
                 seq: 0,
-            });
+            };
+            if crate::vr::pd_fg_selected() {
+                stage_vr_guide(title_list, Some(snapshot));
+            } else {
+                crate::vr::update_depth(snapshot);
+            }
+        } else if crate::vr::pd_fg_selected() {
+            stage_vr_guide(title_list, None);
         }
     }
     if !fg_active {
@@ -909,6 +989,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 /// Replace inputs from an earlier dispatch on this list. Clear the
 /// submitted slot only if the list itself actually reaches submission.
 pub(crate) fn missed_upscale(title_list: Option<This>) {
+    if let Some(list) = title_list && crate::vr::active() && crate::vr::pd_fg_selected() {
+        stage_vr_guide(list, None);
+    }
     if let Some(title_list) = title_list && wants_inputs() {
         pending_input(title_list, None);
     }
@@ -940,6 +1023,11 @@ fn discard_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize) {
 /// A discarded recording never reaches submitted(). Its pointer can be
 /// reused for a list with no upscale at all, including a recycled back list.
 pub(crate) fn discard_recording(list: This) {
+    if VR_PENDING_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut pending = held(&VR_PENDING);
+        discard_pending(&mut pending, list as usize);
+        VR_PENDING_ANY.store(!pending.is_empty(), std::sync::atomic::Ordering::Release);
+    }
     if PENDING_ANY.load(Relaxed) {
         let mut pending = held(&PENDING);
         let before = pending.len();
@@ -963,6 +1051,7 @@ fn record_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize, inputs: 
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
+    submit_vr_guides(lists);
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
@@ -3141,6 +3230,35 @@ mod tests {
         record(&mut pending, a, None);
         record(&mut pending, b, Some(false));
         assert_eq!(present(&mut pending, &[b, a]), None);
+    }
+
+    #[test]
+    fn only_afw_fg_can_keep_motion_on_a_local_crop_reset() {
+        for afw in [true, false] {
+            assert!(super::reset_vr_guides(true,false,afw));
+            assert!(!super::reset_vr_guides(false,false,afw));
+            assert_eq!(super::reset_vr_guides(true,true,afw),!afw);
+        }
+    }
+
+    #[test]
+    fn stereo_guides_follow_submission_not_recording_order() {
+        use super::{This, record_pending, submit_pending, discard_pending};
+        let ids = [0u32; 4];
+        let [left, right, discarded, missing]: [This; 4] =
+            ids.each_ref().map(|id| std::ptr::from_ref(id).cast());
+        let mut pending = Vec::new();
+        let mut shown = Vec::new();
+        record_pending(&mut pending, right as usize, Some("right"));
+        record_pending(&mut pending, left as usize, Some("left"));
+        record_pending(&mut pending, discarded as usize, Some("stale"));
+        discard_pending(&mut pending, discarded as usize);
+        record_pending(&mut pending, missing as usize, None);
+        submit_pending(&mut pending, &[left, discarded], |d| shown.push(d));
+        assert_eq!(shown, [Some("left")]);
+        submit_pending(&mut pending, &[right, right, missing], |d| shown.push(d));
+        assert_eq!(shown, [Some("left"), Some("right"), None]);
+        assert!(pending.is_empty());
     }
 
     #[test]

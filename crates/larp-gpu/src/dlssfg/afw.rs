@@ -18,8 +18,18 @@ pub(crate) fn status() -> &'static str {
     }
 }
 
+// Latch only after successful generation. A brief input gap must not change
+// the producer's rate. Unlock on sustained loss, shutdown or NGX failure.
+static LAST_GENERATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn recent(now: u64, last: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < 250
+}
+
 pub(crate) fn running() -> bool {
-    STATE.load(Relaxed) == 1
+    let state = STATE.load(Relaxed);
+    if crate::vr::hybrid_selected() { return state == 1; }
+    state != 2 && recent(crate::vr::elapsed_ms(), LAST_GENERATED.load(Relaxed))
 }
 
 pub(crate) struct Pair<'a> {
@@ -43,6 +53,7 @@ pub(crate) struct Interpolator {
 
 impl Drop for Interpolator {
     fn drop(&mut self) {
+        LAST_GENERATED.store(0, Relaxed);
         STATE.store(0, Relaxed);
     }
 }
@@ -55,6 +66,14 @@ impl Interpolator {
     pub fn has_resources(&self) -> bool {
         self.failed || self.features[0].is_some()
     }
+    // No evaluation on a missing guide. The next call still validates sequence,
+    // alternating eye, spacing, FOV and time before using either eye's history.
+    pub fn guide_gap(&mut self) {
+        if self.last.as_ref().is_some_and(|v| v.4.elapsed() >= Duration::from_millis(100)) {
+            self.interrupt();
+        }
+    }
+
     pub fn interrupt(&mut self) {
         self.last = None;
         if !self.failed {
@@ -74,6 +93,9 @@ impl Interpolator {
         }
         match self.generate(list, pair) {
             Ok(result) => {
+                if result.is_some() {
+                    LAST_GENERATED.store(crate::vr::elapsed_ms(), Relaxed);
+                }
                 if result.is_some() && STATE.swap(1, Relaxed) != 1 {
                     crate::vr::vr_log(
                         if crate::vr::hybrid_selected() {"vr: post-Hybrid DLSS FG 2x active"} else {"vr: post-AFW DLSS FG 2x active (independent left/right optical flow)"},
@@ -214,6 +236,15 @@ mod tests {
     use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
 
     #[test]
+    fn automatic_lock_survives_transient_input_loss_only() {
+        assert!(!recent(20, 0));
+        for delay in [0, 14, 28, 56, 100, 249] {
+            assert!(recent(500 + delay, 500));
+        }
+        assert!(!recent(750, 500));
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA DLSS-G and LARP_DLSS_PATH; run in isolation"]
     fn post_afw_gpu() {
         let device = &crate::host::offline_host().unwrap().device;
@@ -252,7 +283,13 @@ mod tests {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let mut filter = crate::vr::cadence::EyeSpacing::default();
             let mut stable = 0;
-            for seq in 1..=12 {
+            for seq in (1..=12).chain([14, 15]) {
+                if seq == 8 || seq == 14 {
+                    // A missed display tick preserves the next consecutive
+                    // pair, but skipping an actual input still forces a reset.
+                    state.guide_gap();
+                    assert!(running());
+                }
                 let mm = if seq%2==0 {59.3} else {59.5};
                 if let Some(value) = filter.observe(mm) { stable = value; }
                 // First 4 frames reproduce raw IPD jitter, then hold a filtered baseline.
@@ -263,7 +300,7 @@ mod tests {
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
                     .unwrap();
-                let result = state.generate(
+                let result = state.record(
                     &list,
                     Pair {
                         color: colors.each_ref(),
@@ -291,9 +328,9 @@ mod tests {
                 queue.Signal(&fence, seq).unwrap();
                 fence.SetEventOnCompletion(seq, Default::default()).unwrap();
                 device.GetDeviceRemovedReason().unwrap();
-                assert_eq!(result.unwrap().is_some(), seq > 5);
+                assert_eq!(result.is_some(), seq > 5 && seq != 14);
             }
-            assert_eq!(state.take_resets(),[1,0,0,4,0,0]);
+            assert_eq!(state.take_resets(),[1,1,0,4,0,0]);
         }
     }
 }
