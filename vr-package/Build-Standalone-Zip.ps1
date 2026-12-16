@@ -13,6 +13,11 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 # Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
+$guiLauncher = Join-Path $repo "vr-launcher\target\release\LarpVRLauncher.exe"
+if (Test-Path $guiLauncher) {
+    Copy-Item $guiLauncher $stage -Force
+}
+Set-Content -Path (Join-Path $stage "larp-vr-version.txt") -Value $Version -Encoding Ascii
 Copy-Item (Join-Path $repo "vr-package\Launch-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Install-Over-LarpCity.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Uninstall-VR.cmd") $stage -Force

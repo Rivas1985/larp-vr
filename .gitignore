@@ -40,3 +40,5 @@ node_modules/
 *.vkt.*.partial
 /replay-output/
 dist/
+
+vr-launcher/target/

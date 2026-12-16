@@ -1,0 +1,391 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+pub const GAME_EXE: &str = "game_scarlett_master.exe";
+
+#[derive(Clone, Debug)]
+pub struct LauncherConfig {
+    // Paths
+    pub install_dir: PathBuf,
+    pub game_dir: String,
+    pub installed_version: String,
+
+    // vr_settings.ini
+    pub stereo_mode: i32,       // 0..=7
+    pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3
+    pub vfov: i32,              // 70..=110
+    pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
+    pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
+    pub motion_controls: bool,  // Controller Aim
+    pub foveated_dlss_pct: i32, // 20..=100 (100 = Off)
+    pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Aggressive
+    pub dlss_nr_mode: i32,      // 0=Off, 1=Auto, 2=On
+    pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
+    pub rt_mode: i32,           // 0=Off, 1=On
+    pub console_profile: i32,   // 0=Series X, 1=Series S
+    pub perf_overlay: i32,      // 0=Off, 1=Small, 2=Full
+    pub ipd_mm: f32,
+    pub world_scale: f32,
+
+    // data/*/settings.ini
+    pub resolution: String,
+    pub upscaler: i32,      // 0=default, 1=dlss, 2=fsr, 3=off
+    pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
+    pub frame_rate: i32,    // 0=default, 1=30, 2=40, 3=60
+
+    // launcher_env.ini (passed as env vars to larp.exe)
+    pub roomstep: bool,
+    pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
+    pub ram_trim: i32,     // 0=auto, 1=always, 2=off
+    pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            install_dir: detect_install_dir(),
+            game_dir: String::new(),
+            installed_version: String::new(),
+            stereo_mode: 5,
+            fps_lock: 1,
+            vfov: 80,
+            sharpness_pct: 40,
+            skeletal_ik: 1,
+            motion_controls: true,
+            foveated_dlss_pct: 100,
+            vrs_mode: 0,
+            dlss_nr_mode: 0,
+            dlss_nr_style: 2,
+            rt_mode: 1,
+            console_profile: 0,
+            perf_overlay: 1,
+            ipd_mm: 63.0,
+            world_scale: 1.0,
+            resolution: "3072x2848".to_string(),
+            upscaler: 1,
+            upscaler_mode: 4,
+            frame_rate: 3,
+            roomstep: true,
+            veh_tilt_pct: 35,
+            ram_trim: 0,
+            pose_export: false,
+        }
+    }
+}
+
+pub fn local_app_data_larp() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("larp")
+}
+
+pub fn detect_install_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn normalize_game_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    let mut p = PathBuf::from(trimmed);
+    if p.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(GAME_EXE))
+    {
+        if let Some(parent) = p.parent() {
+            p = parent.to_path_buf();
+        }
+    }
+    if !p.join(GAME_EXE).is_file() && p.join("Game").join(GAME_EXE).is_file() {
+        p = p.join("Game");
+    }
+    p
+}
+
+pub fn game_dir_valid(dir: &str) -> bool {
+    if dir.trim().is_empty() {
+        return false;
+    }
+    normalize_game_dir(dir).join(GAME_EXE).is_file()
+}
+
+pub fn find_settings_ini() -> PathBuf {
+    let data_dir = local_app_data_larp().join("data");
+    if let Ok(entries) = fs::read_dir(&data_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("settings.ini");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    data_dir.join("7952987A").join("settings.ini")
+}
+
+fn parse_ini_map(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with(';') || s.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = s.split_once('=') {
+            map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+/// Updates key=value pairs in an INI file while preserving all comments, sections, and unknown keys.
+fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(&str, String)]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut pending: HashMap<String, (&str, &str)> = updates
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), (*k, v.as_str())))
+        .collect();
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with(';')
+            && !trimmed.starts_with('[')
+            && let Some((k, _)) = trimmed.split_once('=')
+        {
+            let lower = k.trim().to_ascii_lowercase();
+            if let Some((orig_k, val)) = pending.remove(&lower) {
+                out_lines.push(format!("{orig_k} = {val}"));
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !pending.is_empty() {
+        if existing.trim().is_empty() {
+            if let Some(sec) = section_if_new {
+                out_lines.push(format!("[{sec}]"));
+            }
+        }
+        for (k, v) in updates {
+            if pending.contains_key(&k.to_ascii_lowercase()) {
+                out_lines.push(format!("{k} = {v}"));
+            }
+        }
+    }
+
+    let mut content = out_lines.join("\r\n");
+    if !content.ends_with("\r\n") {
+        content.push_str("\r\n");
+    }
+    fs::write(path, content).with_context(|| format!("write {}", path.display()))
+}
+
+const UPSCALERS: [&str; 4] = ["default", "dlss", "fsr", "off"];
+const UPSCALER_MODES: [&str; 7] = [
+    "default",
+    "native",
+    "ultra quality",
+    "quality",
+    "balanced",
+    "performance",
+    "ultra performance",
+];
+const FRAME_RATES: [&str; 4] = ["default", "30", "40", "60"];
+
+impl LauncherConfig {
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        let app_dir = local_app_data_larp();
+
+        // Game dir: local > Game subfolder > global
+        for candidate in [
+            cfg.install_dir.join("Game"),
+            cfg.install_dir.clone(),
+        ] {
+            if candidate.join(GAME_EXE).is_file() {
+                cfg.game_dir = candidate.to_string_lossy().into_owned();
+                break;
+            }
+        }
+        if cfg.game_dir.is_empty() {
+            for txt in [
+                cfg.install_dir.join("game_path.txt"),
+                app_dir.join("game_path.txt"),
+            ] {
+                if let Ok(raw) = fs::read_to_string(&txt) {
+                    let norm = normalize_game_dir(&raw);
+                    if norm.join(GAME_EXE).is_file() {
+                        cfg.game_dir = norm.to_string_lossy().into_owned();
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Installed version marker
+        if let Ok(ver) = fs::read_to_string(cfg.install_dir.join("larp-vr-version.txt")) {
+            cfg.installed_version = ver.trim().to_string();
+        } else if cfg.install_dir.join("larp.exe").is_file() {
+            cfg.installed_version = "Installed (untracked)".to_string();
+        }
+
+        // vr_settings.ini
+        let vr = parse_ini_map(&app_dir.join("vr_settings.ini"));
+        let get_i32 = |m: &HashMap<String, String>, k: &str, d: i32| {
+            m.get(k).and_then(|v| v.parse::<i32>().ok()).unwrap_or(d)
+        };
+        let get_f32 = |m: &HashMap<String, String>, k: &str, d: f32| {
+            m.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
+        };
+        cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
+        cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 2);
+        cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
+        cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as i32;
+        cfg.skeletal_ik = get_i32(&vr, "skeletal_ik", cfg.skeletal_ik).clamp(0, 2);
+        cfg.motion_controls = get_i32(&vr, "motion_controls", 1) != 0;
+        cfg.foveated_dlss_pct = get_i32(&vr, "foveated_dlss_pct", cfg.foveated_dlss_pct).clamp(20, 100);
+        cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
+        cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 2);
+        cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
+        cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 1);
+        cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 1);
+        cfg.perf_overlay = get_i32(&vr, "perf_overlay", cfg.perf_overlay).clamp(0, 2);
+        cfg.ipd_mm = get_f32(&vr, "ipd_mm", cfg.ipd_mm).clamp(50.0, 78.0);
+        cfg.world_scale = get_f32(&vr, "world_scale", cfg.world_scale).clamp(0.5, 2.0);
+
+        // data/*/settings.ini
+        let pic = parse_ini_map(&find_settings_ini());
+        if let Some(res) = pic.get("resolution") {
+            if !res.is_empty() && !res.eq_ignore_ascii_case("default") {
+                cfg.resolution = res.clone();
+            }
+        }
+        if let Some(u) = pic.get("upscaler") {
+            if let Some(idx) = UPSCALERS.iter().position(|x| x.eq_ignore_ascii_case(u)) {
+                cfg.upscaler = idx as i32;
+            }
+        }
+        if let Some(um) = pic.get("upscaler_mode") {
+            if let Some(idx) = UPSCALER_MODES.iter().position(|x| x.eq_ignore_ascii_case(um)) {
+                cfg.upscaler_mode = idx as i32;
+            }
+        }
+        if let Some(fr) = pic.get("frame_rate") {
+            if let Some(idx) = FRAME_RATES.iter().position(|x| x.eq_ignore_ascii_case(fr)) {
+                cfg.frame_rate = idx as i32;
+            }
+        }
+
+        // launcher_env.ini
+        let env = parse_ini_map(&app_dir.join("launcher_env.ini"));
+        cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
+        cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 35).clamp(0, 100);
+        cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
+        cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
+
+        cfg
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let app_dir = local_app_data_larp();
+        fs::create_dir_all(&app_dir)?;
+
+        if !self.game_dir.trim().is_empty() {
+            let norm = normalize_game_dir(&self.game_dir);
+            let s = norm.to_string_lossy().into_owned();
+            let _ = fs::write(self.install_dir.join("game_path.txt"), format!("{s}\r\n"));
+            let _ = fs::write(app_dir.join("game_path.txt"), format!("{s}\r\n"));
+        }
+
+        update_ini_preserving(
+            &app_dir.join("vr_settings.ini"),
+            None,
+            &[
+                ("stereo_mode", self.stereo_mode.to_string()),
+                ("fps_lock", self.fps_lock.to_string()),
+                ("vfov", self.vfov.to_string()),
+                ("sharpness", format!("{:.2}", self.sharpness_pct as f32 / 100.0)),
+                ("skeletal_ik", self.skeletal_ik.to_string()),
+                ("motion_controls", if self.motion_controls { "1" } else { "0" }.to_string()),
+                ("foveated_dlss_pct", self.foveated_dlss_pct.to_string()),
+                ("vrs_mode", self.vrs_mode.to_string()),
+                ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
+                ("dlss_nr_style", self.dlss_nr_style.to_string()),
+                ("rt_mode", self.rt_mode.to_string()),
+                ("console_profile", self.console_profile.to_string()),
+                ("perf_overlay", self.perf_overlay.to_string()),
+                ("ipd_mm", format!("{:.1}", self.ipd_mm)),
+                ("world_scale", format!("{:.2}", self.world_scale)),
+            ],
+        )?;
+
+        let upscaler = UPSCALERS
+            .get(self.upscaler as usize)
+            .copied()
+            .unwrap_or("dlss")
+            .to_string();
+        let upscaler_mode = UPSCALER_MODES
+            .get(self.upscaler_mode as usize)
+            .copied()
+            .unwrap_or("balanced")
+            .to_string();
+        let frame_rate = FRAME_RATES
+            .get(self.frame_rate as usize)
+            .copied()
+            .unwrap_or("60")
+            .to_string();
+        let res = if self.resolution.trim().is_empty() {
+            "default".to_string()
+        } else {
+            self.resolution.trim().to_string()
+        };
+
+        update_ini_preserving(
+            &find_settings_ini(),
+            Some("picture"),
+            &[
+                ("resolution", res),
+                ("upscaler", upscaler),
+                ("upscaler_mode", upscaler_mode),
+                ("frame_rate", frame_rate),
+            ],
+        )?;
+
+        update_ini_preserving(
+            &app_dir.join("launcher_env.ini"),
+            None,
+            &[
+                ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
+                ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
+                ("ram_trim", self.ram_trim.to_string()),
+                ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn has_larp_exe(&self) -> bool {
+        self.install_dir.join("larp.exe").is_file()
+    }
+
+    pub fn has_puredark_afw(&self) -> bool {
+        self.install_dir.join("PDAFWPlugin.dll").is_file()
+    }
+}

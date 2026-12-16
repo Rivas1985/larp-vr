@@ -1,0 +1,336 @@
+#![windows_subsystem = "windows"]
+
+mod config;
+mod launch;
+mod updater;
+
+use std::sync::{Arc, Mutex};
+
+use slint::ComponentHandle;
+
+use crate::config::{LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
+use crate::updater::{ReleaseInfo, download_and_install, fetch_latest_release, is_update_available};
+
+slint::include_modules!();
+
+fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
+    ui.set_install_dir(cfg.install_dir.to_string_lossy().into_owned().into());
+    ui.set_game_dir(cfg.game_dir.clone().into());
+    ui.set_game_dir_ok(game_dir_valid(&cfg.game_dir));
+    ui.set_has_larp_exe(cfg.has_larp_exe());
+    ui.set_has_puredark(cfg.has_puredark_afw());
+    ui.set_installed_version(
+        if cfg.installed_version.is_empty() {
+            "Not installed".to_string()
+        } else {
+            cfg.installed_version.clone()
+        }
+        .into(),
+    );
+
+    ui.set_stereo_mode(cfg.stereo_mode);
+    ui.set_fps_lock(cfg.fps_lock);
+    ui.set_vfov(cfg.vfov);
+    ui.set_sharpness_pct(cfg.sharpness_pct);
+    ui.set_skeletal_ik(cfg.skeletal_ik);
+    ui.set_motion_controls(cfg.motion_controls);
+    ui.set_foveated_dlss_pct(cfg.foveated_dlss_pct);
+    ui.set_vrs_mode(cfg.vrs_mode);
+    ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
+    ui.set_dlss_nr_style(cfg.dlss_nr_style);
+    ui.set_rt_mode(cfg.rt_mode);
+    ui.set_console_profile(cfg.console_profile);
+    ui.set_perf_overlay(cfg.perf_overlay);
+    ui.set_ipd_tenths((cfg.ipd_mm * 10.0).round() as i32);
+    ui.set_roomstep(cfg.roomstep);
+    ui.set_veh_tilt_pct(cfg.veh_tilt_pct);
+    ui.set_pose_export(cfg.pose_export);
+
+    ui.set_resolution(cfg.resolution.clone().into());
+    ui.set_upscaler(cfg.upscaler);
+    ui.set_upscaler_mode(cfg.upscaler_mode);
+    ui.set_frame_rate(cfg.frame_rate);
+    ui.set_ram_trim(cfg.ram_trim);
+}
+
+fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
+    cfg.game_dir = ui.get_game_dir().to_string();
+    cfg.stereo_mode = ui.get_stereo_mode();
+    cfg.fps_lock = ui.get_fps_lock();
+    cfg.vfov = ui.get_vfov();
+    cfg.sharpness_pct = ui.get_sharpness_pct();
+    cfg.skeletal_ik = ui.get_skeletal_ik();
+    cfg.motion_controls = ui.get_motion_controls();
+    cfg.foveated_dlss_pct = ui.get_foveated_dlss_pct();
+    cfg.vrs_mode = ui.get_vrs_mode();
+    cfg.dlss_nr_mode = ui.get_dlss_nr_mode();
+    cfg.dlss_nr_style = ui.get_dlss_nr_style();
+    cfg.rt_mode = ui.get_rt_mode();
+    cfg.console_profile = ui.get_console_profile();
+    cfg.perf_overlay = ui.get_perf_overlay();
+    cfg.ipd_mm = ui.get_ipd_tenths() as f32 / 10.0;
+    cfg.roomstep = ui.get_roomstep();
+    cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
+    cfg.pose_export = ui.get_pose_export();
+
+    cfg.resolution = ui.get_resolution().to_string();
+    cfg.upscaler = ui.get_upscaler();
+    cfg.upscaler_mode = ui.get_upscaler_mode();
+    cfg.frame_rate = ui.get_frame_rate();
+    cfg.ram_trim = ui.get_ram_trim();
+}
+
+fn trigger_update_check(
+    ui_weak: slint::Weak<MainWindow>,
+    latest_store: Arc<Mutex<Option<ReleaseInfo>>>,
+    installed_ver: String,
+) {
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_latest_version("Checking...".into());
+        ui.set_status_error(false);
+        ui.set_status_text("Checking GitHub for the latest LARP-VR release...".into());
+    }
+    std::thread::spawn(move || {
+        let res = fetch_latest_release();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match res {
+                Ok(info) => {
+                    let avail = is_update_available(&installed_ver, &info.tag);
+                    let size_mb = info.size_bytes as f64 / (1024.0 * 1024.0);
+                    let header = format!(
+                        "{}  ({:.1} MB)\n\n{}",
+                        info.title,
+                        size_mb,
+                        info.notes.trim()
+                    );
+                    ui.set_latest_version(info.tag.clone().into());
+                    ui.set_release_notes(header.into());
+                    ui.set_update_available(avail);
+                    ui.set_status_error(false);
+                    ui.set_status_text(
+                        if avail {
+                            format!("New release {} available on GitHub!", info.tag)
+                        } else {
+                            format!("Up to date ({})", info.tag)
+                        }
+                        .into(),
+                    );
+                    *latest_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+                }
+                Err(e) => {
+                    ui.set_latest_version("Offline".into());
+                    ui.set_release_notes(format!("Could not check GitHub releases:\n{e:#}").into());
+                    ui.set_update_available(false);
+                    ui.set_status_error(true);
+                    ui.set_status_text(format!("Update check failed: {e}").into());
+                }
+            }
+        });
+    });
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let ui = MainWindow::new()?;
+    let cfg = Arc::new(Mutex::new(LauncherConfig::load()));
+    let latest_release: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
+
+    {
+        let c = cfg.lock().unwrap();
+        sync_cfg_to_ui(&c, &ui);
+    }
+
+    // Automatic GitHub release check on startup
+    {
+        let installed = cfg.lock().unwrap().installed_version.clone();
+        trigger_update_check(ui.as_weak(), latest_release.clone(), installed);
+    }
+
+    // Browse game folder
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        ui.on_browse_game_dir(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("Select folder containing game_scarlett_master.exe")
+                .pick_folder()
+            {
+                let norm = normalize_game_dir(&folder.to_string_lossy());
+                let path_str = norm.to_string_lossy().into_owned();
+                let valid = game_dir_valid(&path_str);
+                ui.set_game_dir(path_str.clone().into());
+                ui.set_game_dir_ok(valid);
+                let mut c = cfg.lock().unwrap();
+                c.game_dir = path_str;
+                if valid {
+                    let _ = c.save();
+                    ui.set_status_error(false);
+                    ui.set_status_text("Game folder verified and saved.".into());
+                } else {
+                    ui.set_status_error(true);
+                    ui.set_status_text("game_scarlett_master.exe not found in selected folder.".into());
+                }
+            }
+        });
+    }
+
+    // Manual update check
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        let latest = latest_release.clone();
+        ui.on_check_updates(move || {
+            let installed = cfg.lock().unwrap().installed_version.clone();
+            trigger_update_check(ui_weak.clone(), latest.clone(), installed);
+        });
+    }
+
+    // Download & install/update from GitHub
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        let latest = latest_release.clone();
+        ui.on_install_update(move || {
+            let Some(rel) = latest.lock().unwrap().clone() else {
+                return;
+            };
+            let install_dir = cfg.lock().unwrap().install_dir.clone();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_busy_updating(true);
+                ui.set_update_progress(0.0);
+                ui.set_update_progress_text(format!("Starting download of {}...", rel.tag).into());
+                ui.set_status_error(false);
+                ui.set_status_text(format!("Updating to {}...", rel.tag).into());
+            }
+            let ui_weak2 = ui_weak.clone();
+            let cfg2 = cfg.clone();
+            std::thread::spawn(move || {
+                let ui_prog = ui_weak2.clone();
+                let res = download_and_install(&rel, &install_dir, move |frac, msg| {
+                    let ui_p = ui_prog.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_p.upgrade() {
+                            ui.set_update_progress(frac);
+                            ui.set_update_progress_text(msg.into());
+                        }
+                    });
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak2.upgrade() else { return };
+                    ui.set_busy_updating(false);
+                    match res {
+                        Ok(()) => {
+                            let mut c = cfg2.lock().unwrap();
+                            c.installed_version = rel.tag.clone();
+                            ui.set_installed_version(rel.tag.clone().into());
+                            ui.set_has_larp_exe(c.has_larp_exe());
+                            ui.set_has_puredark(c.has_puredark_afw());
+                            ui.set_update_available(false);
+                            ui.set_status_error(false);
+                            ui.set_status_text(
+                                format!("Successfully installed {} (shader cache preserved).", rel.tag)
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_status_error(true);
+                            ui.set_status_text(format!("Update failed: {e:#}").into());
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // Install PureDark AFW plugin
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        ui.on_install_puredark(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let c = cfg.lock().unwrap();
+            match launch::run_puredark_installer(&c) {
+                Ok(()) => {
+                    ui.set_status_error(false);
+                    ui.set_status_text("Launched PureDark AFW plugin installer window.".into());
+                }
+                Err(e) => {
+                    ui.set_status_error(true);
+                    ui.set_status_text(format!("{e}").into());
+                }
+            }
+        });
+    }
+
+    // Save settings
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        ui.on_save_settings(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut c = cfg.lock().unwrap();
+            read_ui_into_cfg(&ui, &mut c);
+            ui.set_game_dir_ok(game_dir_valid(&c.game_dir));
+            match c.save() {
+                Ok(()) => {
+                    ui.set_status_error(false);
+                    ui.set_status_text("All VR and graphics settings saved.".into());
+                }
+                Err(e) => {
+                    ui.set_status_error(true);
+                    ui.set_status_text(format!("Failed to save settings: {e:#}").into());
+                }
+            }
+        });
+    }
+
+    // Launch in VR / Flatscreen
+    for vr_mode in [true, false] {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        let handler = move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut c = cfg.lock().unwrap();
+            read_ui_into_cfg(&ui, &mut c);
+            ui.set_game_dir_ok(game_dir_valid(&c.game_dir));
+            match launch::launch_game(&c, vr_mode) {
+                Ok(()) => {
+                    ui.set_status_error(false);
+                    ui.set_status_text(
+                        if vr_mode {
+                            "Launched in VR! Put on your headset."
+                        } else {
+                            "Launched in Flatscreen mode."
+                        }
+                        .into(),
+                    );
+                }
+                Err(e) => {
+                    ui.set_status_error(true);
+                    ui.set_status_text(format!("Launch failed: {e:#}").into());
+                }
+            }
+        };
+        if vr_mode {
+            ui.on_launch_vr(handler);
+        } else {
+            ui.on_launch_flat(handler);
+        }
+    }
+
+    // Utility buttons
+    ui.on_open_vr_log(|| {
+        let log_path = local_app_data_larp().join("vr.log");
+        if log_path.is_file() {
+            launch::open_path_in_explorer(&log_path);
+        } else {
+            launch::open_path_in_explorer(&local_app_data_larp());
+        }
+    });
+    ui.on_open_data_dir(|| {
+        launch::open_path_in_explorer(&local_app_data_larp());
+    });
+
+    ui.run()
+}
