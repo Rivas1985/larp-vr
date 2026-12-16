@@ -200,8 +200,11 @@ fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(
     fs::write(path, content).with_context(|| format!("write {}", path.display()))
 }
 
-pub const VR_RESOLUTIONS: [&str; 9] = [
+pub const VR_RESOLUTIONS: [&str; 12] = [
     "default",
+    "1728x1600",
+    "2048x1888",
+    "2304x2128",
     "2560x2368",
     "2880x2672",
     "3072x2848",

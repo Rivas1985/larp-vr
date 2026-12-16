@@ -154,7 +154,7 @@ export component MainWindow inherits Window {
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
-    in-out property <int> vr-resolution-idx: 3;
+    in-out property <int> vr-resolution-idx: 6;
     in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
@@ -587,6 +587,9 @@ export component MainWindow inherits Window {
                                 width: 250px;
                                 model: [
                                     "Default",
+                                    "1728x1600 (VR Low)",
+                                    "2048x1888 (VR Medium-Low)",
+                                    "2304x2128 (VR Medium)",
                                     "2560x2368 (VR Performance)",
                                     "2880x2672 (VR Balanced)",
                                     "3072x2848 (VR High)",
