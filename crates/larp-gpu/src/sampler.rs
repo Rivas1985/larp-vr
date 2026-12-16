@@ -55,7 +55,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised_anisotropy(reduction << 7 | filter, self.anisotropy).clamp(1, 16)
             } else {
                 1
             },
@@ -72,6 +72,51 @@ impl Fields {
     }
 }
 
+/// `LARP_ANISOTROPY`: a sampler descriptor the title made anisotropic and plain
+/// (not comparison, minimum or maximum) filters with at least N (2 to 16).
+/// Unset, `title`, `off`, `0` or another value: the title's own (VR separately
+/// upgrades anisotropic samplers to 16x in `mip_bias.rs`). Read once.
+pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
+    static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let at_least = *AT_LEAST.get_or_init(|| {
+        let at_least = anisotropy_asked(std::env::var("LARP_ANISOTROPY").ok().as_deref());
+        if at_least != 0 {
+            tracing::info!(at_least, "samplers: anisotropic samplers filter with at least this (LARP_ANISOTROPY)");
+        }
+        at_least
+    });
+    raised(filter, anisotropy, at_least)
+}
+
+fn anisotropy_asked(text: Option<&str>) -> u32 {
+    text.map_or("", str::trim)
+        .trim_end_matches(['x', 'X'])
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (2..=16).contains(n))
+        .unwrap_or(0)
+}
+
+fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
+    /// D3D12_FILTER_ANISOTROPIC and D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT, plain reduction.
+    const PLAIN_ANISOTROPIC: [u32; 2] = [0x55, 0x54];
+    if at_least == 0 || !PLAIN_ANISOTROPIC.contains(&filter) {
+        return anisotropy;
+    }
+    anisotropy.max(at_least).min(16)
+}
+
+/// LOD_BIAS_SEC is a signed 1.4 field (vodka PR #1578 / larp b43e9f4e). Decode
+/// it before the optional host-wide adjustment in `mip_bias`. Preserve a lone
+/// primary bias bitwise.
+fn level_bias(primary: f32, secondary: f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let primary = finite(primary);
+    let secondary = finite(secondary).clamp(-2.0, 31.0 / 16.0);
+    let sum = if secondary == 0.0 { primary } else { primary + secondary };
+    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -86,7 +131,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -97,6 +142,24 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::console;
+
+    #[test]
+    fn console_combines_the_two_bias_words_before_host_policy() {
+        let mut words = [0; 27];
+        for (primary, secondary, expected) in [
+            (0.0f32, -1.5f32, -1.5),
+            (-0.25, -2.0, -2.25),
+            (1.0, 3.0, 2.9375),
+            (f32::NAN, -4.0, -2.0),
+            (0.5, f32::INFINITY, 0.5),
+            (15.0, 1.0, super::D3D12_MIP_LOD_BIAS_MAX),
+            (-15.0, -2.0, super::D3D12_MIP_LOD_BIAS_MIN),
+        ] {
+            words[11] = primary.to_bits();
+            words[12] = secondary.to_bits();
+            assert_eq!(console(&words).MipLODBias, expected);
+        }
+    }
 
     #[test]
     fn console_passes_title_bias_to_the_shared_policy_unchanged() {
