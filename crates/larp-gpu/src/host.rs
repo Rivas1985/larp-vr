@@ -16399,6 +16399,16 @@ impl Host {
                 }
             }
         }
+        // When the user changes the CheekyFoveated DLSS percentage in F10, drain all in-flight
+        // command lists FIRST so every old NGX DLSS-SR / DLSS-NR feature drops its last `Arc`
+        // and frees its VRAM before the next frame allocates the resized feature.
+        if crate::vr::active() && crate::vr::foveated_dlss_commit_ready() {
+            settle_now(WHY_SYNC);
+            if crate::dlss::dlss_nr_loaded() {
+                crate::dlss::release_dlss_nr();
+            }
+            crate::vr::commit_foveated_dlss_pct();
+        }
         // Post-tonemap, HUDless DLSS-NR (DLSS 5 Neural Rendering) on the display-referred
         // scene buffer before UI compositing, DLSS-FG, and OpenXR submission.
         if crate::vr::active() && crate::vr::dlss_nr_mode() > 0 {

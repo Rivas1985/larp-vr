@@ -125,6 +125,11 @@ static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle 
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+/// Committed CheekyFoveated DLSS percentage actually used by `dlss.rs`. Updated only at the
+/// present boundary after `settle_now` drains in-flight command lists (debounced 400 ms while
+/// stepping in F10) so old NGX DLSS features free their VRAM before new ones are allocated.
+static ACTIVE_FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+static FOVEATED_DLSS_CHANGED_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS-NR (DLSS 5 Neural Rendering, NGX Feature 18): 0 = Off, 1 = Subtle (0.5), 2 = Balanced (1.0), 3 = Strong (1.5).
 static DLSS_NR_MODE: AtomicU32 = AtomicU32::new(0);
 /// DLSS-NR Style profile (`DLSSNR.Style`): 0 = Style A (Standard), 1 = Style B (Natural), 2 = Style C (Cinematic).
@@ -1162,9 +1167,32 @@ pub fn set_throttle_desktop_mirror(on: bool) {
 pub fn foveated_dlss_pct() -> u32 {
     FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
 }
+pub fn active_foveated_dlss_pct() -> u32 {
+    ACTIVE_FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
+}
 pub fn set_foveated_dlss_pct(pct: u32) {
     let v = if pct >= 95 { 100 } else { pct.clamp(20, 90) };
-    FOVEATED_DLSS_PCT.store(v, Ordering::Relaxed);
+    let prev = FOVEATED_DLSS_PCT.swap(v, Ordering::Relaxed);
+    if !active() {
+        ACTIVE_FOVEATED_DLSS_PCT.store(v, Ordering::Relaxed);
+    } else if prev != v {
+        FOVEATED_DLSS_CHANGED_MS.store(elapsed_ms(), Ordering::Relaxed);
+    }
+}
+/// True at the present boundary when a user Cheeky % change has settled (400 ms debounce or menu closed)
+/// and is ready for the host to drain in-flight GPU work before committing.
+pub(crate) fn foveated_dlss_commit_ready() -> bool {
+    let target = FOVEATED_DLSS_PCT.load(Ordering::Relaxed);
+    if target == ACTIVE_FOVEATED_DLSS_PCT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let since = elapsed_ms().saturating_sub(FOVEATED_DLSS_CHANGED_MS.load(Ordering::Relaxed));
+    !crate::overlay::menu_shown() || since >= 400
+}
+/// Commits the pending Cheeky % after `host::settle_now` has drained all in-flight command lists.
+pub(crate) fn commit_foveated_dlss_pct() {
+    let target = FOVEATED_DLSS_PCT.load(Ordering::Relaxed);
+    ACTIVE_FOVEATED_DLSS_PCT.store(target, Ordering::Relaxed);
 }
 pub fn dlss_nr_mode() -> u32 {
     DLSS_NR_MODE.load(Ordering::Relaxed)

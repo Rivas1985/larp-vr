@@ -1547,12 +1547,12 @@ impl<T> Default for FeatureSlot<T> {
 fn ensure_feature(
     ngx: &Ngx,
     ctx: &Context,
-    slot: &Mutex<FeatureSlot>,
+    slot_mutex: &Mutex<FeatureSlot>,
     raw: *mut c_void,
     render: [u32; 2],
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
-    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
     slot.idle = SrIdle::default();
     if slot.feature.as_ref().is_some_and(|f| {
         f.output == request.output
@@ -1570,15 +1570,19 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    // Release the old NGX feature BEFORE creating the new one so old + new features never
+    // overlap in VRAM during a live resize or Cheeky % change (critical on 12-16 GB GPUs).
+    let old = slot.feature.take();
+    drop(slot);
+    drop(old);
     let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
+    let mut slot = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
     slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    slot.feature = feature.clone();
     drop(slot);
-    drop(old);
     (feature, true)
 }
 
@@ -2215,7 +2219,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // CheekyFoveated DLSS: when active in VR (`foveated_dlss_pct() < 100`), run NGX DLSS
             // strictly on the sharp center subrect and fill/feather with highlight-limited bilinear
             // compute shaders, cutting DLSS-SR GPU time by 45-80%!
-            let fov_pct = if crate::vr::active() { crate::vr::foveated_dlss_pct() } else { 100 };
+            let fov_pct = if crate::vr::active() { crate::vr::active_foveated_dlss_pct() } else { 100 };
             let (gaze_uv, _) = crate::vr::eye_gaze_uv();
             let fov_rect = foveated::FoveatedRect::compute(render, upscale, fov_pct, gaze_uv);
             let (eval_render, eval_output, foveated_on) = match fov_rect {
@@ -3324,7 +3328,7 @@ pub(crate) fn evaluate_dlss_nr(
     let Some(inputs) = crate::dlssfg::peek_nr_inputs() else {
         return false;
     };
-    let fov_pct = crate::vr::foveated_dlss_pct();
+    let fov_pct = crate::vr::active_foveated_dlss_pct();
     let (gaze_uv, _) = crate::vr::eye_gaze_uv();
     let fov_rect = foveated::FoveatedRect::compute(inputs.render, size, fov_pct, gaze_uv);
     neural_rendering::try_evaluate(ngx, list, shown, &inputs, size, fov_rect, nr_mode)
@@ -3489,11 +3493,14 @@ mod neural_rendering {
 
         let (feature, nr_in, nr_out) = {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let feat = if st.feature.as_ref().is_some_and(|f| f.size == sub_size && f.style == style) {
-                st.feature.clone()
-            } else if st.refused == Some(sub_size) {
-                None
-            } else {
+            let need_create = !st.feature.as_ref().is_some_and(|f| f.size == sub_size && f.style == style)
+                && st.refused != Some(sub_size);
+            let old_feat = if need_create { st.feature.take() } else { None };
+            let existing = if need_create { None } else { st.feature.clone() };
+            drop(st);
+            // Release old DLSS-NR feature weights outside STATE lock BEFORE allocating new ones.
+            drop(old_feat);
+            let made_opt = if need_create {
                 let made = {
                     let _held = lock();
                     let mut params = std::ptr::null_mut();
@@ -3532,6 +3539,12 @@ mod neural_rendering {
                         }
                     }
                 };
+                Some(made)
+            } else {
+                None
+            };
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let feat = if let Some(made) = made_opt {
                 match made {
                     Ok(f) => {
                         st.refused = None;
@@ -3555,6 +3568,8 @@ mod neural_rendering {
                         None
                     }
                 }
+            } else {
+                existing
             };
             let Some(feat) = feat else { return false };
             let need_new = st.buffers.as_ref().is_none_or(|(_, _, d, f)| *d != full_dims || *f != fmt_raw);

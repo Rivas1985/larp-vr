@@ -135,6 +135,11 @@ const HASH_SWITCH_SHOULDER: u32 = 0x827e_9ee8;
 const HASH_DIVE: u32 = 0x0605_2d11;
 const HASH_VEH_CAR_AIM: u32 = 0x6777_b840;
 const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
+const HASH_SELECT_WEAPON_UNARMED: u32 = joaat("INPUT_SELECT_WEAPON_UNARMED");
+const HASH_MELEE_ATTACK_LIGHT: u32 = joaat("INPUT_MELEE_ATTACK_LIGHT");
+const HASH_MELEE_ATTACK_HEAVY: u32 = joaat("INPUT_MELEE_ATTACK_HEAVY");
+const HASH_MELEE_ATTACK_ALTERNATE: u32 = joaat("INPUT_MELEE_ATTACK_ALTERNATE");
+const HASH_MELEE_ATTACK1: u32 = joaat("INPUT_MELEE_ATTACK1");
 
 // The radio station list also suppresses normal camera look.
 const RADIO_STICK_HASH: u32 = 0x69cf_4b1f;
@@ -293,10 +298,12 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+const SLOT_VR_UNARMED: usize = 9;
+const SLOT_VR_MELEE: usize = 10;
+const SLOT_COUNT: usize = 11;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: [(u32, usize, &str); 14] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -306,6 +313,11 @@ const PATCH_TARGETS: [(u32, usize, &str); 9] = [
     (HASH_SWITCH_SHOULDER, SLOT_SWITCH_SHOULDER, "INPUT_SWITCH_SHOULDER"),
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
+    (HASH_SELECT_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_WEAPON_UNARMED"),
+    (HASH_MELEE_ATTACK_LIGHT, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_LIGHT"),
+    (HASH_MELEE_ATTACK_ALTERNATE, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_ALTERNATE"),
+    (HASH_MELEE_ATTACK1, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK1"),
+    (HASH_MELEE_ATTACK_HEAVY, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_HEAVY"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -313,9 +325,10 @@ const EXTRA_VEHICLE_AIM_HASH: u32 = HASH_VEH_BOAT_AIM;
 
 /// PC-only controls with no console mapping: created via `MAPPING_CTOR` and kept
 /// active alongside `INPUT_JUMP`.
-const CREATED_TARGETS: [(u32, usize, &str); 2] = [
+const CREATED_TARGETS: [(u32, usize, &str); 3] = [
     (HASH_NEXT_WEAPON, SLOT_WHEEL_NEXT_FOOT, "INPUT_NEXT_WEAPON"),
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
+    (HASH_SELECT_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_WEAPON_UNARMED"),
 ];
 
 /// Jenkins one-at-a-time hash (ASCII-lowercased).
@@ -491,6 +504,18 @@ pub(crate) fn clear_wheel() {
     if BASE.load(Ordering::Acquire) != 0 {
         wheel_pulse().clear();
     }
+}
+
+/// True when `INPUT_SELECT_WEAPON_UNARMED` has a live native button/combo binding.
+pub(crate) fn vr_unarmed_bound() -> bool {
+    SLOT_USES_BUTTON[SLOT_VR_UNARMED].load(Ordering::Acquire)
+        || SLOT_USES_COMBO[SLOT_VR_UNARMED].load(Ordering::Acquire)
+}
+
+/// True when any native `INPUT_MELEE_ATTACK_*` control has a live button/combo binding.
+pub(crate) fn vr_melee_bound() -> bool {
+    SLOT_USES_BUTTON[SLOT_VR_MELEE].load(Ordering::Acquire)
+        || SLOT_USES_COMBO[SLOT_VR_MELEE].load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,11 +1807,12 @@ fn vk_down(vk: u8) -> bool {
 }
 
 unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
-    let in_world = in_world
-        && cfg.enabled
-        && our_window_in_front()
+    let in_world_vr = in_world
         && !mnk::menu_open()
         && !larp_gpu::pipeline::holding_input();
+    let in_world = in_world_vr
+        && cfg.enabled
+        && our_window_in_front();
     let unlocked = mnk::user_unlocked();
     let radial = in_world && crate::mouselook::radial_wheel_active();
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
@@ -1813,6 +1839,31 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    let (vr_unarmed, vr_melee) = if in_world_vr && larp_gpu::vr::active() {
+        static VR_FIST_CLOSED: AtomicBool = AtomicBool::new(false);
+        static VR_UNARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
+        static VR_LOGGED_UNARMED: AtomicBool = AtomicBool::new(false);
+        static VR_LOGGED_MELEE: AtomicBool = AtomicBool::new(false);
+        if vr_unarmed_bound() && !VR_LOGGED_UNARMED.swap(true, Ordering::Relaxed) {
+            larp_gpu::vr::log_msg("vr: native INPUT_SELECT_WEAPON_UNARMED bound (auto-selects fists before punch)");
+        }
+        if vr_melee_bound() && !VR_LOGGED_MELEE.swap(true, Ordering::Relaxed) {
+            larp_gpu::vr::log_msg("vr: native INPUT_MELEE_ATTACK bound (fist-swing melee bypasses RT/B)");
+        }
+        let fist_mode = larp_gpu::vr::unarmed_fist_mode();
+        let fists = larp_gpu::vr::unarmed_fist_levels();
+        let closed = fist_mode && (fists[0] >= 0.45 || fists[1] >= 0.45);
+        let swing = fist_mode && larp_gpu::vr::swing_melee_active();
+        let prev_closed = VR_FIST_CLOSED.swap(closed, Ordering::Relaxed);
+        let now = now_ms();
+        if (closed && !prev_closed) || swing {
+            VR_UNARMED_UNTIL.store(now.saturating_add(120), Ordering::Relaxed);
+        }
+        let select_unarmed = fist_mode && now < VR_UNARMED_UNTIL.load(Ordering::Relaxed);
+        (select_unarmed, swing)
+    } else {
+        (false, false)
+    };
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
@@ -1822,7 +1873,9 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
-        vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        vehicle_aim,                                  // SLOT_VEHICLE_AIM
+        vr_unarmed,                                   // SLOT_VR_UNARMED
+        vr_melee,                                     // SLOT_VR_MELEE
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
