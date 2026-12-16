@@ -161,6 +161,7 @@ export component MainWindow inherits Window {
     in-out property <int> frame-rate: 3;
     in-out property <int> neural-rendering: 0;
     in-out property <int> neural-rendering-scale: 0;
+    in-out property <int> defer-lists: 0;
     in-out property <int> ram-trim: 0;
 
     // Callbacks
@@ -716,6 +717,16 @@ export component MainWindow inherits Window {
                                 width: 250px;
                                 model: ["Off", "Small Pill", "Full"];
                                 current-index <=> root.perf-overlay;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Deferred Command Lists (LARP_DEFER_LISTS)";
+                            subtitle: "Off can eliminate micro-stuttering and improve frame pacing in VR.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["On (VODKA Default)", "Off (Smoother Pacing)", "Auto"];
+                                current-index <=> root.defer-lists;
                             }
                         }
 

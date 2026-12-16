@@ -66,6 +66,13 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_VR", "0");
     }
 
+    let defer_lists = match cfg.defer_lists {
+        1 => "0",
+        2 => "auto",
+        _ => "1",
+    };
+    cmd.env("LARP_DEFER_LISTS", defer_lists);
+
     let ram_trim = match cfg.ram_trim {
         1 => "1",
         2 => "0",

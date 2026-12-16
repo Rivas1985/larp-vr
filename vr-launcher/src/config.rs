@@ -42,6 +42,7 @@ pub struct LauncherConfig {
     // launcher_env.ini (passed as env vars to larp.exe)
     pub roomstep: bool,
     pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
+    pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
     pub ram_trim: i32,     // 0=auto, 1=always, 2=off
     pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
 }
@@ -76,6 +77,7 @@ impl Default for LauncherConfig {
             neural_rendering_scale: 0,
             roomstep: true,
             veh_tilt_pct: 35,
+            defer_lists: 0,
             ram_trim: 0,
             pose_export: false,
         }
@@ -359,6 +361,7 @@ impl LauncherConfig {
         }
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 35).clamp(0, 100);
+        cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
         cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
 
@@ -467,6 +470,7 @@ impl LauncherConfig {
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
+                ("defer_lists", self.defer_lists.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),
                 ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
             ],
