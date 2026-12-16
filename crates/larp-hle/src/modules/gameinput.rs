@@ -2973,10 +2973,13 @@ mod host {
         buttons |= pointed.buttons;
         Some(PadState {
             buttons,
-            left_trigger: trig_dz(vr.left_trigger),
+            // Drop LT during the brief 90 ms fist-swing pulse so left-hand punches
+            // never send LT+RT together (which tells the title to aim and draw a gun),
+            // while keeping LT active whenever not swinging for lock-on / pickup / loot.
+            left_trigger: if swing_punch { 0.0 } else { trig_dz(vr.left_trigger) },
             right_trigger: if pointed.takes_right {
                 0.0
-            } else if swing_punch && !crate::native_actions::vr_melee_bound() {
+            } else if swing_punch {
                 1.0
             } else if fist_mode {
                 0.0
