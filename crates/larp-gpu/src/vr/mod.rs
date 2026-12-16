@@ -641,6 +641,84 @@ pub fn saved_console_is_series_s() -> bool {
 static VR_RUMBLE_LEVELS: AtomicU64 = AtomicU64::new(0);
 /// Timestamp (`elapsed_ms()`) of the last rumble update so haptics auto-stop on pause/stall.
 static VR_RUMBLE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// `elapsed_ms()` deadline while a VR hand-swing gesture holds the melee (`B`) button.
+static SWING_MELEE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// True while a recent VR hand swing (slap / punch) is pulsing the melee button.
+pub fn swing_melee_active() -> bool {
+    active() && SWING_MELEE_UNTIL_MS.load(Ordering::Relaxed) > elapsed_ms()
+}
+
+/// Velocity-based VR hand-swing detector (head-relative so room-scale walking never misfires).
+struct SwingMelee {
+    prev_rel: [Option<[f32; 3]>; 2],
+    prev_ms: u64,
+    cooldown_until_ms: u64,
+    haptic_until_ms: [u64; 2],
+}
+
+impl SwingMelee {
+    const SPEED_THRESHOLD_MPS: f32 = 1.75;
+    const PULSE_MS: u64 = 90;
+    const COOLDOWN_MS: u64 = 380;
+    const HAPTIC_MS: u64 = 75;
+
+    fn new() -> Self {
+        Self {
+            prev_rel: [None, None],
+            prev_ms: 0,
+            cooldown_until_ms: 0,
+            haptic_until_ms: [0, 0],
+        }
+    }
+
+    /// Updates hand-relative velocity and returns `Some(hand_idx)` when a slap/punch triggers.
+    fn update(&mut self, now_ms: u64, armed: bool, head_pos: [f32; 3], hands: [Option<[f32; 3]>; 2]) -> Option<usize> {
+        let dt_ms = now_ms.saturating_sub(self.prev_ms);
+        self.prev_ms = now_ms;
+        let valid_dt = (4..=60).contains(&dt_ms);
+        let dt = dt_ms as f32 * 0.001;
+        let mut best: Option<(usize, f32)> = None;
+
+        for (h, hand) in hands.into_iter().enumerate() {
+            let Some(pos) = hand else {
+                self.prev_rel[h] = None;
+                continue;
+            };
+            let rel = [pos[0] - head_pos[0], pos[1] - head_pos[1], pos[2] - head_pos[2]];
+            if let Some(prev) = self.prev_rel[h] {
+                if armed && valid_dt && now_ms >= self.cooldown_until_ms {
+                    let dx = rel[0] - prev[0];
+                    let dy = rel[1] - prev[1];
+                    let dz = rel[2] - prev[2];
+                    let speed = (dx * dx + dy * dy + dz * dz).sqrt() / dt;
+                    // Reject OpenXR tracking teleports (> 15 m/s) while catching real slaps/punches.
+                    if (Self::SPEED_THRESHOLD_MPS..=15.0).contains(&speed)
+                        && best.is_none_or(|(_, s)| speed > s)
+                    {
+                        best = Some((h, speed));
+                    }
+                }
+            }
+            self.prev_rel[h] = Some(rel);
+        }
+
+        if let Some((hand, _)) = best {
+            self.cooldown_until_ms = now_ms + Self::COOLDOWN_MS;
+            self.haptic_until_ms[hand] = now_ms + Self::HAPTIC_MS;
+            Some(hand)
+        } else {
+            None
+        }
+    }
+
+    fn haptic_boost(&self, now_ms: u64) -> (f32, f32) {
+        (
+            if now_ms < self.haptic_until_ms[0] { 0.55 } else { 0.0 },
+            if now_ms < self.haptic_until_ms[1] { 0.55 } else { 0.0 },
+        )
+    }
+}
 
 /// Called from `gameinput::set_rumble` with the title's 4 rumble motors (`[0.0..=1.0]`):
 /// `low` (heavy/bass), `high` (crisp/recoil), `left_trigger`, `right_trigger`.
@@ -2653,6 +2731,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut last_ypr: Option<(f32, f32)> = None;
     let mut aim_anchor_head_yp: Option<(f32, f32)> = None;
     let mut was_head_on = false;
+    let mut swing_melee = SwingMelee::new();
     // Motion aim: when LT went down (`elapsed_ms`), and the last game aim sample used.
     let mut aim_start_ms: Option<u64> = None;
     let mut last_reticle_seq: u32 = 0;
@@ -2799,21 +2878,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
         *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
-        {
-            let rumble_now = elapsed_ms();
-            let last_ms = VR_RUMBLE_LAST_MS.load(Ordering::Relaxed);
-            let stale = rumble_now.saturating_sub(last_ms) > 500;
-            let (l_amp, r_amp) = if !cs.active || stale || crate::overlay::menu_shown() {
-                (0.0f32, 0.0f32)
-            } else {
-                let packed = VR_RUMBLE_LEVELS.load(Ordering::Relaxed);
-                (
-                    ((packed >> 16) & 0xFFFF) as f32 / f32::from(u16::MAX),
-                    (packed & 0xFFFF) as f32 / f32::from(u16::MAX),
-                )
-            };
-            xr.apply_haptics(l_amp, r_amp, rumble_now);
-        }
 
         let head_q = q_norm(frame.views[0].pose.orientation);
         *LATEST_HEAD_Q.lock().unwrap_or_else(|e| e.into_inner()) = head_q;
@@ -2823,6 +2887,41 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             0.5 * (frame.views[0].pose.position.z + frame.views[1].pose.position.z),
         ];
         let now_ms = elapsed_ms();
+        {
+            let menu_open = crate::overlay::menu_shown();
+            let swing_armed = cs.active
+                && motion_controls()
+                && !menu_open
+                && !in_vehicle()
+                && camera_hook_recently_live()
+                && cs.left_trigger < 0.15
+                && cs.right_trigger < 0.15
+                && !dpad_mod_active(cs.right_thumbrest, cs.a_touch, cs.b_touch);
+            let hands = [
+                cs.left_pos_valid.then_some([cs.left_pos.x, cs.left_pos.y, cs.left_pos.z]),
+                cs.right_pos_valid.then_some([cs.right_pos.x, cs.right_pos.y, cs.right_pos.z]),
+            ];
+            if swing_melee.update(now_ms, swing_armed, raw_head_pos, hands).is_some() {
+                SWING_MELEE_UNTIL_MS.store(now_ms + SwingMelee::PULSE_MS, Ordering::Relaxed);
+            }
+            let last_ms = VR_RUMBLE_LAST_MS.load(Ordering::Relaxed);
+            let stale = now_ms.saturating_sub(last_ms) > 500;
+            let (mut l_amp, mut r_amp) = if !cs.active || stale || menu_open {
+                (0.0f32, 0.0f32)
+            } else {
+                let packed = VR_RUMBLE_LEVELS.load(Ordering::Relaxed);
+                (
+                    ((packed >> 16) & 0xFFFF) as f32 / f32::from(u16::MAX),
+                    (packed & 0xFFFF) as f32 / f32::from(u16::MAX),
+                )
+            };
+            if cs.active && !menu_open {
+                let (sl, sr) = swing_melee.haptic_boost(now_ms);
+                l_amp = l_amp.max(sl);
+                r_amp = r_amp.max(sr);
+            }
+            xr.apply_haptics(l_amp, r_amp, now_ms);
+        }
         let head_pos = if frame.position_valid {
             if let Some(fp) = filt_pos {
                 let dt = (now_ms.saturating_sub(filt_pos_ms) as f32 * 0.001).clamp(0.002, 0.1);

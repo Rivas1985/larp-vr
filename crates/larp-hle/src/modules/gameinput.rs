@@ -2787,7 +2787,7 @@ mod host {
         if vr.a {
             buttons |= A;
         }
-        if vr.b {
+        if vr.b || larp_gpu::vr::swing_melee_active() {
             buttons |= B;
         }
         // Right Thumbrest touch (or Index/WMR right touchpad touch) acts as the VR D-Pad & Menu modifier:
