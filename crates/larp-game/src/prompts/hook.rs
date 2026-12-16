@@ -106,6 +106,17 @@ struct Choice {
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
+/// What the title's own Xbox pictures are drawn as, when not themselves:
+/// set once, before [`install`], with [`pad_look`].
+static PAD_LOOK: OnceLock<Style> = OnceLock::new();
+
+/// Shows `style` (Meta Quest buttons) wherever the title's own Xbox
+/// pictures would show, so that the pad look of every pick is that style.
+/// Call before [`install`]; a second call is ignored.
+pub fn pad_look(style: Style) {
+    let _ = PAD_LOOK.set(style);
+}
+
 /// The styles drawn; key caps until the hook is placed.
 fn styles() -> &'static [Style] {
     CHOICE.get().map_or(&[Style::KeyCaps], |choice| &choice.styles)
@@ -125,6 +136,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Quest) => 3,
     }
 }
 
@@ -133,11 +145,14 @@ fn log_choice(style: Option<Style>) {
     if LOGGED.swap(choice_code(style), Ordering::Relaxed) == choice_code(style) {
         return;
     }
-    match style {
+    match style.or_else(|| PAD_LOOK.get().copied()) {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Quest) => {
+            tracing::info!("prompts: the title loads the icon movie with Quest buttons");
         }
     }
 }
@@ -449,6 +464,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Quest => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Quest buttons drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -552,8 +571,14 @@ unsafe fn keep(memory: &InMemory) {
                 Err(NotIconMovie) => break,
             }
         }
-        if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
+        // The pad look: the title's own pictures, or the style drawn in
+        // their place.
+        let pad = PAD_LOOK.get().and_then(|&style| match self::redrawn(original, style, &fonts) {
+            Ok(copy) => copy,
+            Err(NotIconMovie) => None,
+        });
+        if !redrawn.is_empty() || pad.is_some() {
+            let own: &'static [u8] = pad.unwrap_or_else(|| own_movie(original));
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             let driving = OnceCell::new();
@@ -674,7 +699,8 @@ static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
-        None => 0,
+        // Quest buttons are drawn as the pad look ([`pad_look`]).
+        None | Some(Style::Quest) => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
     }
@@ -944,7 +970,7 @@ mod tests {
 
     fn want(style: Option<Style>) {
         let code = match style {
-            None => 0,
+            None | Some(Style::Quest) => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
         };

@@ -170,6 +170,9 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 
 Set `LARP_VR_POSE_EXPORT=1` to publish the headset and controller poses every headset frame in the shared memory block `Local\LarpVrPose1`. A native mod in `mods\` can use it to drive a full body, arms and hands (weapons in hand, holsters, finger tracking) from the same poses larp-vr renders with. It is off by default and changes nothing in the renderer. Keep **Motion Controls** set to **Off** or **External mod** while such a mod moves the arms. Layout and reading rules: [docs/vr-pose-export.md](docs/vr-pose-export.md).
 
+
+**Quest button prompts:** set `LARP_PROMPTS=quest` (or **Prompts → Meta Quest** in the launcher's controls, `Prompts = quest` in `bindings.ini`) to draw Touch controller buttons in the game's on-screen prompts in place of the Xbox pictures: the grips read **LG** / **RG**, and the direction pad shows arrows round a **T** (right thumbrest + left stick). A/B/X/Y, triggers, sticks and Menu keep the game's pictures. Keyboard and PlayStation prompts still switch in automatically as in `auto`.
+
 ## Troubleshooting & Logs
 - **VR debug log:** `%LOCALAPPDATA%\larp\vr.log`
 - **Saved VR settings:** `%LOCALAPPDATA%\larp\vr_settings.ini`
