@@ -136,10 +136,15 @@ const HASH_DIVE: u32 = 0x0605_2d11;
 const HASH_VEH_CAR_AIM: u32 = 0x6777_b840;
 const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
 const HASH_SELECT_WEAPON_UNARMED: u32 = joaat("INPUT_SELECT_WEAPON_UNARMED");
+const HASH_SELECT_UNARMED: u32 = joaat("INPUT_SELECT_UNARMED");
+const HASH_WEAPON_UNARMED: u32 = joaat("INPUT_WEAPON_UNARMED");
+const HASH_MELEE_ATTACK: u32 = joaat("INPUT_MELEE_ATTACK");
 const HASH_MELEE_ATTACK_LIGHT: u32 = joaat("INPUT_MELEE_ATTACK_LIGHT");
 const HASH_MELEE_ATTACK_HEAVY: u32 = joaat("INPUT_MELEE_ATTACK_HEAVY");
 const HASH_MELEE_ATTACK_ALTERNATE: u32 = joaat("INPUT_MELEE_ATTACK_ALTERNATE");
 const HASH_MELEE_ATTACK1: u32 = joaat("INPUT_MELEE_ATTACK1");
+const HASH_MELEE_ATTACK2: u32 = joaat("INPUT_MELEE_ATTACK2");
+const HASH_MELEE_GRAPPLE_ATTACK: u32 = joaat("INPUT_MELEE_GRAPPLE_ATTACK");
 
 // The radio station list also suppresses normal camera look.
 const RADIO_STICK_HASH: u32 = 0x69cf_4b1f;
@@ -303,7 +308,7 @@ const SLOT_VR_MELEE: usize = 10;
 const SLOT_COUNT: usize = 11;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 14] = [
+const PATCH_TARGETS: [(u32, usize, &str); 19] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -314,10 +319,15 @@ const PATCH_TARGETS: [(u32, usize, &str); 14] = [
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
     (HASH_SELECT_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_WEAPON_UNARMED"),
+    (HASH_SELECT_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_UNARMED"),
+    (HASH_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_WEAPON_UNARMED"),
+    (HASH_MELEE_ATTACK, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK"),
     (HASH_MELEE_ATTACK_LIGHT, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_LIGHT"),
     (HASH_MELEE_ATTACK_ALTERNATE, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_ALTERNATE"),
     (HASH_MELEE_ATTACK1, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK1"),
+    (HASH_MELEE_ATTACK2, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK2"),
     (HASH_MELEE_ATTACK_HEAVY, SLOT_VR_MELEE, "INPUT_MELEE_ATTACK_HEAVY"),
+    (HASH_MELEE_GRAPPLE_ATTACK, SLOT_VR_MELEE, "INPUT_MELEE_GRAPPLE_ATTACK"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -325,10 +335,12 @@ const EXTRA_VEHICLE_AIM_HASH: u32 = HASH_VEH_BOAT_AIM;
 
 /// PC-only controls with no console mapping: created via `MAPPING_CTOR` and kept
 /// active alongside `INPUT_JUMP`.
-const CREATED_TARGETS: [(u32, usize, &str); 3] = [
+const CREATED_TARGETS: [(u32, usize, &str); 5] = [
     (HASH_NEXT_WEAPON, SLOT_WHEEL_NEXT_FOOT, "INPUT_NEXT_WEAPON"),
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
     (HASH_SELECT_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_WEAPON_UNARMED"),
+    (HASH_SELECT_UNARMED, SLOT_VR_UNARMED, "INPUT_SELECT_UNARMED"),
+    (HASH_WEAPON_UNARMED, SLOT_VR_UNARMED, "INPUT_WEAPON_UNARMED"),
 ];
 
 /// Jenkins one-at-a-time hash (ASCII-lowercased).
@@ -1536,6 +1548,12 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                 newly_patched += 1;
                 if !st.logged_hashes.contains(&hash) {
                     st.logged_hashes.push(hash);
+                    if slot == SLOT_VR_MELEE || slot == SLOT_VR_UNARMED {
+                        larp_gpu::vr::log_msg(&format!(
+                            "vr: native action bound: {} (kind=plain, active={active})",
+                            label_for_hash(hash)
+                        ));
+                    }
                     tracing::info!(
                         action = label_for_hash(hash),
                         source = format_args!("{bsrc:#x}"),
@@ -1590,10 +1608,17 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                 newly_patched += 1;
                 if !st.logged_hashes.contains(&hash) {
                     st.logged_hashes.push(hash);
+                    let kind = if vt == CLASS_STEPS { "steps" } else { "threshold" };
+                    if slot == SLOT_VR_MELEE || slot == SLOT_VR_UNARMED {
+                        larp_gpu::vr::log_msg(&format!(
+                            "vr: native action bound: {} (kind={kind}, active={active})",
+                            label_for_hash(hash)
+                        ));
+                    }
                     tracing::info!(
                         action = label_for_hash(hash),
                         source = format_args!("{csrc:#x}"),
-                        kind = if vt == CLASS_STEPS { "steps" } else { "threshold" },
+                        kind,
                         active,
                         "native actions: bound action"
                     );
