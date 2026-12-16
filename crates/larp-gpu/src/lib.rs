@@ -29,6 +29,7 @@ mod cullfirst;
 mod dof;
 pub mod nvprofile;
 mod pix;
+mod ramtrim;
 mod made;
 mod heaps;
 mod refill;
