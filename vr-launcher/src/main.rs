@@ -46,7 +46,11 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_veh_tilt_pct(cfg.veh_tilt_pct);
     ui.set_pose_export(cfg.pose_export);
 
-    ui.set_resolution(cfg.resolution.clone().into());
+    let res_idx = config::RESOLUTIONS
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case(cfg.resolution.trim()))
+        .unwrap_or(5) as i32;
+    ui.set_resolution_idx(res_idx);
     ui.set_upscaler(cfg.upscaler);
     ui.set_upscaler_mode(cfg.upscaler_mode);
     ui.set_frame_rate(cfg.frame_rate);
@@ -73,7 +77,11 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
     cfg.pose_export = ui.get_pose_export();
 
-    cfg.resolution = ui.get_resolution().to_string();
+    cfg.resolution = config::RESOLUTIONS
+        .get(ui.get_resolution_idx() as usize)
+        .copied()
+        .unwrap_or("3072x2848")
+        .to_string();
     cfg.upscaler = ui.get_upscaler();
     cfg.upscaler_mode = ui.get_upscaler_mode();
     cfg.frame_rate = ui.get_frame_rate();

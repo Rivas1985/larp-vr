@@ -149,7 +149,7 @@ export component MainWindow inherits Window {
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
-    in-out property <string> resolution: "3072x2848";
+    in-out property <int> resolution-idx: 5;
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
     in-out property <int> frame-rate: 3;
@@ -554,29 +554,22 @@ export component MainWindow inherits Window {
                         spacing: 14px;
 
                         SettingRow {
-                            title: "Output Resolution (WxH)";
+                            title: "Output Resolution";
                             subtitle: "Written to settings.ini. OpenXR swapchain auto-matches 1:1 (LARP_VR_MAX_EYE=auto).";
-                            HorizontalLayout {
-                                spacing: 6px;
-                                LineEdit {
-                                    width: 140px;
-                                    text <=> root.resolution;
-                                    placeholder-text: "3072x2848";
-                                }
-                                ActionButton {
-                                    width: 68px;
-                                    height: 30px;
-                                    font-sz: 11px;
-                                    label: "3072";
-                                    clicked => { root.resolution = "3072x2848"; }
-                                }
-                                ActionButton {
-                                    width: 68px;
-                                    height: 30px;
-                                    font-sz: 11px;
-                                    label: "3456";
-                                    clicked => { root.resolution = "3456x3200"; }
-                                }
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Default",
+                                    "1920x1080 (1080p)",
+                                    "2560x1440 (1440p)",
+                                    "2560x2368 (VR Performance)",
+                                    "2880x2672 (VR Balanced)",
+                                    "3072x2848 (VR High)",
+                                    "3456x3200 (VR Ultra)",
+                                    "3840x2160 (4K)",
+                                    "3840x3552 (VR Max)"
+                                ];
+                                current-index <=> root.resolution-idx;
                             }
                         }
 

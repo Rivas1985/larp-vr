@@ -194,6 +194,18 @@ fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(
     fs::write(path, content).with_context(|| format!("write {}", path.display()))
 }
 
+pub const RESOLUTIONS: [&str; 9] = [
+    "default",
+    "1920x1080",
+    "2560x1440",
+    "2560x2368",
+    "2880x2672",
+    "3072x2848",
+    "3456x3200",
+    "3840x2160",
+    "3840x3552",
+];
+
 const UPSCALERS: [&str; 4] = ["default", "dlss", "fsr", "off"];
 const UPSCALER_MODES: [&str; 7] = [
     "default",
