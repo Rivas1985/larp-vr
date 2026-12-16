@@ -155,14 +155,20 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 |---|---|
 | **Left / Right Thumbstick** | Left Stick / Right Stick |
 | **Left / Right Stick Click** | `L3` / `R3` |
-| **Left / Right Trigger** | `LT` / `RT` (analog) |
-| **Left / Right Grip** | `LB` / `RB` (Radial menu switching works normally!) |
-| **Right A / B** | `A` / `B` |
+| **Left / Right Trigger** | `LT` / `RT` (analog). When unarmed on foot with Motion Controls enabled, holding **Trigger** curls that hand into a fist and arms fist-swing melee (swing your hand briskly to punch). `LT` still passes through for lock-on, picking up bodies, and looting. |
+| **Left / Right Grip** | `LB` / `RB` (Radial menu switching / cover — does not close fists) |
+| **Right A / B** | `A` / `B` (`B` also triggers standard button melee) |
 | **Left X / Y** | `X` / `Y` |
 | **Left Menu Button** | `MENU` (Pause) |
 | **Right Thumbrest (or capacitive A+B rest) + Left Stick** | **D-Pad** (Up / Down / Left / Right) |
 | **Left Grip + Right Grip + X** | `VIEW` / **Toggle F10 VR Menu** |
 | **Left Grip + Right Grip + Y** | **Recenter VR View** |
+| **Right Controller on Map Screen** | **Laser Pointer** — point to aim cursor, tap **Right Trigger** to set a waypoint, hold **Right Trigger + move** to pan, **Right Stick Up/Down** to zoom |
+
+#### Unarmed Melee (Fist-Swing) Tips
+- Make sure you are **unarmed (fists equipped)**, on foot, in first person with **Motion Controls** enabled.
+- Hold **Left Trigger** or **Right Trigger** (not Grip) to clench your fist, then **swing your arm briskly** to throw a punch.
+- While unarmed with Motion Controls enabled, `RT` is reserved for fist-swing punches (it will not punch by tapping `RT` alone). You can still tap **B** for button melee, and hold **LT** normally to lock on, pick up bodies, or loot.
 
 ---
 

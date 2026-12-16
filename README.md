@@ -88,14 +88,15 @@ See the [upgrade instructions and VR guide](VR-README.md) before updating from v
 |---|---|
 | **Left / Right Thumbstick** | Left Stick / Right Stick |
 | **Left / Right Stick Click** | `L3` / `R3` |
-| **Left / Right Trigger** | `LT` / `RT` (analog) |
-| **Left / Right Grip** | `LB` / `RB` |
-| **Right A / B** | `A` / `B` |
+| **Left / Right Trigger** | `LT` / `RT` (analog). When unarmed on foot with Motion Controls on, hold **Trigger** (not Grip) to close your fist and **swing briskly** to punch. `LT` still works for lock-on / looting / carrying. |
+| **Left / Right Grip** | `LB` / `RB` (radial menus / cover — not fists) |
+| **Right A / B** | `A` / `B` (`B` also performs standard button melee) |
 | **Left X / Y** | `X` / `Y` |
 | **Left Menu Button** | `MENU` (Pause) |
 | **Right Thumbrest (or capacitive A+B rest) + Left Stick** | **D-Pad** (Up / Down / Left / Right) |
 | **Left Grip + Right Grip + X** | `VIEW` / **Toggle F10 VR Menu** |
 | **Left Grip + Right Grip + Y** | **Recenter VR View** |
+| **Right Controller on Map Screen** | **Laser Pointer** — point to aim, tap **RT** for waypoint, hold **RT + move** to pan, **Right Stick Y** to zoom |
 
 ---
 

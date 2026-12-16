@@ -2986,8 +2986,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 && !menu_open
                 && !in_vehicle()
                 && camera_hook_recently_live()
-                && attachment_axis().is_none()
-                && !dpad_mod_active(cs.right_thumbrest, cs.a_touch, cs.b_touch);
+                && attachment_axis().is_none();
             let swing_armed = [
                 base_armed && cs.left_trigger >= 0.45,
                 base_armed && cs.right_trigger >= 0.45,
