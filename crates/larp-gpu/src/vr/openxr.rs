@@ -906,6 +906,9 @@ pub struct OpenXrSession {
     pub session_state: i32,
     pub session_running: bool,
     pub exit_requested: bool,
+    /// Last known-good eye views and when they were captured, used to bridge
+    /// brief OpenXR focus/tracking dropouts (< 2 s) without black flashes or pose snaps.
+    last_valid_views: Option<([XrView; 2], std::time::Instant)>,
 }
 
 // SAFETY: OpenXR handles are thread-safe when synchronized by our mutex in `vr::mod`.
@@ -1349,6 +1352,7 @@ impl OpenXrSession {
             session_state: XR_SESSION_STATE_UNKNOWN,
             session_running: false,
             exit_requested: false,
+            last_valid_views: None,
         })
     }
 
@@ -1490,7 +1494,17 @@ impl OpenXrSession {
                 views.as_mut_ptr(),
             )
         };
-        if !xr_succeeded(r) || view_count < 2 {
+        let locate_ok = xr_succeeded(r) && view_count >= 2;
+        let raw_orient_valid = locate_ok && (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
+        let raw_pos_valid = locate_ok && (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+        let Some((views, orientation_valid, position_valid)) = resolve_dropout_views(
+            &mut self.last_valid_views,
+            locate_ok,
+            views,
+            raw_orient_valid,
+            raw_pos_valid,
+            std::time::Instant::now(),
+        ) else {
             let end_info = XrFrameEndInfo {
                 ty: XR_TYPE_FRAME_END_INFO,
                 next: ptr::null(),
@@ -1501,7 +1515,7 @@ impl OpenXrSession {
             };
             let _ = unsafe { (self.fns.end_frame)(self.session, &end_info) };
             return Err(format!("xrLocateViews failed: {r}"));
-        }
+        };
 
         let mut indices = [0u32; 2];
         for e in 0..2 {
@@ -1526,8 +1540,8 @@ impl OpenXrSession {
             predicted_display_period: frame_state.predictedDisplayPeriod,
             should_render: true,
             views,
-            orientation_valid: (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0,
-            position_valid: (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0,
+            orientation_valid,
+            position_valid,
             image_indices: indices,
         }))
     }
@@ -2291,5 +2305,79 @@ mod hand_pose_tests {
         }
         assert!(hand_pose(grip,false,true,XrPosef::IDENTITY,true).is_none());
         assert!(hand_pose(grip,true,false,XrPosef::IDENTITY,false).is_none());
+    }
+
+    #[test]
+    fn brief_dropout_reuses_last_valid_views_and_expires_after_limit() {
+        let mut cache = None;
+        let t0 = std::time::Instant::now();
+        let mut good = [XrView::default(); 2];
+        good[0].pose.position.x = -0.032;
+        good[1].pose.position.x = 0.032;
+
+        // Valid locate caches the views.
+        let (v, ov, pv) = resolve_dropout_views(&mut cache, true, good, true, true, t0).unwrap();
+        assert!(ov && pv && v[0].pose.position.x == -0.032);
+
+        // Brief dropout (500 ms) reuses cached views instead of snapping to zero.
+        let (v2, ov2, pv2) = resolve_dropout_views(
+            &mut cache,
+            false,
+            [XrView::default(); 2],
+            false,
+            false,
+            t0 + std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(ov2 && pv2 && v2[0].pose.position.x == -0.032);
+
+        // Extended dropout (> 2 s) returns None on locate failure.
+        assert!(resolve_dropout_views(
+            &mut cache,
+            false,
+            [XrView::default(); 2],
+            false,
+            false,
+            t0 + std::time::Duration::from_millis(2500),
+        )
+        .is_none());
+    }
+}
+
+/// Bridges brief OpenXR focus/tracking dropouts (< 2 s, e.g. SteamVR overlay notifications)
+/// by reusing the last valid head pose instead of snapping to origin or flashing black.
+fn resolve_dropout_views(
+    last_valid: &mut Option<([XrView; 2], std::time::Instant)>,
+    locate_ok: bool,
+    mut views: [XrView; 2],
+    orient_valid: bool,
+    pos_valid: bool,
+    now: std::time::Instant,
+) -> Option<([XrView; 2], bool, bool)> {
+    const MAX_DROPOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    if locate_ok && orient_valid && pos_valid {
+        *last_valid = Some((views, now));
+        return Some((views, true, true));
+    }
+    if let Some((cached, when)) = *last_valid {
+        if now.saturating_duration_since(when) <= MAX_DROPOUT {
+            if !locate_ok {
+                return Some((cached, true, true));
+            }
+            for e in 0..2 {
+                if !orient_valid {
+                    views[e].pose.orientation = cached[e].pose.orientation;
+                }
+                if !pos_valid {
+                    views[e].pose.position = cached[e].pose.position;
+                }
+            }
+            return Some((views, true, true));
+        }
+    }
+    if locate_ok {
+        Some((views, orient_valid, pos_valid))
+    } else {
+        None
     }
 }

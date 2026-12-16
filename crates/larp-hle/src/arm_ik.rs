@@ -105,7 +105,8 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
         return None;
     }
     let body = read::<Matrix>(player.checked_add(0x40)?)?;
-    let targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
+    let mut targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
+    apply_two_hand(&mut targets, vr::attachment_axis().is_some());
     targets.iter().any(Option::is_some).then_some(Frame {
         player,
         instance,
@@ -264,6 +265,91 @@ fn qfrom_columns(x: V, y: V, z: V) -> Q {
 }
 fn conj(q: Q) -> Q {
     [-q[0], -q[1], -q[2], q[3]]
+}
+
+#[derive(Default)]
+struct TwoHandState {
+    held: bool,
+    blend: f32,
+}
+
+static TWO_HAND: Mutex<TwoHandState> = Mutex::new(TwoHandState {
+    held: false,
+    blend: 0.0,
+});
+
+/// Two-handed weapon stabilization: when a weapon is held in the right hand
+/// and the left hand moves near the barrel ahead of the right wrist, rotate
+/// the right hand's pointing axis onto the right->left vector (preserving
+/// right-hand roll) and place the left wrist cleanly along the foregrip.
+fn apply_two_hand_with(
+    state: &mut TwoHandState,
+    targets: &mut [Option<Target>; 2],
+    armed: bool,
+) -> bool {
+    let (Some(left), Some(right)) = (targets[0], targets[1]) else {
+        state.held = false;
+        state.blend = (state.blend - 0.25).max(0.0);
+        return false;
+    };
+    let Some(aim_dir) = unit(qrot(right.rotation, [1.0, 0.0, 0.0])) else {
+        state.held = false;
+        state.blend = 0.0;
+        return false;
+    };
+    let delta = sub(left.wrist, right.wrist);
+    let along = dot(delta, aim_dir);
+    let radial = length(sub(delta, scale(aim_dir, along)));
+
+    if !armed {
+        state.held = false;
+    } else if !state.held {
+        if (0.14..=0.62).contains(&along) && radial <= 0.16 {
+            state.held = true;
+        }
+    } else if !(0.08..=0.72).contains(&along) || radial > 0.24 {
+        state.held = false;
+    }
+
+    state.blend = if state.held {
+        (state.blend + 0.25).min(1.0)
+    } else {
+        (state.blend - 0.25).max(0.0)
+    };
+    if state.blend <= 0.01 {
+        return false;
+    }
+    let Some(two_dir) = unit(delta) else {
+        return false;
+    };
+    let blended_dir = unit(add(
+        scale(aim_dir, 1.0 - state.blend),
+        scale(two_dir, state.blend),
+    ))
+    .unwrap_or(two_dir);
+    if let Some(turn) = qbetween(aim_dir, blended_dir) {
+        let new_rot = qnorm(qmul(turn, right.rotation));
+        targets[1] = Some(Target {
+            wrist: right.wrist,
+            rotation: new_rot,
+        });
+    }
+    let foregrip_dist = along.clamp(0.16, 0.52);
+    let foregrip_pos = add(right.wrist, scale(blended_dir, foregrip_dist));
+    let new_left_wrist = add(
+        scale(left.wrist, 1.0 - state.blend),
+        scale(foregrip_pos, state.blend),
+    );
+    targets[0] = Some(Target {
+        wrist: new_left_wrist,
+        rotation: left.rotation,
+    });
+    state.held
+}
+
+fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool) {
+    let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
+    apply_two_hand_with(&mut state, targets, armed);
 }
 
 #[derive(Debug)]
@@ -1045,6 +1131,40 @@ mod tests {
         assert!(!confirmed(&mut slot, key, t(240)));
         assert!(!confirmed(&mut slot, key, t(260)));
         assert!(!confirmed(&mut slot, (1, 2, 5, 4), t(280)));
+    }
+
+    #[test]
+    fn two_hand_aim_engages_along_barrel_and_releases_with_hysteresis() {
+        let mut state = TwoHandState::default();
+        let right = Target {
+            wrist: [0.15, 0.30, 1.25],
+            // Pointing straight along +Y (`ahead = [0, 1, 0]`).
+            rotation: qfrom_columns([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        };
+        let left_near = Target {
+            wrist: [0.22, 0.65, 1.28], // 0.35 m ahead, ~0.076 m radial
+            rotation: right.rotation,
+        };
+        // Unarmed never engages.
+        let mut t = [Some(left_near), Some(right)];
+        assert!(!apply_two_hand_with(&mut state, &mut t, false));
+
+        // Armed engages and rotates right aim toward right->left line.
+        for _ in 0..4 {
+            t = [Some(left_near), Some(right)];
+            assert!(apply_two_hand_with(&mut state, &mut t, true));
+        }
+        let aimed = unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap();
+        let expected = unit(sub(left_near.wrist, right.wrist)).unwrap();
+        assert!(dot(aimed, expected) > 0.999);
+
+        // Moving left hand far away disengages.
+        let left_far = Target {
+            wrist: [-0.30, 0.10, 1.00],
+            rotation: right.rotation,
+        };
+        t = [Some(left_far), Some(right)];
+        assert!(!apply_two_hand_with(&mut state, &mut t, true));
     }
 
     #[test]

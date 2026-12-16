@@ -2947,6 +2947,10 @@ mod host {
             }
             left_x = 0.0;
             left_y = 0.0;
+        } else if left_x == 0.0 && left_y == 0.0 {
+            let (rx, ry) = crate::vrcam::room_step_stick();
+            left_x = rx;
+            left_y = ry;
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
         let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();

@@ -297,7 +297,7 @@ pub(crate) fn shown() -> bool {
 /// Whether the interactive center settings menu (`F10`, `Place::Middle`) is open.
 /// In VR, only `menu_shown()` switches to the floating menu screen; the performance overlay
 /// (`Place::Corner`) and pipeline progress (`Place::Top`) stay in full head-tracked 3D VR!
-pub(crate) fn menu_shown() -> bool {
+pub fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 

@@ -242,7 +242,7 @@ pub fn set_visual_attachment(axis:Option<[f32;3]>) {
         axis.map(|a|(std::time::Instant::now(),a));
 }
 
-fn attachment_axis() -> Option<[f32;3]> {
+pub fn attachment_axis() -> Option<[f32;3]> {
     (*VISUAL_ATTACHMENT.lock().unwrap_or_else(|e|e.into_inner()))
         .filter(|(at,_)|at.elapsed()<std::time::Duration::from_millis(160))
         .map(|(_,axis)|axis)
