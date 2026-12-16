@@ -558,6 +558,18 @@ fn plan(
     targets: [Option<Target>; 2],
     wrists: &mut [Option<Wrist>; 2],
 ) -> Option<Vec<(usize, Bone)>> {
+    plan_with_fists(rig, &[], poses, map, targets, [0.0, 0.0], wrists)
+}
+
+fn plan_with_fists(
+    rig: &Rig,
+    parents: &[i16],
+    poses: &[Bone],
+    map: &[i16],
+    targets: [Option<Target>; 2],
+    fists: [f32; 2],
+    wrists: &mut [Option<Wrist>; 2],
+) -> Option<Vec<(usize, Bone)>> {
     let index = |i: usize| {
         usize::try_from(*map.get(i)?)
             .ok()
@@ -594,6 +606,22 @@ fn plan(
             delta: turns[2],
             bones: [0; 64],
         };
+        let fist_curl = fists[side].clamp(0.0, 1.0);
+        // Hand local `up` axis in model space; right-hand rule curls fingers inward toward the
+        // palm (`+up` for right hand -> `-right`, `-up` for left hand -> `+right`).
+        let curl_axis = if fist_curl > 0.01 && !parents.is_empty() {
+            let up = qrot(goal.rotation, [0.0, 1.0, 0.0]);
+            let sign = if side == 1 { 1.0f32 } else { -1.0f32 };
+            Some(scale(up, sign))
+        } else {
+            None
+        };
+        // Hierarchical finger state indexed by skeleton bone index (only allocated when curling).
+        let mut finger_state: Vec<Option<(u8, V, V, Q)>> = if curl_axis.is_some() {
+            vec![None; parents.len()]
+        } else {
+            Vec::new()
+        };
         for &(i, mut part) in &arm.members {
             if part == 2 && i < 4096 {
                 wrist.bones[i / 64] |= 1u64 << (i % 64);
@@ -611,8 +639,40 @@ fn plan(
             if part < 2 && i != s && i != e {
                 part = usize::from(distance(p, old[1], old[2]) < distance(p, old[0], old[1]));
             }
-            let rot = qnorm(qmul(turns[part], orientation(bone)));
-            let pos = add(new[part], qrot(turns[part], sub(p, old[part])));
+            let mut rot = qnorm(qmul(turns[part], orientation(bone)));
+            let mut pos = add(new[part], qrot(turns[part], sub(p, old[part])));
+            if let Some(axis) = curl_axis {
+                if part == 2 && i < finger_state.len() {
+                    if i == w {
+                        finger_state[i] = Some((0, pos, pos, [0.0, 0.0, 0.0, 1.0]));
+                    } else {
+                        let parent_idx = usize::try_from(*parents.get(i).unwrap_or(&-1)).ok();
+                        if let Some((p_depth, p_base, p_curled, p_curl)) =
+                            parent_idx.and_then(|pi| finger_state.get(pi).copied().flatten())
+                        {
+                            let depth = p_depth.saturating_add(1);
+                            let base_pos = pos;
+                            pos = add(p_curled, qrot(p_curl, sub(base_pos, p_base)));
+                            let dist_w = length(sub(base_pos, new[2]));
+                            let joint_rad = match depth {
+                                1 => if dist_w > 0.065 { fist_curl * 1.10 } else { 0.0 },
+                                2 => fist_curl * 1.15,
+                                3 => fist_curl * 1.25,
+                                _ => fist_curl * 0.90,
+                            };
+                            let cum_curl = if joint_rad > 0.0 {
+                                let (sn, cs) = (0.5 * joint_rad).sin_cos();
+                                let [ax, ay, az] = scale(axis, sn);
+                                qnorm(qmul([ax, ay, az, cs], p_curl))
+                            } else {
+                                p_curl
+                            };
+                            rot = qnorm(qmul(cum_curl, rot));
+                            finger_state[i] = Some((depth, base_pos, pos, cum_curl));
+                        }
+                    }
+                }
+            }
             bone[..4].copy_from_slice(&rot);
             bone[4..7].copy_from_slice(&pos);
             if !valid(bone) {
@@ -727,11 +787,13 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
                 rig,
             });
         }
-        plan(
+        plan_with_fists(
             &cache.as_ref()?.rig,
+            p,
             poses,
             indices,
             frame.targets,
+            vr::unarmed_fist_levels(),
             &mut wrists,
         )?
     };

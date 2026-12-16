@@ -649,6 +649,32 @@ pub fn swing_melee_active() -> bool {
     active() && SWING_MELEE_UNTIL_MS.load(Ordering::Relaxed) > elapsed_ms()
 }
 
+/// True when the player is on foot in VR, unarmed (no held weapon/prop attached to hands),
+/// with motion controls + tracked hands active and no overlay open. In this state, squeezing
+/// LT/RT curls the left/right hand into a fist and arms fist-swing melee instead of firing/aiming.
+pub fn unarmed_fist_mode() -> bool {
+    active()
+        && motion_controls()
+        && tracked_hands() != 0
+        && !in_vehicle()
+        && !crate::overlay::menu_shown()
+        && camera_hook_recently_live()
+        && attachment_axis().is_none()
+}
+
+/// Per-hand fist-curl levels `[left, right]` in `[0.0..=1.0]` driven by LT/RT when unarmed.
+pub fn unarmed_fist_levels() -> [f32; 2] {
+    if !unarmed_fist_mode() {
+        return [0.0, 0.0];
+    }
+    let cs = controller_state();
+    if !cs.active {
+        return [0.0, 0.0];
+    }
+    let norm = |v: f32| if v <= 0.08 { 0.0 } else { ((v - 0.08) / 0.92).clamp(0.0, 1.0) };
+    [norm(cs.left_trigger), norm(cs.right_trigger)]
+}
+
 /// Velocity-based VR hand-swing detector (head-relative so room-scale walking never misfires).
 struct SwingMelee {
     prev_rel: [Option<[f32; 3]>; 2],
@@ -672,8 +698,8 @@ impl SwingMelee {
         }
     }
 
-    /// Updates hand-relative velocity and returns `Some(hand_idx)` when a slap/punch triggers.
-    fn update(&mut self, now_ms: u64, armed: bool, head_pos: [f32; 3], hands: [Option<[f32; 3]>; 2]) -> Option<usize> {
+    /// Updates hand-relative velocity and returns `Some(hand_idx)` when an armed fist triggers.
+    fn update(&mut self, now_ms: u64, armed: [bool; 2], head_pos: [f32; 3], hands: [Option<[f32; 3]>; 2]) -> Option<usize> {
         let dt_ms = now_ms.saturating_sub(self.prev_ms);
         self.prev_ms = now_ms;
         let valid_dt = (4..=60).contains(&dt_ms);
@@ -687,12 +713,12 @@ impl SwingMelee {
             };
             let rel = [pos[0] - head_pos[0], pos[1] - head_pos[1], pos[2] - head_pos[2]];
             if let Some(prev) = self.prev_rel[h] {
-                if armed && valid_dt && now_ms >= self.cooldown_until_ms {
+                if armed[h] && valid_dt && now_ms >= self.cooldown_until_ms {
                     let dx = rel[0] - prev[0];
                     let dy = rel[1] - prev[1];
                     let dz = rel[2] - prev[2];
                     let speed = (dx * dx + dy * dy + dz * dz).sqrt() / dt;
-                    // Reject OpenXR tracking teleports (> 15 m/s) while catching real slaps/punches.
+                    // Reject OpenXR tracking teleports (> 15 m/s) while catching real punches.
                     if (Self::SPEED_THRESHOLD_MPS..=15.0).contains(&speed)
                         && best.is_none_or(|(_, s)| speed > s)
                     {
@@ -2889,14 +2915,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let now_ms = elapsed_ms();
         {
             let menu_open = crate::overlay::menu_shown();
-            let swing_armed = cs.active
+            let base_armed = cs.active
                 && motion_controls()
                 && !menu_open
                 && !in_vehicle()
                 && camera_hook_recently_live()
-                && cs.left_trigger < 0.15
-                && cs.right_trigger < 0.15
+                && attachment_axis().is_none()
                 && !dpad_mod_active(cs.right_thumbrest, cs.a_touch, cs.b_touch);
+            let swing_armed = [
+                base_armed && cs.left_trigger >= 0.45,
+                base_armed && cs.right_trigger >= 0.45,
+            ];
             let hands = [
                 cs.left_pos_valid.then_some([cs.left_pos.x, cs.left_pos.y, cs.left_pos.z]),
                 cs.right_pos_valid.then_some([cs.right_pos.x, cs.right_pos.y, cs.right_pos.z]),

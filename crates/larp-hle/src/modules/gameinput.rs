@@ -2845,10 +2845,11 @@ mod host {
             left_x = 0.0;
             left_y = 0.0;
         }
+        let fist_mode = larp_gpu::vr::unarmed_fist_mode();
         Some(PadState {
             buttons,
-            left_trigger: trig_dz(vr.left_trigger),
-            right_trigger: trig_dz(vr.right_trigger),
+            left_trigger: if fist_mode { 0.0 } else { trig_dz(vr.left_trigger) },
+            right_trigger: if fist_mode { 0.0 } else { trig_dz(vr.right_trigger) },
             left_x,
             left_y,
             right_x,
