@@ -3917,7 +3917,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // Draw only the title camera sample in the same scene coordinates
             // as the image. Preserve the measured position during camera movement.
             let show = head_on && !overlay_open && !in_veh_now && motion_controls();
-            let sampled = AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
+            let unarmed_fists = tracked_hands() != 0 && !third_person_active() && attachment_axis().is_none();
+            let sampled = !unarmed_fists && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
             let attached = tracked_hands() != 0 && !third_person_active() && cs.active
                 && attachment_axis().is_some();
             flags |= marker_flags(show,sampled,attached);
