@@ -2952,7 +2952,7 @@ mod host {
         let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
         Some(PadState {
             buttons,
-            left_trigger: if fist_mode { 0.0 } else { trig_dz(vr.left_trigger) },
+            left_trigger: trig_dz(vr.left_trigger),
             right_trigger: if swing_punch {
                 1.0
             } else if fist_mode {
