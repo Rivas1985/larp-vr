@@ -2947,10 +2947,21 @@ mod host {
             }
             left_x = 0.0;
             left_y = 0.0;
-        } else if left_x == 0.0 && left_y == 0.0 {
-            let (rx, ry) = crate::vrcam::room_step_stick();
-            left_x = rx;
-            left_y = ry;
+        } else {
+            if left_x == 0.0 && left_y == 0.0 {
+                let (rx, ry) = crate::vrcam::room_step_stick();
+                left_x = rx;
+                left_y = ry;
+            }
+            if !larp_gpu::vr::in_vehicle() && (left_x != 0.0 || left_y != 0.0) {
+                let yaw_off = larp_gpu::vr::move_yaw_offset();
+                if yaw_off.abs() > 1e-4 {
+                    let (s, c) = yaw_off.sin_cos();
+                    let (gx, gy) = (left_x * c - left_y * s, left_y * c + left_x * s);
+                    left_x = gx.clamp(-1.0, 1.0);
+                    left_y = gy.clamp(-1.0, 1.0);
+                }
+            }
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
         let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();

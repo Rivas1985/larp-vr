@@ -28,6 +28,7 @@ static ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_FIRST_6DOF: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_AER: AtomicBool = AtomicBool::new(false);
 static AIM_ANCHOR_BASIS: Mutex<Option<[[f32; 4]; 3]>> = Mutex::new(None);
+static AIM_PREV_GTA_YAW: Mutex<Option<f32>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct FpAnchor {
     anchor_yaw: f32,
@@ -222,15 +223,29 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             // Capture the title's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
             // decoupled head view, so our 3D VR aiming reticle tracks the exact bullet ray!
             let aim_fwd = f[1];
+            let gta_yaw = aim_fwd[1].atan2(aim_fwd[0]);
             let anchor = {
                 let mut g = AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner());
-                *g.get_or_insert_with(|| {
+                let mut py = AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner());
+                let basis = g.get_or_insert_with(|| {
+                    *py = Some(gta_yaw);
                     if is_third_person {
                         tp_in_place_basis(f).unwrap_or([f[0], f[1], f[2]])
                     } else {
                         [f[0], f[1], f[2]]
                     }
-                })
+                });
+                if let Some(prev) = *py {
+                    let dy = wrap_pi(gta_yaw - prev);
+                    if hd.right_stick_active && dy.abs() < 1.2 && dy.abs() > 1e-5 {
+                        let (s, c) = dy.sin_cos();
+                        basis[0] = rot_z(basis[0], c, s);
+                        basis[1] = rot_z(basis[1], c, s);
+                        basis[2] = rot_z(basis[2], c, s);
+                    }
+                }
+                *py = Some(gta_yaw);
+                *basis
             };
             let right = anchor[0];
             let fwd = anchor[1];
@@ -252,9 +267,12 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             f[0] = rot_z(right, cy, sy);
             f[1] = rot_z(fwd1, cy, sy);
             f[2] = rot_z(up1, cy, sy);
+            let head_yaw = f[1][1].atan2(f[1][0]);
             if !is_third_person {
-                *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = Some(f[1][1].atan2(f[1][0]));
+                *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = Some(head_yaw);
             }
+            // Keep left-stick locomotion aligned with the player's HEAD rather than gun aim.
+            larp_gpu::vr::set_move_yaw_offset(wrap_pi(head_yaw - gta_yaw));
 
             // Project the title's real aim ray into the head view's `(right, up, fwd)` tangent space.
             let dot3 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -273,7 +291,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             if g.is_some() {
                 *g = None;
             }
+            *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
             larp_gpu::vr::set_aim_reticle(None);
+            larp_gpu::vr::set_move_yaw_offset(0.0);
 
             if is_third_person || in_vehicle {
                 *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -476,6 +496,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         }
         *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0);
         *VEH_EYE_Z.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        larp_gpu::vr::set_move_yaw_offset(0.0);
     }
 
     unsafe { orig(frame, cam, vp) };

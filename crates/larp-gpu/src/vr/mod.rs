@@ -229,6 +229,9 @@ static SIX_DOF_OFFSET_01MM: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(
 static GUN_AIM_DECOUPLED: AtomicBool = AtomicBool::new(false);
 static VIEW_DECOUPLE_YAW_URAD: AtomicI32 = AtomicI32::new(0);
 static VIEW_DECOUPLE_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
+/// Yaw difference `wrap_pi(head_yaw - aim_yaw)` (microradians) published by `vrcam.rs`
+/// while decoupled so `gameinput.rs` keeps left-stick movement head-oriented.
+static MOVE_YAW_OFFSET_URAD: AtomicI32 = AtomicI32::new(0);
 /// Projected `(tx, ty)` tangent coordinates (`* 1e6`) of the title's real weapon aim ray inside the
 /// decoupled head view, rendered as a 3D holographic aiming reticle in `vrstereo.hlsl`.
 static AIM_RETICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -481,6 +484,19 @@ pub fn set_aim_eye(m: u32) {
 
 pub fn set_ads_held(on: bool) {
     ADS_HELD.store(on, Ordering::Relaxed);
+}
+
+pub fn set_move_yaw_offset(rad: f32) {
+    let urad = if rad.is_finite() {
+        (rad * 1e6).round() as i32
+    } else {
+        0
+    };
+    MOVE_YAW_OFFSET_URAD.store(urad, Ordering::Relaxed);
+}
+
+pub fn move_yaw_offset() -> f32 {
+    MOVE_YAW_OFFSET_URAD.load(Ordering::Relaxed) as f32 * 1e-6
 }
 
 pub fn menu_screen_deg() -> u32 {
@@ -3198,8 +3214,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
             let gain = head_gain();
             let in_veh = in_vehicle();
-            // Motion aim only while LT (left trigger) is held.
-            let gun_aiming = !in_veh && motion_controls() && !external_arms() && cs.right_aim_valid && cs.left_trigger > 0.15;
+            // Motion aim automatically whenever a weapon is equipped in first-person
+            // (or while LT is held when unarmed / in third-person).
+            let weapon_out = larp_arms() && !third_person_active() && attachment_axis().is_some();
+            let gun_aiming = !in_veh
+                && motion_controls()
+                && !external_arms()
+                && cs.right_aim_valid
+                && (weapon_out || cs.left_trigger > 0.15);
             let mut dy_head = 0.0f32;
             let mut dp_head = 0.0f32;
             if let Some((ly, lp)) = last_ypr {
@@ -3276,12 +3298,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                 }
                 let (hy0, hp0) = *aim_anchor_head_yp.get_or_insert((yaw, pitch));
-                let rel_hy = wrap_pi(yaw - hy0).clamp(-1.4, 1.4);
-                let rel_hp = (pitch - hp0).clamp(-1.0, 1.0);
+                let rel_hy = wrap_pi(yaw - hy0);
+                let rel_hp = (pitch - hp0).clamp(-1.35, 1.35);
                 VIEW_DECOUPLE_YAW_URAD.store((rel_hy * 1e6).round() as i32, Ordering::Relaxed);
                 VIEW_DECOUPLE_PITCH_URAD.store((rel_hp * 1e6).round() as i32, Ordering::Relaxed);
                 GUN_AIM_DECOUPLED.store(true, Ordering::Release);
-                (d_aim_y * gain, d_aim_p * gain)
+                if GAMEPAD_RIGHT_STICK_ACTIVE.load(Ordering::Relaxed) {
+                    (0.0, d_aim_p * gain)
+                } else {
+                    (d_aim_y * gain, d_aim_p * gain)
+                }
             } else if third_person_active() && !tp_aiming {
                 // Third-Person VR (exploring): do NOT pump head rotation into `mousehook` (which
                 // orbits the camera on a boom arm like stick rotation). Instead, `vrcam` rotates
