@@ -1,4 +1,4 @@
-import { ComboBox, Slider, CheckBox, ScrollView, LineEdit } from "std-widgets.slint";
+import { ComboBox, Slider, CheckBox, ScrollView, LineEdit, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 component Card inherits Rectangle {
@@ -110,6 +110,10 @@ export component MainWindow inherits Window {
     min-width: 780px;
     min-height: 560px;
     background: Theme.bg;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
 
     // Navigation & status
     in-out property <int> active-tab: 0;
