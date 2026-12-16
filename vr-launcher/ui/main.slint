@@ -137,7 +137,7 @@ export component MainWindow inherits Window {
     in-out property <int> sharpness-pct: 40;
     in-out property <int> skeletal-ik: 1;
     in-out property <bool> motion-controls: true;
-    in-out property <int> foveated-dlss-pct: 100;
+    in-out property <int> foveated-dlss-pct: 0; // 0 = Off (writes 100), 20..95 = box size %
     in-out property <int> vrs-mode: 0;
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
@@ -155,6 +155,8 @@ export component MainWindow inherits Window {
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
     in-out property <int> frame-rate: 3;
+    in-out property <int> neural-rendering: 0;
+    in-out property <int> neural-rendering-scale: 0;
     in-out property <int> ram-trim: 0;
 
     // Callbacks
@@ -513,14 +515,43 @@ export component MainWindow inherits Window {
                         }
 
                         SettingRow {
-                            title: "Cheeky Foveated DLSS (" + (root.foveated-dlss-pct >= 100 ? "Off" : root.foveated-dlss-pct + "%") + ")";
-                            subtitle: "Restricts DLSS to a gaze-tracked box for huge GPU savings (100% = Off).";
+                            title: "Cheeky Foveated DLSS Box Size (" + (root.foveated-dlss-pct < 20 ? "Off" : root.foveated-dlss-pct + "%") + ")";
+                            subtitle: "0% = Off (full-screen DLSS). 20%–95% = width & height of the gaze-tracked DLSS box.";
                             Slider {
                                 width: 250px;
-                                minimum: 20;
-                                maximum: 100;
+                                minimum: 0;
+                                maximum: 95;
                                 value: root.foveated-dlss-pct;
-                                changed(v) => { root.foveated-dlss-pct = Math.round(v); }
+                                changed(v) => {
+                                    root.foveated-dlss-pct = v < 10 ? 0 : Math.max(20, Math.round(v));
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Cheeky DLSS-NR (Foveated)";
+                            subtitle: "Foveated DLSS 5 Neural Rendering strength & style inside the VR gaze box.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ComboBox {
+                                    width: 170px;
+                                    model: [
+                                        "Off",
+                                        "Subtle (0.5x)",
+                                        "Balanced (1.0x)",
+                                        "Strong (1.5x)"
+                                    ];
+                                    current-index <=> root.dlss-nr-mode;
+                                }
+                                ComboBox {
+                                    width: 140px;
+                                    model: [
+                                        "Style A (Standard)",
+                                        "Style B (Natural)",
+                                        "Style C (Cinematic)"
+                                    ];
+                                    current-index <=> root.dlss-nr-style;
+                                }
                             }
                         }
 
@@ -614,19 +645,19 @@ export component MainWindow inherits Window {
                         }
 
                         SettingRow {
-                            title: "DLSS 5 Neural Rendering";
-                            subtitle: "Optional post-tonemap neural rendering and visual style.";
+                            title: "DLSS 5 Neural Rendering (Full-Frame)";
+                            subtitle: "Global neural_rendering & neural_rendering_scale in settings.ini (independent of Cheeky foveated NR).";
                             HorizontalLayout {
                                 spacing: 8px;
                                 ComboBox {
                                     width: 120px;
-                                    model: ["Off", "Auto", "On"];
-                                    current-index <=> root.dlss-nr-mode;
+                                    model: ["Default", "Off", "On"];
+                                    current-index <=> root.neural-rendering;
                                 }
                                 ComboBox {
                                     width: 122px;
-                                    model: ["Style A", "Style B", "Style C"];
-                                    current-index <=> root.dlss-nr-style;
+                                    model: ["Default (100%)", "100%", "75%", "50%", "25%"];
+                                    current-index <=> root.neural-rendering-scale;
                                 }
                             }
                         }
@@ -636,26 +667,38 @@ export component MainWindow inherits Window {
                             subtitle: "Hardware Tier-2 Variable Rate Shading around the gaze periphery.";
                             ComboBox {
                                 width: 250px;
-                                model: ["Off", "Quality", "Balanced", "Aggressive"];
+                                model: [
+                                    "Off (1x1 Native)",
+                                    "Quality (Eye-Tracked 2x2)",
+                                    "Balanced (Eye-Tracked 2x2)",
+                                    "Performance (Tight + 4x4)"
+                                ];
                                 current-index <=> root.vrs-mode;
                             }
                         }
 
                         SettingRow {
-                            title: "Ray Tracing & Console Profile";
-                            subtitle: "Toggle RT and target console graphics profile.";
-                            HorizontalLayout {
-                                spacing: 8px;
-                                ComboBox {
-                                    width: 120px;
-                                    model: ["RT Off", "RT On"];
-                                    current-index <=> root.rt-mode;
-                                }
-                                ComboBox {
-                                    width: 122px;
-                                    model: ["Series X", "Series S"];
-                                    current-index <=> root.console-profile;
-                                }
+                            title: "Ray Tracing Mode";
+                            subtitle: "VR Clean uses RT GI & reflections with fast raster shadows.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Full (Console Default)",
+                                    "VR Clean (RT GI + Refl)",
+                                    "GI Only",
+                                    "Off (All RT Disabled)"
+                                ];
+                                current-index <=> root.rt-mode;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Console Profile";
+                            subtitle: "Target console hardware graphics tier.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Xbox Series X", "Xbox Series S"];
+                                current-index <=> root.console-profile;
                             }
                         }
 

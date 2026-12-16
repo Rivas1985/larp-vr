@@ -59,6 +59,8 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_upscaler(cfg.upscaler);
     ui.set_upscaler_mode(cfg.upscaler_mode);
     ui.set_frame_rate(cfg.frame_rate);
+    ui.set_neural_rendering(cfg.neural_rendering);
+    ui.set_neural_rendering_scale(cfg.neural_rendering_scale);
     ui.set_ram_trim(cfg.ram_trim);
 }
 
@@ -95,6 +97,8 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.upscaler = ui.get_upscaler();
     cfg.upscaler_mode = ui.get_upscaler_mode();
     cfg.frame_rate = ui.get_frame_rate();
+    cfg.neural_rendering = ui.get_neural_rendering();
+    cfg.neural_rendering_scale = ui.get_neural_rendering_scale();
     cfg.ram_trim = ui.get_ram_trim();
 }
 

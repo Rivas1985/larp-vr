@@ -20,11 +20,11 @@ pub struct LauncherConfig {
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
     pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
     pub motion_controls: bool,  // Controller Aim
-    pub foveated_dlss_pct: i32, // 20..=100 (100 = Off)
-    pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Aggressive
-    pub dlss_nr_mode: i32,      // 0=Off, 1=Auto, 2=On
+    pub foveated_dlss_pct: i32, // 0 = Off (saved as 100), 20..=95 = box size %
+    pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Performance
+    pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
-    pub rt_mode: i32,           // 0=Off, 1=On
+    pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
     pub console_profile: i32,   // 0=Series X, 1=Series S
     pub perf_overlay: i32,      // 0=Off, 1=Small, 2=Full
     pub ipd_mm: f32,
@@ -35,7 +35,9 @@ pub struct LauncherConfig {
     pub flat_resolution: String,
     pub upscaler: i32,      // 0=default, 1=dlss, 2=fsr, 3=off
     pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
-    pub frame_rate: i32,    // 0=default, 1=30, 2=40, 3=60
+    pub frame_rate: i32,             // 0=default, 1=30, 2=40, 3=60
+    pub neural_rendering: i32,       // 0=default, 1=off, 2=on
+    pub neural_rendering_scale: i32, // 0=default, 1=100%, 2=75%, 3=50%, 4=25%
 
     // launcher_env.ini (passed as env vars to larp.exe)
     pub roomstep: bool,
@@ -56,7 +58,7 @@ impl Default for LauncherConfig {
             sharpness_pct: 40,
             skeletal_ik: 1,
             motion_controls: true,
-            foveated_dlss_pct: 100,
+            foveated_dlss_pct: 0,
             vrs_mode: 0,
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
@@ -70,6 +72,8 @@ impl Default for LauncherConfig {
             upscaler: 1,
             upscaler_mode: 4,
             frame_rate: 3,
+            neural_rendering: 0,
+            neural_rendering_scale: 0,
             roomstep: true,
             veh_tilt_pct: 35,
             ram_trim: 0,
@@ -229,6 +233,8 @@ const UPSCALER_MODES: [&str; 7] = [
     "ultra performance",
 ];
 const FRAME_RATES: [&str; 4] = ["default", "30", "40", "60"];
+const NEURAL_RENDERING: [&str; 3] = ["default", "off", "on"];
+const NEURAL_RENDERING_SCALES: [&str; 5] = ["default", "100%", "75%", "50%", "25%"];
 
 impl LauncherConfig {
     pub fn load() -> Self {
@@ -283,11 +289,16 @@ impl LauncherConfig {
             .clamp(0.0, 100.0) as i32;
         cfg.skeletal_ik = get_i32(&vr, "skeletal_ik", cfg.skeletal_ik).clamp(0, 2);
         cfg.motion_controls = get_i32(&vr, "motion_controls", 1) != 0;
-        cfg.foveated_dlss_pct = get_i32(&vr, "foveated_dlss_pct", cfg.foveated_dlss_pct).clamp(20, 100);
+        let raw_fov_pct = get_i32(&vr, "foveated_dlss_pct", 100);
+        cfg.foveated_dlss_pct = if raw_fov_pct >= 100 || raw_fov_pct < 20 {
+            0
+        } else {
+            raw_fov_pct.clamp(20, 95)
+        };
         cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
-        cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 2);
+        cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
-        cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 1);
+        cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
         cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 1);
         cfg.perf_overlay = get_i32(&vr, "perf_overlay", cfg.perf_overlay).clamp(0, 2);
         cfg.ipd_mm = get_f32(&vr, "ipd_mm", cfg.ipd_mm).clamp(50.0, 78.0);
@@ -315,6 +326,19 @@ impl LauncherConfig {
         if let Some(fr) = pic.get("frame_rate") {
             if let Some(idx) = FRAME_RATES.iter().position(|x| x.eq_ignore_ascii_case(fr)) {
                 cfg.frame_rate = idx as i32;
+            }
+        }
+        if let Some(nr) = pic.get("neural_rendering") {
+            if let Some(idx) = NEURAL_RENDERING.iter().position(|x| x.eq_ignore_ascii_case(nr)) {
+                cfg.neural_rendering = idx as i32;
+            }
+        }
+        if let Some(nrs) = pic.get("neural_rendering_scale") {
+            if let Some(idx) = NEURAL_RENDERING_SCALES
+                .iter()
+                .position(|x| x.eq_ignore_ascii_case(nrs))
+            {
+                cfg.neural_rendering_scale = idx as i32;
             }
         }
 
@@ -363,7 +387,14 @@ impl LauncherConfig {
                 ("sharpness", format!("{:.2}", self.sharpness_pct as f32 / 100.0)),
                 ("skeletal_ik", self.skeletal_ik.to_string()),
                 ("motion_controls", if self.motion_controls { "1" } else { "0" }.to_string()),
-                ("foveated_dlss_pct", self.foveated_dlss_pct.to_string()),
+                (
+                    "foveated_dlss_pct",
+                    if self.foveated_dlss_pct < 20 {
+                        "100".to_string()
+                    } else {
+                        self.foveated_dlss_pct.clamp(20, 95).to_string()
+                    },
+                ),
                 ("vrs_mode", self.vrs_mode.to_string()),
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
@@ -401,6 +432,17 @@ impl LauncherConfig {
             active_res.trim().to_string()
         };
 
+        let nr = NEURAL_RENDERING
+            .get(self.neural_rendering as usize)
+            .copied()
+            .unwrap_or("default")
+            .to_string();
+        let nr_scale = NEURAL_RENDERING_SCALES
+            .get(self.neural_rendering_scale as usize)
+            .copied()
+            .unwrap_or("default")
+            .to_string();
+
         update_ini_preserving(
             &find_settings_ini(),
             Some("picture"),
@@ -409,6 +451,8 @@ impl LauncherConfig {
                 ("upscaler", upscaler),
                 ("upscaler_mode", upscaler_mode),
                 ("frame_rate", frame_rate),
+                ("neural_rendering", nr),
+                ("neural_rendering_scale", nr_scale),
             ],
         )?;
 
