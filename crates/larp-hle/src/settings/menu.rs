@@ -501,8 +501,8 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::PerfOverlay => {
             use larp_gpu::overlay::perf::{Size, set_size};
             set_size(match idx {
-                1 => Size::Simple,
-                2 => Size::Full,
+                1 => Size::Small,
+                2 => Size::Medium,
                 _ => Size::Off,
             });
         }

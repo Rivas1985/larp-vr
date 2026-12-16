@@ -609,13 +609,66 @@ fn plan_with_fists(
         let fist_curl = fists[side].clamp(0.0, 1.0);
         // Hand local `up` axis in model space; right-hand rule curls fingers inward toward the
         // palm (`+up` for right hand -> `-right`, `-up` for left hand -> `+right`).
+        let up_axis = qrot(goal.rotation, [0.0, 1.0, 0.0]);
         let curl_axis = if fist_curl > 0.01 && !parents.is_empty() {
-            let up = qrot(goal.rotation, [0.0, 1.0, 0.0]);
             let sign = if side == 1 { 1.0f32 } else { -1.0f32 };
-            Some(scale(up, sign))
+            Some(scale(up_axis, sign))
         } else {
             None
         };
+        // Identify the thumb branch so only the 4 fingers curl into a fist (thumb stays natural).
+        // The thumb's digit root sits highest along the hand's `+up` axis among the digit roots.
+        let mut is_thumb = if curl_axis.is_some() { vec![false; parents.len()] } else { Vec::new() };
+        if curl_axis.is_some() {
+            let mut depth_map = vec![u8::MAX; parents.len()];
+            let mut has_child = vec![false; parents.len()];
+            if w < depth_map.len() {
+                depth_map[w] = 0;
+            }
+            for &(i, part) in &arm.members {
+                if part == 2 && i != w && i < depth_map.len() {
+                    if let Ok(pi) = usize::try_from(*parents.get(i).unwrap_or(&-1)) {
+                        if pi < depth_map.len() && depth_map[pi] != u8::MAX {
+                            depth_map[i] = depth_map[pi].saturating_add(1);
+                            has_child[pi] = true;
+                        }
+                    }
+                }
+            }
+            let d1_digits: Vec<usize> = arm
+                .members
+                .iter()
+                .filter_map(|&(i, part)| (part == 2 && i < depth_map.len() && depth_map[i] == 1 && has_child[i]).then_some(i))
+                .collect();
+            let root_depth = if d1_digits.len() >= 3 { 1 } else { 2 };
+            let thumb_root = arm
+                .members
+                .iter()
+                .filter_map(|&(i, part)| {
+                    if part != 2 || i >= depth_map.len() || depth_map[i] != root_depth || !has_child[i] {
+                        return None;
+                    }
+                    let idx = index(i)?;
+                    let p = position(poses[idx]);
+                    let world_p = add(new[2], qrot(turns[2], sub(p, old[2])));
+                    let score = dot(sub(world_p, new[2]), up_axis);
+                    Some((i, score))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i);
+            if let Some(tr) = thumb_root {
+                is_thumb[tr] = true;
+                for &(i, part) in &arm.members {
+                    if part == 2 && i < is_thumb.len() {
+                        if let Ok(pi) = usize::try_from(*parents.get(i).unwrap_or(&-1)) {
+                            if pi < is_thumb.len() && is_thumb[pi] {
+                                is_thumb[i] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Hierarchical finger state indexed by skeleton bone index (only allocated when curling).
         let mut finger_state: Vec<Option<(u8, V, V, Q)>> = if curl_axis.is_some() {
             vec![None; parents.len()]
@@ -645,7 +698,7 @@ fn plan_with_fists(
                 if part == 2 && i < finger_state.len() {
                     if i == w {
                         finger_state[i] = Some((0, pos, pos, [0.0, 0.0, 0.0, 1.0]));
-                    } else {
+                    } else if !is_thumb[i] {
                         let parent_idx = usize::try_from(*parents.get(i).unwrap_or(&-1)).ok();
                         if let Some((p_depth, p_base, p_curled, p_curl)) =
                             parent_idx.and_then(|pi| finger_state.get(pi).copied().flatten())

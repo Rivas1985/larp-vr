@@ -2890,7 +2890,7 @@ mod host {
         if vr.a {
             buttons |= A;
         }
-        if vr.b || larp_gpu::vr::swing_melee_active() {
+        if vr.b {
             buttons |= B;
         }
         // Right Thumbrest touch (or Index/WMR right touchpad touch) acts as the VR D-Pad & Menu modifier:
@@ -2949,10 +2949,17 @@ mod host {
             left_y = 0.0;
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
+        let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
         Some(PadState {
             buttons,
             left_trigger: if fist_mode { 0.0 } else { trig_dz(vr.left_trigger) },
-            right_trigger: if fist_mode { 0.0 } else { trig_dz(vr.right_trigger) },
+            right_trigger: if swing_punch {
+                1.0
+            } else if fist_mode {
+                0.0
+            } else {
+                trig_dz(vr.right_trigger)
+            },
             left_x,
             left_y,
             right_x,
