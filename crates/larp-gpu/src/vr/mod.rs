@@ -1173,7 +1173,9 @@ pub fn active_foveated_dlss_pct() -> u32 {
 pub fn set_foveated_dlss_pct(pct: u32) {
     let v = if pct >= 95 { 100 } else { pct.clamp(20, 90) };
     let prev = FOVEATED_DLSS_PCT.swap(v, Ordering::Relaxed);
-    if !active() {
+    // Must check `ENABLED.get()` (not `active()`), because `load_saved_settings()` calls
+    // `set_foveated_dlss_pct()` from inside `ENABLED.get_or_init(...)`!
+    if !ENABLED.get().copied().unwrap_or(false) {
         ACTIVE_FOVEATED_DLSS_PCT.store(v, Ordering::Relaxed);
     } else if prev != v {
         FOVEATED_DLSS_CHANGED_MS.store(elapsed_ms(), Ordering::Relaxed);
