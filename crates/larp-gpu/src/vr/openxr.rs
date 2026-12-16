@@ -1526,7 +1526,7 @@ impl OpenXrSession {
     /// Releases both eye swapchain images and submits the projection layer to OpenXR.
     /// `render_poses` are the head poses the stereo pair was warped from so OpenXR's
     /// native reprojection corrects only the residual rotation since rendering.
-    pub fn end_frame(&mut self, frame: &AcquiredFrame, render_poses: [XrPosef; 2]) -> Result<(), String> {
+    pub fn end_frame(&mut self, frame: &AcquiredFrame, render_poses: [XrPosef; 2], submit_fovs: [XrFovf; 2]) -> Result<(), String> {
         for e in 0..2 {
             let rel = XrSwapchainImageReleaseInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, next: ptr::null() };
             let r = unsafe { (self.fns.release_swapchain_image)(self.eyes[e].handle, &rel) };
@@ -1539,7 +1539,7 @@ impl OpenXrSession {
             ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
             next: ptr::null(),
             pose: render_poses[e],
-            fov: frame.views[e].fov,
+            fov: submit_fovs[e],
             subImage: XrSwapchainSubImage {
                 swapchain: self.eyes[e].handle,
                 imageRect: XrRect2Di {

@@ -1366,6 +1366,25 @@ impl FrameModes {
     }
 }
 
+/// Clamps an OpenXR eye FOV to the rendered game frustum (`tw`, `th`, plus a 2° margin for
+/// edge-fade / head roll) intersected with the headset's real FOV. Submitting this exact
+/// tightened FOV to both `vrstereo.hlsl` and `xrEndFrame` ensures 100% of swapchain pixels map
+/// 1:1 onto rendered pixels instead of shrinking the game into the center with black borders.
+fn tighten_fov(eye: openxr::XrFovf, tw: f32, th: f32) -> openxr::XrFovf {
+    let margin = 2.0_f32.to_radians();
+    let max_h = (tw.atan() + margin).min(1.45);
+    let max_v = (th.atan() + margin).min(1.45);
+    let left = eye.angleLeft.max(-max_h);
+    let right = eye.angleRight.min(max_h);
+    let up = eye.angleUp.min(max_v);
+    let down = eye.angleDown.max(-max_v);
+    if left < right - 0.1 && down < up - 0.1 {
+        openxr::XrFovf { angleLeft: left, angleRight: right, angleUp: up, angleDown: down }
+    } else {
+        eye
+    }
+}
+
 const AFW_MODE: u32 = 6;
 const AFW_FG_STEREO: u32 = 5;
 const HYBRID:u32=6;
@@ -3672,6 +3691,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let mut atw_render_q = head_q;
+        let mut submit_fovs = [frame.views[0].fov, frame.views[1].fov];
         let mut midpoint_q = None;
         let mut submitted_pair = None;
         if let Some((color, color_r, ui_tex, format, src_w, src_h, depth_snap, live_fov_rad, copy_val, pose_ms_l, pose_ms_r, stamped_l, stamped_r, dt_game_ms, asw_l, asw_r, asw_stale)) = src_snap {
@@ -3761,17 +3781,6 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
             }
 
-            let fl = frame.views[0].fov;
-            let fr = frame.views[1].fov;
-            let out_l = (-fl.angleLeft).tan().abs().max(0.1);
-            let in_l = fl.angleRight.tan().abs().max(0.1);
-            let top_l = fl.angleUp.tan().abs().max(0.1);
-            let bot_l = (-fl.angleDown).tan().abs().max(0.1);
-            let in_r = (-fr.angleLeft).tan().abs().max(0.1);
-            let out_r = fr.angleRight.tan().abs().max(0.1);
-            let top_r = fr.angleUp.tan().abs().max(0.1);
-            let bot_r = (-fr.angleDown).tan().abs().max(0.1);
-
             let aspect = src_w as f32 / src_h.max(1) as f32;
             let fallback_fov = {
                 let cf = cam_fov_deg();
@@ -3807,6 +3816,23 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let fixed_tw = FIXED_TW_X1000.load(Ordering::Relaxed) as f32 * 0.001;
             let fscale = fov_scale();
             let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
+
+            if head_on && !overlay_open && modes.display == 0 {
+                submit_fovs = [
+                    tighten_fov(frame.views[0].fov, tw, th),
+                    tighten_fov(frame.views[1].fov, tw, th),
+                ];
+            }
+            let fl = submit_fovs[0];
+            let fr = submit_fovs[1];
+            let out_l = (-fl.angleLeft).tan().abs().max(0.1);
+            let in_l = fl.angleRight.tan().abs().max(0.1);
+            let top_l = fl.angleUp.tan().abs().max(0.1);
+            let bot_l = (-fl.angleDown).tan().abs().max(0.1);
+            let in_r = (-fr.angleLeft).tan().abs().max(0.1);
+            let out_r = fr.angleRight.tan().abs().max(0.1);
+            let top_r = fr.angleUp.tan().abs().max(0.1);
+            let bot_r = (-fr.angleDown).tan().abs().max(0.1);
 
             let dx = frame.views[1].pose.position.x - frame.views[0].pose.position.x;
             let dy = frame.views[1].pose.position.y - frame.views[0].pose.position.y;
@@ -4298,7 +4324,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             render_poses[0].orientation = atw_render_q;
             render_poses[1].orientation = atw_render_q;
         }
-        if let Err(e) = xr.end_frame(&frame, render_poses) {
+        if let Err(e) = xr.end_frame(&frame, render_poses, submit_fovs) {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {
