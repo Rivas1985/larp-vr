@@ -22,6 +22,7 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 slint-build = "1.14"
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3
