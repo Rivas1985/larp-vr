@@ -69,7 +69,7 @@ Little endian, C layout, 280 bytes. Offsets in bytes.
 
 `flags` bits: 0 head orientation valid, 1 head position valid, 2 controllers
 active, 3 larp-vr third-person camera on, 4 in a vehicle, 5 larp-vr's own
-6DoF Motion Controls (skeletal IK) on, 6 F10 menu shown.
+Motion Controls (skeletal IK) on, 6 F10 menu shown.
 
 All poses are in larp-vr's OpenXR LOCAL reference space: metres, +X right,
 +Y up, -Z forward, located at `display_time`. The head pose is the middle of
@@ -79,7 +79,7 @@ that keeps its own calibration should watch for jumps.
 ## Working together with larp-vr's own features
 
 - A mod that moves the arms itself should ask the user to keep
-  **F10 → VR → 6DoF Motion Controls** off (flag bit 5 tells the mod if it is on),
+  **F10 → VR → Motion Controls** set to Off or External mod (flag bit 5 tells the mod if built-in IK is on),
   so the two do not fight over the same bones.
 - larp-vr still owns the picture, stereo, frame generation, the HUD plane and
   the controller-to-gamepad mapping. The export does not change any of them.
