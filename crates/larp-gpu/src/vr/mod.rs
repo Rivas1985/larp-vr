@@ -3882,7 +3882,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if HOLE_MIRROR.load(Ordering::Relaxed) {
                 flags |= F_HOLE_MIRROR;
             }
-            if CATMULL_ROM.load(Ordering::Relaxed) && (src_w < eye_w || src_h < eye_h) {
+            if CATMULL_ROM.load(Ordering::Relaxed) {
                 flags |= F_CATMULL_ROM;
             }
             if depth_snap.as_ref().is_none_or(|d| d.depth_inverted) {
