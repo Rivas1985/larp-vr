@@ -1,6 +1,6 @@
-# LarpCity VR 0.9.8 — Standalone PCVR Mod
+# Six VR 0.9.8 — Standalone PCVR Mod
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr) v0.9.5**, which runs on **[VODKA (`skuza-oss/vodka` v0.7.3)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and was inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr) v0.9.5**, which runs on **[VODKA (`skuza-oss/vodka` v0.7.3)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** / **[LC (`larp`)](https://github.com/LC/larp)** and was inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. This release builds on [Rivas1985’s v0.9.6 changes](https://github.com/Rivas1985/larp-vr/releases/tag/v0.9.6). See [VR setup and troubleshooting](VR-README.md).
 
@@ -32,9 +32,9 @@ See the [upgrade instructions and VR guide](VR-README.md) before updating from v
 - **Fix: the player crouched when you moved the controllers.** The motion "fist punch" pressed B on every fast hand movement, and B crouches on the default layout. The punch is removed; B now comes only from the controller's own B button.
 - **Controller Aim (LT)** is available independently of skeletal tracking.
 - **Fix: the first-person view slowly drifted a few degrees in yaw from the headset.** A thumb resting on a VR stick briefly counted as a stick turn, and the body's catch-up turn leaked into the view on those frames. Releasing LT also snapped the view to where the gun had turned. Stick turns now need a clear push (on at 30 %, off at 15 %), and the view stays where it was when you release LT.
-- **Fix: zoomed cutscenes, an oversized pause menu, and HUD/subtitles outside the headset's view.** larp-vr v0.9.5 runs the ultrawide "any resolution" patches for the VR resolutions, which re-lay the UI and cutscene framing for the headset's aspect and render a larger frame than the headset shows. In VR the resolution goes to the game as asked again, without those patches, as it did up to LarpCity VR 0.9.3 (and larp-vr v0.8.0). The full resolution is kept.
+- **Fix: zoomed cutscenes, an oversized pause menu, and HUD/subtitles outside the headset's view.** larp-vr v0.9.5 runs the ultrawide "any resolution" patches for the VR resolutions, which re-lay the UI and cutscene framing for the headset's aspect and render a larger frame than the headset shows. In VR the resolution goes to the game as asked again, without those patches, as it did up to LC VR 0.9.3 (and larp-vr v0.8.0). The full resolution is kept.
 - **HUD centring down to 30 %, default 40 %.** F10 → VR → VR HUD Scale now goes down to 30 % (it stopped at 50 %), pulling the HUD, subtitles and F9 overlay further into the headset's sweet spot. The default is now 40 % (was 68 %).
-- **FPS Lock (Refresh Divider)** (F10 → VR Adv, replaces FG Half-Refresh Lock). It locks the game's own frames to the headset's live refresh divided by 2 (default) or 3. The refresh is read from OpenXR at any rate: on a Quest 3, 72/80/90/96/100/120/144 Hz become 36/40/45/48/50/60/72 fps at 1/2, or 24/27/30/32/33/40/48 fps at 1/3. It works in every stereo mode, with or without the mod's frame generation, so it also suits ASW and external 3x frame generation such as OFXR Bridge. In True Stereo (Synced / AER) each game frame is one eye, as in LarpCity VR 0.9.3; the F9 overlay shows the game's frames in every mode. The game's own Frame-rate cap (max 60) still applies on top.
+- **FPS Lock (Refresh Divider)** (F10 → VR Adv, replaces FG Half-Refresh Lock). It locks the game's own frames to the headset's live refresh divided by 2 (default) or 3. The refresh is read from OpenXR at any rate: on a Quest 3, 72/80/90/96/100/120/144 Hz become 36/40/45/48/50/60/72 fps at 1/2, or 24/27/30/32/33/40/48 fps at 1/3. It works in every stereo mode, with or without the mod's frame generation, so it also suits ASW and external 3x frame generation such as OFXR Bridge. In True Stereo (Synced / AER) each game frame is one eye, as in LC VR 0.9.3; the F9 overlay shows the game's frames in every mode. The game's own Frame-rate cap (max 60) still applies on top.
 - **Menu & Cutscene Screen** (F10 → VR, default 55°). The title's menus and cutscenes show on a floating screen of a fixed height (30–60°) instead of one sized from the game's FOV. That sizing first showed menus at the 95° gameplay FOV, too close and too big. `Follow Game FOV` keeps the old behaviour.
 - **New: Aiming Eye** (F10 → VR, default `Right Eye`). In Depth 3D, first person, while you hold LT, one eye sees the game's own camera, so iron sights and red dots line up with the target, like aiming with your dominant eye. `Off` keeps both eyes symmetric. It has no effect in True Stereo (Synced / AER). *(Idea from VIVR.)*
 - **New: VR Hand Markers** (F10 → VR, default `Off`; turn it on there). A small sphere is drawn at each tracked controller, plus a 15 cm pointer along the right hand's aim. While your hands move, each headset refresh is re-warped, so turn it off if it costs FPS. *(Idea from VIVR's PS VR2 Sense markers.)*
@@ -46,7 +46,7 @@ See the [upgrade instructions and VR guide](VR-README.md) before updating from v
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
 2. Download and extract **`larp-vr-v0.9.8-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
-   - No separate LarpCity/VODKA install is required.
+   - No separate LC/VODKA install is required.
    - No manual DLSS DLL downloads are required — all DLSS / DLSS-FG / DLSS-RR / DLSS-NR files are pre-bundled.
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
    - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
@@ -114,17 +114,17 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 
 ## Credits
 - **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the standalone PCVR project (v0.9.5).
-- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
+- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[LC (`larp`)](https://github.com/LC/larp)** — Xbox Series → PC compatibility layer.
 - **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline; the aiming-eye and hand-marker ideas in 0.9.6. Thanks also to its forks: [zcoppola/vivr](https://github.com/zcoppola/vivr), [ytc44/vivr](https://github.com/ytc44/vivr), [shehbajdhillon/vivr](https://github.com/shehbajdhillon/vivr), [alxxqzz/vivr](https://github.com/alxxqzz/vivr), [Gaijin81/vivr](https://github.com/Gaijin81/vivr), [esp1esp1/vivr](https://github.com/esp1esp1/vivr), [mattymattmattmatt/VRVI](https://github.com/mattymattmattmatt/VRVI), [mtp-24/vivr](https://github.com/mtp-24/vivr), and [Joehoehoepi/vivr](https://github.com/Joehoehoepi/vivr).
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
 - **[kagian2 (`kagian2/larp-vr`)](https://github.com/kagian2/larp-vr)** — Halo-free epipolar disocclusion search, 2×2 nearest-depth filtering, and adaptive footprint supersampling for Depth 3D stereo warp.
-- Everyone who contributed pull requests, translations and bug reports to these projects, and the community behind LarpCity's many forks.
+- Everyone who contributed pull requests, translations and bug reports to these projects, and the community behind LC's many forks.
 
 ---
 
 ## Em português
 
-**LarpCity VR 0.9.8** inclui as alterações de Rivas1985 e usa AER + PureDark AFW + DLSS FG por padrão em novos perfis do larp-vr (que já usa o VODKA v0.7.3). Em relação ao original, ele:
+**LC VR 0.9.8** inclui as alterações de Rivas1985 e usa AER + PureDark AFW + DLSS FG por padrão em novos perfis do larp-vr (que já usa o VODKA v0.7.3). Em relação ao original, ele:
 
 - remove o soco por movimento, que fazia o personagem se abaixar;
 - faz a mira pelo controle funcionar só com LT, alinhada ao controle direito cerca de 0,1 s depois de apertar;
