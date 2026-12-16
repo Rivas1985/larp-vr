@@ -150,7 +150,8 @@ export component MainWindow inherits Window {
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
-    in-out property <int> resolution-idx: 5;
+    in-out property <int> vr-resolution-idx: 3;
+    in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
     in-out property <int> frame-rate: 3;
@@ -545,25 +546,40 @@ export component MainWindow inherits Window {
                         spacing: 14px;
 
                         SettingRow {
-                            title: "Output Resolution";
-                            subtitle: "Written to settings.ini. OpenXR swapchain auto-matches 1:1 (LARP_VR_MAX_EYE=auto).";
+                            title: "VR Output Resolution";
+                            subtitle: "Used when clicking Launch in VR. OpenXR swapchain auto-matches 1:1.";
                             ComboBox {
                                 width: 250px;
                                 model: [
                                     "Default",
-                                    "1920x1080 (1080p)",
-                                    "2560x1440 (1440p)",
                                     "2560x2368 (VR Performance)",
                                     "2880x2672 (VR Balanced)",
                                     "3072x2848 (VR High)",
                                     "3456x3200 (VR Ultra)",
-                                    "3840x2160 (4K)",
                                     "3840x3552 (VR Max)",
                                     "4480x4144 (VR SS 4.5K)",
                                     "5120x4736 (VR SS 5K)",
                                     "6016x5568 (VR Extreme 6K)"
                                 ];
-                                current-index <=> root.resolution-idx;
+                                current-index <=> root.vr-resolution-idx;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Flatscreen Output Resolution";
+                            subtitle: "Used when clicking Flatscreen (kept separate from your VR resolution).";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Default",
+                                    "1280x720 (720p)",
+                                    "1920x1080 (1080p)",
+                                    "2560x1440 (1440p)",
+                                    "3440x1440 (Ultrawide 1440p)",
+                                    "3840x2160 (4K)",
+                                    "5120x1440 (Super Ultrawide)"
+                                ];
+                                current-index <=> root.flat-resolution-idx;
                             }
                         }
 

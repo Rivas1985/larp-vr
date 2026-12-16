@@ -46,11 +46,16 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_veh_tilt_pct(cfg.veh_tilt_pct);
     ui.set_pose_export(cfg.pose_export);
 
-    let res_idx = config::RESOLUTIONS
+    let vr_res_idx = config::VR_RESOLUTIONS
         .iter()
-        .position(|r| r.eq_ignore_ascii_case(cfg.resolution.trim()))
-        .unwrap_or(5) as i32;
-    ui.set_resolution_idx(res_idx);
+        .position(|r| r.eq_ignore_ascii_case(cfg.vr_resolution.trim()))
+        .unwrap_or(3) as i32;
+    let flat_res_idx = config::FLAT_RESOLUTIONS
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case(cfg.flat_resolution.trim()))
+        .unwrap_or(3) as i32;
+    ui.set_vr_resolution_idx(vr_res_idx);
+    ui.set_flat_resolution_idx(flat_res_idx);
     ui.set_upscaler(cfg.upscaler);
     ui.set_upscaler_mode(cfg.upscaler_mode);
     ui.set_frame_rate(cfg.frame_rate);
@@ -77,10 +82,15 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
     cfg.pose_export = ui.get_pose_export();
 
-    cfg.resolution = config::RESOLUTIONS
-        .get(ui.get_resolution_idx() as usize)
+    cfg.vr_resolution = config::VR_RESOLUTIONS
+        .get(ui.get_vr_resolution_idx() as usize)
         .copied()
         .unwrap_or("3072x2848")
+        .to_string();
+    cfg.flat_resolution = config::FLAT_RESOLUTIONS
+        .get(ui.get_flat_resolution_idx() as usize)
+        .copied()
+        .unwrap_or("2560x1440")
         .to_string();
     cfg.upscaler = ui.get_upscaler();
     cfg.upscaler_mode = ui.get_upscaler_mode();

@@ -30,8 +30,9 @@ pub struct LauncherConfig {
     pub ipd_mm: f32,
     pub world_scale: f32,
 
-    // data/*/settings.ini
-    pub resolution: String,
+    // data/*/settings.ini & launcher_env.ini resolutions
+    pub vr_resolution: String,
+    pub flat_resolution: String,
     pub upscaler: i32,      // 0=default, 1=dlss, 2=fsr, 3=off
     pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
     pub frame_rate: i32,    // 0=default, 1=30, 2=40, 3=60
@@ -64,7 +65,8 @@ impl Default for LauncherConfig {
             perf_overlay: 1,
             ipd_mm: 63.0,
             world_scale: 1.0,
-            resolution: "3072x2848".to_string(),
+            vr_resolution: "3072x2848".to_string(),
+            flat_resolution: "2560x1440".to_string(),
             upscaler: 1,
             upscaler_mode: 4,
             frame_rate: 3,
@@ -194,19 +196,26 @@ fn update_ini_preserving(path: &Path, section_if_new: Option<&str>, updates: &[(
     fs::write(path, content).with_context(|| format!("write {}", path.display()))
 }
 
-pub const RESOLUTIONS: [&str; 12] = [
+pub const VR_RESOLUTIONS: [&str; 9] = [
     "default",
-    "1920x1080",
-    "2560x1440",
     "2560x2368",
     "2880x2672",
     "3072x2848",
     "3456x3200",
-    "3840x2160",
     "3840x3552",
     "4480x4144",
     "5120x4736",
     "6016x5568",
+];
+
+pub const FLAT_RESOLUTIONS: [&str; 7] = [
+    "default",
+    "1280x720",
+    "1920x1080",
+    "2560x1440",
+    "3440x1440",
+    "3840x2160",
+    "5120x1440",
 ];
 
 const UPSCALERS: [&str; 4] = ["default", "dlss", "fsr", "off"];
@@ -287,8 +296,10 @@ impl LauncherConfig {
         // data/*/settings.ini
         let pic = parse_ini_map(&find_settings_ini());
         if let Some(res) = pic.get("resolution") {
-            if !res.is_empty() && !res.eq_ignore_ascii_case("default") {
-                cfg.resolution = res.clone();
+            if VR_RESOLUTIONS.iter().any(|r| r.eq_ignore_ascii_case(res)) {
+                cfg.vr_resolution = res.clone();
+            } else if FLAT_RESOLUTIONS.iter().any(|r| r.eq_ignore_ascii_case(res)) {
+                cfg.flat_resolution = res.clone();
             }
         }
         if let Some(u) = pic.get("upscaler") {
@@ -309,6 +320,16 @@ impl LauncherConfig {
 
         // launcher_env.ini
         let env = parse_ini_map(&app_dir.join("launcher_env.ini"));
+        if let Some(v) = env.get("vr_resolution")
+            && !v.trim().is_empty()
+        {
+            cfg.vr_resolution = v.clone();
+        }
+        if let Some(v) = env.get("flat_resolution")
+            && !v.trim().is_empty()
+        {
+            cfg.flat_resolution = v.clone();
+        }
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 35).clamp(0, 100);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
@@ -318,6 +339,10 @@ impl LauncherConfig {
     }
 
     pub fn save(&self) -> Result<()> {
+        self.save_for_mode(true)
+    }
+
+    pub fn save_for_mode(&self, vr_mode: bool) -> Result<()> {
         let app_dir = local_app_data_larp();
         fs::create_dir_all(&app_dir)?;
 
@@ -365,10 +390,15 @@ impl LauncherConfig {
             .copied()
             .unwrap_or("60")
             .to_string();
-        let res = if self.resolution.trim().is_empty() {
+        let active_res = if vr_mode {
+            &self.vr_resolution
+        } else {
+            &self.flat_resolution
+        };
+        let res = if active_res.trim().is_empty() {
             "default".to_string()
         } else {
-            self.resolution.trim().to_string()
+            active_res.trim().to_string()
         };
 
         update_ini_preserving(
@@ -386,6 +416,8 @@ impl LauncherConfig {
             &app_dir.join("launcher_env.ini"),
             None,
             &[
+                ("vr_resolution", self.vr_resolution.trim().to_string()),
+                ("flat_resolution", self.flat_resolution.trim().to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),

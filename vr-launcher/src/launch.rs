@@ -21,7 +21,8 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         );
     }
 
-    cfg.save().context("Failed to save settings before launch")?;
+    cfg.save_for_mode(vr_mode)
+        .context("Failed to save settings before launch")?;
 
     let mut cmd = Command::new(&larp_exe);
     cmd.current_dir(&cfg.install_dir)
