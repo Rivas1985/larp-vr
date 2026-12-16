@@ -2976,7 +2976,7 @@ mod host {
             left_trigger: trig_dz(vr.left_trigger),
             right_trigger: if pointed.takes_right {
                 0.0
-            } else if swing_punch {
+            } else if swing_punch && !crate::native_actions::vr_melee_bound() {
                 1.0
             } else if fist_mode {
                 0.0
