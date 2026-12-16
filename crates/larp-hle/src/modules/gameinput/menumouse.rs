@@ -55,6 +55,10 @@ pub struct DragStep {
     pub dy_px: i32,
 }
 
+/// Last known client dimensions for VR pointer pixel drag scaling.
+static CLIENT_W: AtomicI32 = AtomicI32::new(1920);
+static CLIENT_H: AtomicI32 = AtomicI32::new(1080);
+
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -264,8 +268,22 @@ impl Ui {
 fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain query on a window of this process.
-    (unsafe { wm::GetClientRect(hwnd, &mut rect) } != 0 && rect.right > 0 && rect.bottom > 0)
-        .then_some((rect.right, rect.bottom))
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } != 0 && rect.right > 0 && rect.bottom > 0 {
+        CLIENT_W.store(rect.right, Ordering::Relaxed);
+        CLIENT_H.store(rect.bottom, Ordering::Relaxed);
+        Some((rect.right, rect.bottom))
+    } else {
+        None
+    }
+}
+
+fn place_cursor(norm: [f32; 2]) {
+    let moved = cursor_norm() != norm;
+    CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
+    CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
+    if moved {
+        HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
@@ -299,14 +317,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
-    let place = |norm: [f32; 2]| {
-        let moved = cursor_norm() != norm;
-        CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
-        CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
-        if moved {
-            HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
-        }
-    };
+    let place = place_cursor;
     let map = mode == UiMode::Map;
     match message {
         wm::WM_MOUSEMOVE => {
@@ -396,6 +407,156 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         _ => return false,
     }
     true
+}
+
+/// VR pointer thresholds (adapted from BVRMods/vodka-vr):
+const VR_DRAG_START: f32 = 0.012;
+const VR_MOVE_START: f32 = 0.004;
+const VR_PRESS: f32 = 0.6;
+const VR_RELEASE: f32 = 0.35;
+const VR_ZOOM_RATE: f32 = 480.0;
+
+#[derive(Debug, Default)]
+struct VrPointer {
+    down: bool,
+    origin: [f32; 2],
+    last: [f32; 2],
+    dragged: bool,
+    placed: Option<[f32; 2]>,
+    pulse_until: Option<Instant>,
+    zoom_rest: f32,
+    polled: Option<Instant>,
+}
+
+static VR: Mutex<VrPointer> = Mutex::new(VrPointer {
+    down: false,
+    origin: [0.0; 2],
+    last: [0.0; 2],
+    dragged: false,
+    placed: None,
+    pulse_until: None,
+    zoom_rest: 0.0,
+    polled: None,
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct VrPointed {
+    pub buttons: u32,
+    pub takes_right: bool,
+}
+
+/// Drives the in-game map cursor from the right VR controller's laser pointer:
+/// trigger tap sets a waypoint (`A`), trigger hold + move pans the map 1:1,
+/// and right stick Y zooms about the cursor.
+pub(crate) fn vr_pointer(hit: Option<[f32; 2]>, trigger: f32, stick_y: f32) -> VrPointed {
+    let mode = crate::mouselook::ui_mode();
+    let mut vr = lock(&VR);
+    vr_step(
+        &mut vr,
+        mode,
+        hit,
+        trigger,
+        stick_y,
+        Instant::now(),
+        crate::mouselook::map_zoom_hooked(),
+    )
+}
+
+fn vr_step(
+    vr: &mut VrPointer,
+    mode: UiMode,
+    hit: Option<[f32; 2]>,
+    trigger: f32,
+    stick_y: f32,
+    now: Instant,
+    zoom_hooked: bool,
+) -> VrPointed {
+    let dt = vr
+        .polled
+        .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+    vr.polled = Some(now);
+    if mode != UiMode::Map {
+        *vr = VrPointer {
+            polled: Some(now),
+            ..Default::default()
+        };
+        return VrPointed::default();
+    }
+    let far = |a: [f32; 2], b: [f32; 2], d: f32| (a[0] - b[0]).hypot(a[1] - b[1]) > d;
+    if let Some(at) = hit
+        && (vr.down || vr.placed.is_none_or(|p| far(p, at, VR_MOVE_START)) || map_cursor_active())
+    {
+        place_cursor(at);
+        vr.placed = Some(at);
+        set_map_cursor_active(true);
+    }
+    let pressed = trigger > if vr.down { VR_RELEASE } else { VR_PRESS };
+    match (pressed, vr.down, hit) {
+        (true, false, Some(at)) => {
+            vr.down = true;
+            vr.dragged = false;
+            vr.origin = at;
+            vr.last = at;
+        }
+        (true, true, Some(at)) => {
+            if !vr.dragged && far(at, vr.origin, VR_DRAG_START) {
+                vr.dragged = true;
+            }
+            if vr.dragged && at != vr.last {
+                let (w, h) = (
+                    CLIENT_W.load(Ordering::Relaxed),
+                    CLIENT_H.load(Ordering::Relaxed),
+                );
+                let px = |a: f32, b: f32, size: i32| ((a - b) * size as f32).round() as i32;
+                let (dx, dy) = (px(at[0], vr.last[0], w), px(at[1], vr.last[1], h));
+                let mut drag = lock(&DRAG);
+                match drag.as_mut() {
+                    Some(s) => {
+                        s.cur_norm = at;
+                        s.dx_px = s.dx_px.saturating_add(dx);
+                        s.dy_px = s.dy_px.saturating_add(dy);
+                    }
+                    None => {
+                        *drag = Some(DragStep {
+                            prev_norm: vr.last,
+                            cur_norm: at,
+                            dx_px: dx,
+                            dy_px: dy,
+                        })
+                    }
+                }
+                vr.last = at;
+            }
+        }
+        (false, true, _) => {
+            if !vr.dragged {
+                vr.pulse_until = Some(now + PULSE);
+            }
+            vr.down = false;
+            vr.dragged = false;
+        }
+        _ => {}
+    }
+    let ours = hit.is_some() || vr.down;
+    if ours && zoom_hooked && stick_y.abs() > 0.3 {
+        vr.zoom_rest += stick_y * VR_ZOOM_RATE * dt;
+        let whole = vr.zoom_rest.trunc();
+        if whole != 0.0 {
+            vr.zoom_rest -= whole;
+            ZOOM_WHEEL.fetch_add(whole as i32, Ordering::Relaxed);
+            set_map_cursor_active(true);
+        }
+    } else {
+        vr.zoom_rest = 0.0;
+    }
+    let pulsing = vr.pulse_until.is_some_and(|t| now < t);
+    if !pulsing {
+        vr.pulse_until = None;
+    }
+    VrPointed {
+        buttons: if pulsing { A } else { 0 },
+        takes_right: ours,
+    }
 }
 
 /// The pad the mouse makes on the menus now; `buttons` the mouse buttons

@@ -2965,10 +2965,18 @@ mod host {
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
         let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
+        let pointed = menumouse::vr_pointer(
+            larp_gpu::vr::map_pointer_uv(),
+            trig_dz(vr.right_trigger),
+            right_y,
+        );
+        buttons |= pointed.buttons;
         Some(PadState {
             buttons,
             left_trigger: trig_dz(vr.left_trigger),
-            right_trigger: if swing_punch {
+            right_trigger: if pointed.takes_right {
+                0.0
+            } else if swing_punch {
                 1.0
             } else if fist_mode {
                 0.0
@@ -2978,7 +2986,7 @@ mod host {
             left_x,
             left_y,
             right_x,
-            right_y,
+            right_y: if pointed.takes_right { 0.0 } else { right_y },
         })
     }
 

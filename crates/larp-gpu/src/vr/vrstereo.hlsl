@@ -535,6 +535,35 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
     if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
+        // In immersive VR (not floating menu screens), fill out-of-FOV peripheral edges
+        // during fast head turns with a soft, dimmed ambient sample from the nearest edge
+        // instead of harsh black borders (zero extra VRAM or GPU passes).
+        if ((flags & F_FLAT) == 0u)
+        {
+            float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
+            float2 uv = float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th));
+            float2 over = max(abs(t) - float2(eff_tw, eff_th), 0.0);
+            float over_ang = length(over / (1.0 + ct * ct));
+            float atten = exp(-over_ang * 4.5) * 0.45;
+            if (atten > 0.01)
+            {
+                int se = ((flags & F_AER) != 0u) ? e : 0;
+                float2 px_uv = uv * float2((float)src_w, (float)src_h);
+                float3 amb = (
+                    frame_at_eye(se, px_uv).rgb +
+                    frame_at_eye(se, px_uv + float2(-12.0, -12.0)).rgb +
+                    frame_at_eye(se, px_uv + float2( 12.0, -12.0)).rgb +
+                    frame_at_eye(se, px_uv + float2(-12.0,  12.0)).rgb +
+                    frame_at_eye(se, px_uv + float2( 12.0,  12.0)).rgb
+                ) * 0.2;
+                if ((flags & F_HDR) != 0u)
+                    amb = hdr_to_sdr(amb);
+                if (gamma_lift > 1.001)
+                    amb = pow(max(amb, 0.0), 1.0 / gamma_lift);
+                write_eye(e, op, float4(amb * atten, 1.0));
+                return;
+            }
+        }
         write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
         return;
     }

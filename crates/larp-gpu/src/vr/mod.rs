@@ -232,6 +232,9 @@ static VIEW_DECOUPLE_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
 /// Yaw difference `wrap_pi(head_yaw - aim_yaw)` (microradians) published by `vrcam.rs`
 /// while decoupled so `gameinput.rs` keeps left-stick movement head-oriented.
 static MOVE_YAW_OFFSET_URAD: AtomicI32 = AtomicI32::new(0);
+/// Normalized `[u, v]` (0..=1 from top-left) where the right VR controller points
+/// on the floating menu/map screen, plus timestamp for staleness checks.
+static MAP_POINTER_UV: Mutex<Option<([f32; 2], std::time::Instant)>> = Mutex::new(None);
 /// Projected `(tx, ty)` tangent coordinates (`* 1e6`) of the title's real weapon aim ray inside the
 /// decoupled head view, rendered as a 3D holographic aiming reticle in `vrstereo.hlsl`.
 static AIM_RETICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -497,6 +500,16 @@ pub fn set_move_yaw_offset(rad: f32) {
 
 pub fn move_yaw_offset() -> f32 {
     MOVE_YAW_OFFSET_URAD.load(Ordering::Relaxed) as f32 * 1e-6
+}
+
+/// Where the right VR controller currently points on the floating menu/map screen
+/// (`[u, v]` in `0..=1` from top-left), if valid within the last 100 ms.
+pub fn map_pointer_uv() -> Option<[f32; 2]> {
+    MAP_POINTER_UV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|(_, at)| at.elapsed() < std::time::Duration::from_millis(100))
+        .map(|(uv, _)| uv)
 }
 
 pub fn menu_screen_deg() -> u32 {
@@ -3966,7 +3979,44 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let attached = larp_arms() && !third_person_active() && cs.active
                 && attachment_axis().is_some();
             flags |= marker_flags(show,sampled,attached);
-            let (reticle_tx,reticle_ty) = if flags & F_RETICLE != 0 {
+            // VR Map / Menu pointer: when the floating menu/map screen is active (`!head_on`),
+            // intersect the right controller's aim ray with the floating screen plane (`z = -2 m`)
+            // to drive `menumouse::vr_pointer` and draw a stereo cursor dot on the screen.
+            let mut map_hit_tangent: Option<(f32, f32)> = None;
+            if !head_on && !overlay_open && cs.active && cs.right_aim_valid && tw > 1e-3 && th > 1e-3 {
+                let a = frame.views[0].pose.position;
+                let b = frame.views[1].pose.position;
+                let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
+                let inv = q_conj(q_norm(atw_render_q));
+                let org = if cs.right_pos_valid && frame.position_valid {
+                    q_rotate(inv, [cs.right_pos.x - mid[0], cs.right_pos.y - mid[1], cs.right_pos.z - mid[2]])
+                } else {
+                    [0.2, -0.25, -0.3]
+                };
+                let dir = q_rotate(inv, q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -1.0]));
+                const SCREEN_Z: f32 = -2.0;
+                if dir[2] < -0.05 {
+                    let t = (SCREEN_Z - org[2]) / dir[2];
+                    if t > 0.05 && t < 10.0 {
+                        let tx = (org[0] + t * dir[0]) / (-SCREEN_Z);
+                        let ty = (org[1] + t * dir[1]) / (-SCREEN_Z);
+                        let u = 0.5 + tx / (2.0 * tw);
+                        let v = 0.5 - ty / (2.0 * th);
+                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                            *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(([u, v], std::time::Instant::now()));
+                            map_hit_tangent = Some((tx, ty));
+                        }
+                    }
+                }
+            }
+            if map_hit_tangent.is_none() {
+                *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let (reticle_tx,reticle_ty) = if let Some((tx, ty)) = map_hit_tangent {
+                flags |= F_RETICLE;
+                (tx, ty)
+            } else if flags & F_RETICLE != 0 {
                 (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
                  AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
             } else { (0.,0.) };

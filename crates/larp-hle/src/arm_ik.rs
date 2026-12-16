@@ -821,6 +821,85 @@ fn plan_with_fists(
         }
         wrists[side] = Some(wrist);
     }
+    // Carry loose wrist-worn accessories (watches, straps, bracelets) that hang from
+    // non-arm bones near either posed wrist (within 10 cm) along with that wrist.
+    if !parents.is_empty() && wrists.iter().any(Option::is_some) {
+        let mut arm_ancestor = vec![false; parents.len()];
+        for arm in rig {
+            let mut cur = arm.joints[0];
+            for _ in 0..64 {
+                if cur >= arm_ancestor.len() || arm_ancestor[cur] {
+                    break;
+                }
+                arm_ancestor[cur] = true;
+                let p = parents[cur];
+                if p < 0 || p as usize == cur {
+                    break;
+                }
+                cur = p as usize;
+            }
+        }
+        let mut worn_side: Vec<Option<usize>> = vec![None; parents.len()];
+        // Two passes handle child bones whose index precedes or follows their parent.
+        for _ in 0..2 {
+            for i in 0..parents.len() {
+                if arm_ancestor[i] || worn_side[i].is_some() {
+                    continue;
+                }
+                let Some(idx) = index(i) else { continue };
+                if seen[idx] {
+                    continue;
+                }
+                let bone = poses[idx];
+                if !valid(bone) {
+                    continue;
+                }
+                let inherited = usize::try_from(parents[i])
+                    .ok()
+                    .and_then(|pi| worn_side.get(pi).copied().flatten());
+                let chosen = inherited.or_else(|| {
+                    let p = position(bone);
+                    let mut best: Option<(usize, f32)> = None;
+                    for (side, w) in wrists.iter().enumerate() {
+                        if let Some(w) = w {
+                            let d = length(sub(p, w.from));
+                            if d <= 0.10 && best.is_none_or(|(_, bd)| d < bd) {
+                                best = Some((side, d));
+                            }
+                        }
+                    }
+                    best.map(|(s, _)| s)
+                });
+                if let Some(side) = chosen {
+                    worn_side[i] = Some(side);
+                }
+            }
+        }
+        for (i, side) in worn_side.into_iter().enumerate() {
+            let Some(side) = side else { continue };
+            let Some(w) = wrists[side].as_mut() else { continue };
+            let Some(idx) = index(i) else { continue };
+            if seen[idx] {
+                continue;
+            }
+            let mut bone = poses[idx];
+            if !valid(bone) {
+                continue;
+            }
+            let p = position(bone);
+            let rot = qnorm(qmul(w.delta, orientation(bone)));
+            let pos = add(w.to, qrot(w.delta, sub(p, w.from)));
+            bone[..4].copy_from_slice(&rot);
+            bone[4..7].copy_from_slice(&pos);
+            if valid(bone) {
+                seen[idx] = true;
+                if i < 4096 {
+                    w.bones[i / 64] |= 1u64 << (i % 64);
+                }
+                changes.push((idx, bone));
+            }
+        }
+    }
     (!changes.is_empty()).then_some(changes)
 }
 
