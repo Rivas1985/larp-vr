@@ -62,6 +62,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_neural_rendering(cfg.neural_rendering);
     ui.set_neural_rendering_scale(cfg.neural_rendering_scale);
     ui.set_defer_lists(cfg.defer_lists);
+    ui.set_mip_bias(cfg.mip_bias);
     ui.set_ram_trim(cfg.ram_trim);
 }
 
@@ -101,6 +102,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.neural_rendering = ui.get_neural_rendering();
     cfg.neural_rendering_scale = ui.get_neural_rendering_scale();
     cfg.defer_lists = ui.get_defer_lists();
+    cfg.mip_bias = ui.get_mip_bias();
     cfg.ram_trim = ui.get_ram_trim();
 }
 

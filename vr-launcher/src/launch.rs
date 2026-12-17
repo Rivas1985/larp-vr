@@ -73,6 +73,16 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     };
     cmd.env("LARP_DEFER_LISTS", defer_lists);
 
+    let mip_bias = match cfg.mip_bias {
+        1 => "auto",
+        2 => "-1.0",
+        3 => "-1.5",
+        4 => "-2.0",
+        5 => "off",
+        _ => "auto-soft",
+    };
+    cmd.env("LARP_MIP_BIAS", mip_bias);
+
     let ram_trim = match cfg.ram_trim {
         1 => "1",
         2 => "0",

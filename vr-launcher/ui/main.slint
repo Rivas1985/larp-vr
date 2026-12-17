@@ -162,6 +162,7 @@ export component MainWindow inherits Window {
     in-out property <int> neural-rendering: 0;
     in-out property <int> neural-rendering-scale: 0;
     in-out property <int> defer-lists: 0;
+    in-out property <int> mip-bias: 0;
     in-out property <int> ram-trim: 0;
 
     // Callbacks
@@ -717,6 +718,23 @@ export component MainWindow inherits Window {
                                 width: 250px;
                                 model: ["Off", "Small Pill", "Full"];
                                 current-index <=> root.perf-overlay;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Texture Sharpness / MIP Bias (LARP_MIP_BIAS)";
+                            subtitle: "Auto uses NVIDIA's sharper DLSS formula (1 mip sharper on distant roads/signs).";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Auto-Soft (VR Default)",
+                                    "Auto (Sharper — DLSS Spec)",
+                                    "Manual -1.0",
+                                    "Manual -1.5",
+                                    "Manual -2.0 (Very Sharp)",
+                                    "Off (Game Default)"
+                                ];
+                                current-index <=> root.mip-bias;
                             }
                         }
 
