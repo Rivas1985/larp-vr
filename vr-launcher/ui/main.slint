@@ -154,6 +154,7 @@ export component MainWindow inherits Window {
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
+    in-out property <int> graphics-preset: 0;
     in-out property <int> vr-resolution-idx: 6;
     in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
@@ -581,6 +582,19 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         padding: 16px;
                         spacing: 14px;
+
+                        SettingRow {
+                            title: "Graphics Preset";
+                            subtitle: "PS5 Pro (VR-Tuned) boosts textures, water, hair & shadows while skipping heavy RR, ultra BVH, RT shadows & tree tessellation.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Default (Console / Custom)",
+                                    "PS5 Pro (VR-Tuned)"
+                                ];
+                                current-index <=> root.graphics-preset;
+                            }
+                        }
 
                         SettingRow {
                             title: "VR Output Resolution";

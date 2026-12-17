@@ -90,6 +90,10 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     };
     cmd.env("LARP_RAM_TRIM", ram_trim);
 
+    if cfg.graphics_preset == 1 {
+        cmd.env("LARP_ANISOTROPY", "16");
+    }
+
     cmd.spawn()
         .with_context(|| format!("Failed to start {}", larp_exe.display()))?;
     Ok(())

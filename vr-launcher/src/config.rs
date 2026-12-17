@@ -40,6 +40,7 @@ pub struct LauncherConfig {
     pub neural_rendering_scale: i32, // 0=default, 1=100%, 2=75%, 3=50%, 4=25%
 
     // launcher_env.ini (passed as env vars to larp.exe)
+    pub graphics_preset: i32, // 0=Default (Console / Custom), 1=PS5 Pro (VR-Tuned)
     pub roomstep: bool,
     pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
     pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
@@ -76,6 +77,7 @@ impl Default for LauncherConfig {
             frame_rate: 3,
             neural_rendering: 0,
             neural_rendering_scale: 0,
+            graphics_preset: 0,
             roomstep: true,
             veh_tilt_pct: 35,
             defer_lists: 0,
@@ -245,6 +247,59 @@ const FRAME_RATES: [&str; 4] = ["default", "30", "40", "60"];
 const NEURAL_RENDERING: [&str; 3] = ["default", "off", "on"];
 const NEURAL_RENDERING_SCALES: [&str; 5] = ["default", "100%", "75%", "50%", "25%"];
 
+/// VR-tuned adaptation of the PS5 Pro quality preset (from larp-more-better).
+/// Keeps crisp textures, surface detail, water, hair, and shadows while skipping
+/// heavy dual-eye VR GPU killers (Ray Reconstruction, ultra BVH, RT dynamic/LOD
+/// shadows, unclamped full-res volumetrics, and tree tessellation) and turning
+/// motion blur off for VR comfort.
+const PS5_PRO_VR_PRESET: &[(&str, &str)] = &[
+    // Comfort & stability
+    ("motion_blur", "off"),
+    ("async_compute_enabled", "off"),
+    ("tree_tessellation_enabled", "off"),
+    // Textures & streaming (high VR clarity, negligible GPU cost)
+    ("texture_quality", "high"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("weapon_max_texture_quality", "high"),
+    ("decoration_resolution_shift", "0"),
+    ("texture_streaming_quality", "medium"),
+    ("timecycle_quality", "medium"),
+    // World & surface detail
+    ("lighting_quality", "high"),
+    ("particle_quality", "high"),
+    ("subsurface_scatter_quality", "high"),
+    ("tessellation", "high"),
+    ("decal_quality", "high"),
+    ("deepsurface_quality", "high"),
+    ("pom_quality", "high"),
+    ("damage_models_enabled", "on"),
+    ("fur_display_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("map_msaa", "on"),
+    // Water
+    ("water_quality", "high"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    // Volumetrics & shadows (kept VR-friendly; heavy RT/BVH/unclamped volumetrics left untouched)
+    ("volumetrics_quality", "medium"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("rt_directional_shadows", "low"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("directional_screen_space_shadow_quality", "2"),
+];
+
 impl LauncherConfig {
     pub fn load() -> Self {
         let mut cfg = Self::default();
@@ -363,6 +418,7 @@ impl LauncherConfig {
         {
             cfg.flat_resolution = v.clone();
         }
+        cfg.graphics_preset = get_i32(&env, "graphics_preset", 0).clamp(0, 1);
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 35).clamp(0, 100);
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
@@ -454,25 +510,41 @@ impl LauncherConfig {
             .unwrap_or("default")
             .to_string();
 
-        update_ini_preserving(
-            &find_settings_ini(),
-            Some("picture"),
-            &[
-                ("resolution", res),
-                ("upscaler", upscaler),
-                ("upscaler_mode", upscaler_mode),
-                ("frame_rate", frame_rate),
-                ("neural_rendering", nr),
-                ("neural_rendering_scale", nr_scale),
-            ],
-        )?;
+        let env_path = app_dir.join("launcher_env.ini");
+        let prev_preset = parse_ini_map(&env_path)
+            .get("graphics_preset")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+
+        let mut pic_updates: Vec<(&str, String)> = vec![
+            ("resolution", res),
+            ("upscaler", upscaler),
+            ("upscaler_mode", upscaler_mode),
+            ("frame_rate", frame_rate),
+            ("neural_rendering", nr),
+            ("neural_rendering_scale", nr_scale),
+        ];
+        if self.graphics_preset == 1 {
+            for &(k, v) in PS5_PRO_VR_PRESET {
+                pic_updates.push((k, v.to_string()));
+            }
+        } else if prev_preset == 1 {
+            // Switching back from PS5 Pro (VR-Tuned) to Default restores its keys cleanly
+            // without touching manual edits when staying on Default.
+            for &(k, _) in PS5_PRO_VR_PRESET {
+                pic_updates.push((k, "default".to_string()));
+            }
+        }
+
+        update_ini_preserving(&find_settings_ini(), Some("picture"), &pic_updates)?;
 
         update_ini_preserving(
-            &app_dir.join("launcher_env.ini"),
+            &env_path,
             None,
             &[
                 ("vr_resolution", self.vr_resolution.trim().to_string()),
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
+                ("graphics_preset", self.graphics_preset.to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
                 ("defer_lists", self.defer_lists.to_string()),
