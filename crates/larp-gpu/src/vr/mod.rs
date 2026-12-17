@@ -228,6 +228,8 @@ pub fn set_gamepad_right_stick_active(active: bool) {
 
 /// Camera-local 6DoF head offset in tenths of a millimetre (`1e-4 m`) consumed by `larp-hle::vrcam`.
 static SIX_DOF_OFFSET_01MM: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+/// Virtual left-stick `(x, y)` in `1e-4` units emitted by true roomscale follow-step walking.
+static ROOM_STEP_STICK_1E4: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 /// Closed-loop decoupled gun-aim state: while `GUN_AIM_DECOUPLED` is true, `vrcam` locks the drawn
 /// camera to its anchor orientation rotated only by the user's real head `(yaw, pitch)` delta,
 /// so right-hand gun aiming NEVER moves the head camera!
@@ -1598,6 +1600,69 @@ pub fn hud_scale() -> f32 {
 pub fn set_hud_scale(s: f32) {
     HUD_SCALE_X100.store((s.clamp(0.30, 1.00) * 100.0).round() as u32, Ordering::Relaxed);
 }
+/// `LARP_VR_ROOMSTEP=0` disables true roomscale follow-step locomotion (on by default).
+fn roomstep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_VR_ROOMSTEP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Virtual left-stick `(right, forward)` from physical roomscale stepping (read by `gameinput.rs`).
+pub fn room_step_stick() -> (f32, f32) {
+    if !head_tracking_live() || !six_dof() || in_vehicle() {
+        return (0.0, 0.0);
+    }
+    (
+        ROOM_STEP_STICK_1E4[0].load(Ordering::Relaxed) as f32 * 1e-4,
+        ROOM_STEP_STICK_1E4[1].load(Ordering::Relaxed) as f32 * 1e-4,
+    )
+}
+
+/// Smoothly pulls horizontal `ref_pos` (`x, z`) toward `hold_pos` (leaving vertical `y` anchored
+/// for 1:1 crouching) and returns the matching head-yaw-local virtual left-stick `(right, forward)`.
+/// When the player stops walking, `ref_pos` catches up and the stick decays back to `(0, 0)`.
+fn advance_room_step(rp: &mut [f32; 3], hold_pos: [f32; 3], head_q: XrQuaternionf, dt_s: f32) -> (f32, f32) {
+    let dx = hold_pos[0] - rp[0];
+    let dz = hold_pos[2] - rp[2];
+    if !dx.is_finite() || !dz.is_finite() {
+        return (0.0, 0.0);
+    }
+    let dist = (dx * dx + dz * dz).sqrt();
+    const DEAD_M: f32 = 0.12; // 12 cm lean/sway deadzone
+    if dist <= DEAD_M + 1e-4 {
+        return (0.0, 0.0);
+    }
+    if dist >= 2.5 {
+        // Tracking jump/teleport: re-anchor without walking.
+        rp[0] = hold_pos[0];
+        rp[2] = hold_pos[2];
+        return (0.0, 0.0);
+    }
+    let excess = dist - DEAD_M;
+    let pull_rate = (excess / 0.25).clamp(0.15, 1.0);
+    let step_m = (pull_rate * 1.4 * dt_s).min(excess);
+    let nx = dx / dist;
+    let nz = dz / dist;
+    rp[0] += nx * step_m;
+    rp[2] += nz * step_m;
+
+    let fwd_h = q_rotate(head_q, [0.0, 0.0, -1.0]);
+    let fl = (fwd_h[0] * fwd_h[0] + fwd_h[2] * fwd_h[2]).sqrt();
+    if fl <= 1e-4 {
+        return (0.0, 0.0);
+    }
+    let fx = fwd_h[0] / fl;
+    let fz = fwd_h[2] / fl;
+    let rx_dir = -fz;
+    let rz_dir = fx;
+    (
+        ((nx * rx_dir + nz * rz_dir) * pull_rate).clamp(-1.0, 1.0),
+        ((nx * fx + nz * fz) * pull_rate).clamp(-1.0, 1.0),
+    )
+}
+
 pub fn six_dof_offset() -> [f32; 3] {
     if !head_tracking_live() || !six_dof() {
         return [0.0; 3];
@@ -3403,9 +3468,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 HEAD_DYAW_URAD.fetch_add(dy_u, Ordering::Relaxed);
                 HEAD_DPITCH_URAD.fetch_add(dp_u, Ordering::Relaxed);
             }
-            // True in-engine 6DoF head position offset (VIVR 1 cm TAA dead zone) published to `larp-hle::vrcam`.
+            // True in-engine 6DoF head position offset (VIVR 1 cm TAA dead zone) published to `larp-hle::vrcam`,
+            // plus true roomscale follow-step walking (smoothly pulls horizontal `ref_pos` so stepping
+            // forward stops when you stop, with no stuck-joystick drift or ±1.25 m room wall).
             if frame.position_valid && six_dof() {
-                if let Some(rp) = ref_pos {
+                if let Some(mut rp) = ref_pos {
                     let dx = head_pos[0] - hold_pos[0];
                     let dy = head_pos[1] - hold_pos[1];
                     let dz = head_pos[2] - hold_pos[2];
@@ -3417,6 +3484,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         hold_pos[1] += dy * s;
                         hold_pos[2] += dz * s;
                     }
+                    let (rsx, rsy) = if roomstep_enabled() && !in_veh && !overlay_open {
+                        let dt_s = (period_ns as f32 * 1e-9).clamp(0.002, 0.05);
+                        advance_room_step(&mut rp, hold_pos, head_q, dt_s)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    ref_pos = Some(rp);
+                    ROOM_STEP_STICK_1E4[0].store((rsx * 10_000.0).round() as i32, Ordering::Relaxed);
+                    ROOM_STEP_STICK_1E4[1].store((rsy * 10_000.0).round() as i32, Ordering::Relaxed);
                     let delta_room = [
                         hold_pos[0] - rp[0],
                         hold_pos[1] - rp[1],
@@ -3435,6 +3511,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 for a in &SIX_DOF_OFFSET_01MM {
                     a.store(0, Ordering::Relaxed);
                 }
+                for a in &ROOM_STEP_STICK_1E4 {
+                    a.store(0, Ordering::Relaxed);
+                }
             }
             // Keep world horizon level on roll; OpenXR ATW handles yaw/pitch reprojection cleanly via render_poses!
             q_to_mat3(q_from_z_roll(roll))
@@ -3446,6 +3525,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
             VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
             for a in &SIX_DOF_OFFSET_01MM {
+                a.store(0, Ordering::Relaxed);
+            }
+            for a in &ROOM_STEP_STICK_1E4 {
                 a.store(0, Ordering::Relaxed);
             }
             pitch_still_frames = 0;
@@ -4561,6 +4643,27 @@ mod tests {
         // rot * (1, 0, 0) = (rot[0], rot[3], rot[6]) -> (+cos 30, +sin 30, 0)
         assert!((rot[0] - 30.0_f32.to_radians().cos()).abs() < 1e-4);
         assert!((rot[3] - 30.0_f32.to_radians().sin()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn room_step_follows_and_stops_when_player_stops() {
+        let mut rp = [0.0, 1.7, 0.0];
+        let id = XrQuaternionf::IDENTITY;
+        // Inside 12 cm deadzone: silent.
+        assert_eq!(advance_room_step(&mut rp, [0.05, 1.2, -0.05], id, 0.016), (0.0, 0.0));
+        // Step 0.8 m forward (-Z): emits positive forward stick, pulls rp.z toward -0.8, keeps rp.y fixed.
+        let (sx, sy) = advance_room_step(&mut rp, [0.0, 1.2, -0.8], id, 0.016);
+        assert!(sx.abs() < 1e-4 && sy > 0.5, "sx={sx} sy={sy}");
+        assert!(rp[2] < 0.0 && rp[1] == 1.7, "rp={rp:?}");
+        // Standing still at -0.8: rp catches up and stick decays to zero (no stuck-joystick drift).
+        for _ in 0..120 {
+            advance_room_step(&mut rp, [0.0, 1.2, -0.8], id, 0.016);
+        }
+        assert_eq!(advance_room_step(&mut rp, [0.0, 1.2, -0.8], id, 0.016), (0.0, 0.0));
+        assert!((rp[2] - (-0.8)).abs() <= 0.13, "rp={rp:?}");
+        // Tracking jump (> 2.5 m): re-anchors without walking.
+        assert_eq!(advance_room_step(&mut rp, [5.0, 1.2, -5.0], id, 0.016), (0.0, 0.0));
+        assert_eq!((rp[0], rp[2]), (5.0, -5.0));
     }
 
     #[test]

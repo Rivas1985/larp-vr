@@ -46,17 +46,6 @@ static LAST_DECOUPLED_YAW: Mutex<Option<f32>> = Mutex::new(None);
 static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3])>> = Mutex::new(None);
 /// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
-/// Virtual left-stick `(x, y)` pushed by roomscale walking (`room_step_stick`).
-static ROOM_STEP_STICK: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
-
-/// `LARP_VR_ROOMSTEP=0` disables automatic roomscale-step locomotion (on by default).
-fn roomstep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_VR_ROOMSTEP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
 
 /// `LARP_VR_VEH_TILT=0..1`: fraction of vehicle pitch inherited by the VR cockpit camera
 /// (0.0 = locked level horizon, 0.35 = gentle slope feel, 1.0 = full cabin pitch, default).
@@ -69,28 +58,6 @@ fn veh_tilt() -> f32 {
             .filter(|v| v.is_finite())
             .map_or(1.0, |v| v.clamp(0.0, 1.0))
     })
-}
-
-/// Computes the gentle virtual left-stick `(right, forward)` push when the player walks
-/// physically beyond 0.35 m from their standing center.
-fn compute_room_step(six_dof_off: [f32; 3]) -> (f32, f32) {
-    let rx = six_dof_off[0];
-    let rf = -six_dof_off[2];
-    if !rx.is_finite() || !rf.is_finite() {
-        return (0.0, 0.0);
-    }
-    let dist = (rx * rx + rf * rf).sqrt();
-    if dist <= 0.35 || dist >= 2.5 {
-        return (0.0, 0.0);
-    }
-    let excess = (dist - 0.35).min(0.65);
-    let mag = (excess / 0.65).clamp(0.0, 0.65);
-    (rx / dist * mag, rf / dist * mag)
-}
-
-/// Virtual left-stick `(x, y)` from physical roomscale steps (read by `gameinput.rs`).
-pub fn room_step_stick() -> (f32, f32) {
-    *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 type PropagateCamFrameFn = unsafe extern "C" fn(*mut [[f32; 4]; 4], *mut u8, *mut u8);
@@ -364,19 +331,6 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         // 2. True in-engine 6DoF head position offset along drawn camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
         let mut total_delta = [0.0f32; 3];
-        if in_vehicle {
-            *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0);
-        } else {
-            let step = if roomstep_enabled()
-                && larp_gpu::vr::six_dof()
-                && !larp_gpu::overlay::menu_shown()
-            {
-                compute_room_step(six_dof_off)
-            } else {
-                (0.0, 0.0)
-            };
-            *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = step;
-        }
         if larp_gpu::vr::six_dof() {
             let [dx, dy, dz] = six_dof_off;
             if dx != 0.0 || dy != 0.0 || dz != 0.0 {
@@ -460,7 +414,6 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         if g.is_some() {
             *g = None;
         }
-        *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0);
         *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         larp_gpu::vr::set_move_yaw_offset(0.0);
     }
@@ -505,19 +458,3 @@ pub unsafe fn install(base: usize) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::compute_room_step;
-
-    #[test]
-    fn room_step_stays_silent_inside_deadzone_and_walks_outside() {
-        assert_eq!(compute_room_step([0.0, 0.0, 0.0]), (0.0, 0.0));
-        assert_eq!(compute_room_step([0.20, 0.5, -0.20]), (0.0, 0.0));
-        // Walking 0.65 m forward (-Z) produces a gentle +Y stick push.
-        let (sx, sy) = compute_room_step([0.0, 0.0, -0.65]);
-        assert!(sx.abs() < 1e-5);
-        assert!(sy > 0.35 && sy <= 0.65, "sy={sy}");
-        // Teleport/outlier (> 2.5 m) ignored.
-        assert_eq!(compute_room_step([0.0, 0.0, -3.0]), (0.0, 0.0));
-    }
-}

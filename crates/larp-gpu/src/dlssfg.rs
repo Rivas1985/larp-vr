@@ -645,10 +645,12 @@ fn submit_vr_guides(lists: &[This]) {
     if !VR_PENDING_ANY.load(std::sync::atomic::Ordering::Acquire) { return; }
     let mut pending = held(&VR_PENDING);
     submit_pending(&mut pending, lists, |guide| {
-        if crate::vr::pd_fg_selected() {
+        if crate::vr::active() || crate::vr::pd_fg_selected() {
             if let Some(snapshot) = guide {
-                static FIRST: std::sync::Once = std::sync::Once::new();
-                FIRST.call_once(|| crate::vr::vr_log("vr: AFW received first submitted depth guide"));
+                if crate::vr::pd_fg_selected() {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| crate::vr::vr_log("vr: AFW received first submitted depth guide"));
+                }
                 crate::vr::update_depth(snapshot);
             } else {
                 crate::vr::invalidate_depth();
@@ -852,7 +854,7 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
-        if vr_needs_depth && crate::vr::pd_fg_selected() {
+        if vr_needs_depth {
             stage_vr_guide(title_list, None);
         }
         if let Some(epoch) = epoch {
@@ -878,7 +880,7 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
             restore.push(back);
         });
         if result.is_none() {
-            if vr_needs_depth && crate::vr::pd_fg_selected() {
+            if vr_needs_depth {
                 stage_vr_guide(title_list, None);
             }
             if let Some(epoch) = epoch {
@@ -943,12 +945,11 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
                 cam_mtx: cam.map(|c| c.matrix),
                 seq: 0,
             };
-            if crate::vr::pd_fg_selected() {
-                stage_vr_guide(title_list, Some(snapshot));
-            } else {
-                crate::vr::update_depth(snapshot);
-            }
-        } else if crate::vr::pd_fg_selected() {
+            // Always stage depth guides in GPU submission order across ALL VR modes so
+            // deferred command-list workers recording frame N+1 never overwrite frame N's
+            // depth buffer or stamped pose before Present (which causes 1-frame wobble).
+            stage_vr_guide(title_list, Some(snapshot));
+        } else {
             stage_vr_guide(title_list, None);
         }
     }
@@ -1030,7 +1031,7 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
 /// A miss replaces only this recording. An abandoned list cannot erase
 /// a previous submission, and a missing list publishes no queue entry.
 pub(crate) fn missed_upscale(title_list: Option<This>) {
-    if let Some(list) = title_list && crate::vr::active() && crate::vr::pd_fg_selected() {
+    if let Some(list) = title_list && crate::vr::active() {
         stage_vr_guide(list, None);
     }
     if let Some(epoch) = capture_epoch() {
@@ -1876,7 +1877,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
+        }, |cadence| crate::vr::active() || shown == Shown::Kept || cadence.permit(Instant::now(), false));
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1927,7 +1928,9 @@ impl Presenting {
     fn real_only(&mut self, host: &Host, eye_opt: Option<usize>, reason: &'static str) -> bool {
         tracing::trace!(reason, "FSR real frame only");
         self.cut();
-        if let Some(at) = self.cadence.earliest_real() {
+        if !crate::vr::active()
+            && let Some(at) = self.cadence.earliest_real()
+        {
             wait_for_picture(at);
         }
         self.kept(host, eye_opt, false)
@@ -1975,7 +1978,9 @@ impl Presenting {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
-                    wait_for_picture(due);
+                    if !crate::vr::active() {
+                        wait_for_picture(due);
+                    }
                     LATE.fetch_add(1, Relaxed);
                     tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
                     self.kept(host, eye_opt, true);
@@ -2517,13 +2522,15 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    let step = p.cadence.arrive(arrival, crate::vr::active() || focused_window(swap_chain));
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         p.cut();
-        if let Some(at) = p.cadence.earliest_real() {
+        if !crate::vr::active()
+            && let Some(at) = p.cadence.earliest_real()
+        {
             wait_for_picture(at);
         }
         p.cadence.paired = false;

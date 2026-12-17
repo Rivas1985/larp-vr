@@ -2035,6 +2035,20 @@ impl Hub {
             }
             host_pad = with_keys(host_pad, &vp);
         }
+        // Apply true roomscale follow-step walking regardless of whether the player uses
+        // VR motion controllers, a gamepad, or rests a thumb on the D-pad modifier touch.
+        if larp_gpu::vr::active() && host_pad.left_x == 0.0 && host_pad.left_y == 0.0 {
+            let (mut rx, mut ry) = larp_gpu::vr::room_step_stick();
+            if rx != 0.0 || ry != 0.0 {
+                let yaw_off = larp_gpu::vr::move_yaw_offset();
+                if yaw_off.abs() > 1e-4 {
+                    let (s, c) = yaw_off.sin_cos();
+                    (rx, ry) = (rx * c - ry * s, ry * c + rx * s);
+                }
+                host_pad.left_x = rx.clamp(-1.0, 1.0);
+                host_pad.left_y = ry.clamp(-1.0, 1.0);
+            }
+        }
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {
@@ -2996,11 +3010,6 @@ mod host {
             left_x = 0.0;
             left_y = 0.0;
         } else {
-            if left_x == 0.0 && left_y == 0.0 {
-                let (rx, ry) = crate::vrcam::room_step_stick();
-                left_x = rx;
-                left_y = ry;
-            }
             if !larp_gpu::vr::in_vehicle() && (left_x != 0.0 || left_y != 0.0) {
                 let yaw_off = larp_gpu::vr::move_yaw_offset();
                 if yaw_off.abs() > 1e-4 {
