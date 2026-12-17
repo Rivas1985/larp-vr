@@ -46,6 +46,9 @@ static LAST_DECOUPLED_YAW: Mutex<Option<f32>> = Mutex::new(None);
 static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3])>> = Mutex::new(None);
 /// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
+/// Timestamp of the last VR melee swing so the camera stays tightly tethered to the head
+/// through the punch lunge/follow-through animation.
+static LAST_MELEE_SWING: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// `LARP_VR_VEH_TILT=0..1`: fraction of vehicle pitch inherited by the VR cockpit camera
 /// (0.0 = locked level horizon, 0.35 = gentle slope feel, 1.0 = full cabin pitch, default).
@@ -91,7 +94,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     let orig_addr = ORIG.load(Ordering::Acquire);
     let orig: PropagateCamFrameFn = unsafe { std::mem::transmute(orig_addr) };
 
-    if !frame.is_null() && larp_gpu::vr::head_tracking_live() {
+    let in_cutscene = crate::vehicle::is_cinematic_camera_active();
+    larp_gpu::vr::set_in_cutscene(in_cutscene);
+    if !frame.is_null() && larp_gpu::vr::head_tracking_live() && !in_cutscene {
         let f = unsafe { &mut *frame };
 
         // 0. Disable the title's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
@@ -116,10 +121,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
         let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
-        let in_cutscene = crate::vehicle::is_cinematic_camera_active();
         larp_gpu::vr::set_third_person_active(is_third_person);
         larp_gpu::vr::set_in_vehicle(in_vehicle);
-        larp_gpu::vr::set_in_cutscene(in_cutscene);
         let (hd, six_dof_off) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
             // Pass 1 (Right eye, `dt = 0`): reuse Pass 0's exact head orientation & 6DoF offset
             // so Left and Right eyes share the identical pose `Q_0` (zero Right-eye ATW judder!).
@@ -330,15 +333,47 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
         larp_gpu::vr::observe_camera(*f,hd);
 
-        // 2. True in-engine 6DoF head position offset along drawn camera basis:
+        // 2. True in-engine 6DoF head position offset along the camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
         let mut total_delta = [0.0f32; 3];
         if larp_gpu::vr::six_dof() {
-            let [dx, dy, dz] = six_dof_off;
+            let [mut dx, mut dy, mut dz] = six_dof_off;
+            if !is_third_person && !in_vehicle {
+                let swung_now = larp_gpu::vr::swing_melee_active();
+                let recently_swung = {
+                    let mut lm = LAST_MELEE_SWING.lock().unwrap_or_else(|e| e.into_inner());
+                    if swung_now {
+                        *lm = Some(std::time::Instant::now());
+                        true
+                    } else {
+                        lm.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
+                    }
+                };
+                if larp_gpu::vr::unarmed_fist_mode() || recently_swung {
+                    // Keep the camera tightly tethered to the player's eye socket during boxing/melee
+                    // lunges and never allow leaning backward into the neck/head mesh.
+                    dx = dx.clamp(-0.08, 0.08);
+                    dy = dy.clamp(-0.15, 0.06);
+                    dz = dz.clamp(-0.08, 0.02);
+                }
+            }
             if dx != 0.0 || dy != 0.0 || dz != 0.0 {
-                let right = f[0];
-                let fwd = f[1];
-                let up = f[2];
+                let (right, fwd, up) = if !is_third_person && !in_vehicle {
+                    // Use level horizontal axes on foot so leaning forward while looking down
+                    // does not push the camera downward into the player's own chest/shoulders.
+                    let fx = f[1][0];
+                    let fy = f[1][1];
+                    let fl = (fx * fx + fy * fy).sqrt();
+                    if fl > 1e-4 {
+                        let hf = [fx / fl, fy / fl, 0.0, 0.0];
+                        let hr = [hf[1], -hf[0], 0.0, 0.0];
+                        (hr, hf, [0.0, 0.0, 1.0, 0.0])
+                    } else {
+                        (f[0], f[1], f[2])
+                    }
+                } else {
+                    (f[0], f[1], f[2])
+                };
                 for i in 0..3 {
                     let d = right[i] * dx + up[i] * dy - fwd[i] * dz;
                     f[3][i] += d;
@@ -418,7 +453,6 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         }
         *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         larp_gpu::vr::set_move_yaw_offset(0.0);
-        larp_gpu::vr::set_in_cutscene(crate::vehicle::is_cinematic_camera_active());
     }
 
     unsafe { orig(frame, cam, vp) };
