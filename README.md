@@ -92,7 +92,7 @@ See the [upgrade instructions and VR guide](VR-README.md) before updating from v
 | **Left / Right Grip** | `LB` / `RB` (radial menus / cover — not fists) |
 | **Right A / B** | `A` / `B` (`B` also performs standard button melee) |
 | **Left X / Y** | `X` / `Y` |
-| **Left Menu Button** | `MENU` (Pause) |
+| **Left Menu Button** (or **Left Grip + Right Grip + A**) | `MENU` (Pause / hold for Map — use Grips + A on Steam Link) |
 | **Right Thumbrest (or capacitive A+B rest) + Left Stick** | **D-Pad** (Up / Down / Left / Right) |
 | **Left Grip + Right Grip + X** | `VIEW` / **Toggle F10 VR Menu** |
 | **Left Grip + Right Grip + Y** | **Recenter VR View** |

@@ -720,7 +720,7 @@ struct SwingMelee {
 
 impl SwingMelee {
     const SPEED_THRESHOLD_MPS: f32 = 1.75;
-    const PULSE_MS: u64 = 90;
+    const PULSE_MS: u64 = 45;
     const COOLDOWN_MS: u64 = 380;
     const HAPTIC_MS: u64 = 75;
 

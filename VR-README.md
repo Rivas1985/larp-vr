@@ -159,7 +159,7 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 | **Left / Right Grip** | `LB` / `RB` (Radial menu switching / cover — does not close fists) |
 | **Right A / B** | `A` / `B` (`B` also triggers standard button melee) |
 | **Left X / Y** | `X` / `Y` |
-| **Left Menu Button** | `MENU` (Pause) |
+| **Left Menu Button** (or **Left Grip + Right Grip + A**) | `MENU` (Pause / hold for Map — use Grips + A on Steam Link) |
 | **Right Thumbrest (or capacitive A+B rest) + Left Stick** | **D-Pad** (Up / Down / Left / Right) |
 | **Left Grip + Right Grip + X** | `VIEW` / **Toggle F10 VR Menu** |
 | **Left Grip + Right Grip + Y** | **Recenter VR View** |

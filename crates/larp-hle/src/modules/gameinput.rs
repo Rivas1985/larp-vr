@@ -2887,20 +2887,14 @@ mod host {
             return None;
         }
         let mut buttons = 0u32;
-        if vr.a {
+        let thumbrest_mod = larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
+        let both_grips = vr.left_grip && vr.right_grip;
+        if vr.a && !both_grips {
             buttons |= A;
         }
         if vr.b {
             buttons |= B;
         }
-        // Right Thumbrest touch (or Index/WMR right touchpad touch) acts as the VR D-Pad & Menu modifier:
-        //   - Right Thumbrest + Left Stick -> D-Pad Up/Down/Left/Right (Phone, Radio, Character Switch)
-        //   - Right Thumbrest + X          -> F10 VR Settings Menu (never touches Left Grip!)
-        //   - Right Thumbrest + Y          -> Recenter VR View
-        // Left Grip (LB) and Right Grip (RB) pass cleanly to the title so Hold Left Grip + Tap Right Grip
-        // switches the title's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
-        let thumbrest_mod = larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
-        let both_grips = vr.left_grip && vr.right_grip;
         if vr.x && !thumbrest_mod && !both_grips {
             buttons |= X;
         }
@@ -2919,7 +2913,9 @@ mod host {
         if vr.right_stick_click {
             buttons |= RIGHT_STICK;
         }
-        if vr.menu {
+        // Left Grip + Right Grip + A acts as Pause/Map (MENU) for Steam Link users
+        // where SteamVR reserves the Left Menu button for the SteamVR Dashboard.
+        if vr.menu || (both_grips && vr.a) {
             buttons |= MENU;
         }
         let stick_dz = |x: f32, y: f32| -> (f32, f32) {
