@@ -4042,10 +4042,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if map_hit_tangent.is_none() {
                 *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-            let (reticle_tx,reticle_ty) = if let Some((tx, ty)) = map_hit_tangent {
-                flags |= F_RETICLE;
-                (tx, ty)
-            } else if flags & F_RETICLE != 0 {
+            let (reticle_tx,reticle_ty) = if flags & F_RETICLE != 0 {
                 (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
                  AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
             } else { (0.,0.) };
