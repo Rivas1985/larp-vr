@@ -79,7 +79,7 @@ impl Default for LauncherConfig {
             neural_rendering_scale: 0,
             graphics_preset: 0,
             roomstep: true,
-            veh_tilt_pct: 35,
+            veh_tilt_pct: 100,
             defer_lists: 0,
             mip_bias: 0,
             ram_trim: 0,
@@ -420,7 +420,7 @@ impl LauncherConfig {
         }
         cfg.graphics_preset = get_i32(&env, "graphics_preset", 0).clamp(0, 1);
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
-        cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 35).clamp(0, 100);
+        cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 100).clamp(0, 100);
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);

@@ -48,8 +48,6 @@ static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3])
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
 /// Virtual left-stick `(x, y)` pushed by roomscale walking (`room_step_stick`).
 static ROOM_STEP_STICK: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
-/// Smoothed world-Z eye height inside a vehicle to damp animated head bounce on bumps/braking.
-static VEH_EYE_Z: Mutex<Option<f32>> = Mutex::new(None);
 
 /// `LARP_VR_ROOMSTEP=0` disables automatic roomscale-step locomotion (on by default).
 fn roomstep_enabled() -> bool {
@@ -61,7 +59,7 @@ fn roomstep_enabled() -> bool {
 }
 
 /// `LARP_VR_VEH_TILT=0..1`: fraction of vehicle pitch inherited by the VR cockpit camera
-/// (0.0 = rock-solid level horizon, 0.35 = default gentle slope feel, 1.0 = full cabin pitch).
+/// (0.0 = locked level horizon, 0.35 = gentle slope feel, 1.0 = full cabin pitch, default).
 fn veh_tilt() -> f32 {
     static TILT: OnceLock<f32> = OnceLock::new();
     *TILT.get_or_init(|| {
@@ -69,7 +67,7 @@ fn veh_tilt() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .map_or(0.35, |v| v.clamp(0.0, 1.0))
+            .map_or(1.0, |v| v.clamp(0.0, 1.0))
     })
 }
 
@@ -93,24 +91,6 @@ fn compute_room_step(six_dof_off: [f32; 3]) -> (f32, f32) {
 /// Virtual left-stick `(x, y)` from physical roomscale steps (read by `gameinput.rs`).
 pub fn room_step_stick() -> (f32, f32) {
     *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Low-pass filters the vehicle cockpit's vertical eye height to damp short head-bob
-/// and bump jolts while still following hills and ramps immediately.
-fn smooth_vehicle_eye_z(state: &mut Option<f32>, raw_z: f32) -> f32 {
-    if !raw_z.is_finite() {
-        *state = None;
-        return raw_z;
-    }
-    let next = match *state {
-        Some(prev) if (raw_z - prev).abs() < 1.5 => {
-            let filtered = prev + (raw_z - prev) * 0.18;
-            filtered.clamp(raw_z - 0.12, raw_z + 0.12)
-        }
-        _ => raw_z,
-    };
-    *state = Some(next);
-    next
 }
 
 type PropagateCamFrameFn = unsafe extern "C" fn(*mut [[f32; 4]; 4], *mut u8, *mut u8);
@@ -385,22 +365,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
         let mut total_delta = [0.0f32; 3];
         if in_vehicle {
-            // Damp short animated head bounce on bumps/braking while seated in a vehicle.
-            if !larp_gpu::vr::synced_freeze_active() {
-                let mut vz = VEH_EYE_Z.lock().unwrap_or_else(|e| e.into_inner());
-                let raw_z = f[3][2];
-                let smooth_z = smooth_vehicle_eye_z(&mut vz, raw_z);
-                let dz = smooth_z - raw_z;
-                f[3][2] = smooth_z;
-                total_delta[2] += dz;
-            } else if let Some(smooth_z) = *VEH_EYE_Z.lock().unwrap_or_else(|e| e.into_inner()) {
-                let dz = smooth_z - f[3][2];
-                f[3][2] = smooth_z;
-                total_delta[2] += dz;
-            }
             *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0);
         } else {
-            *VEH_EYE_Z.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let step = if roomstep_enabled()
                 && larp_gpu::vr::six_dof()
                 && !larp_gpu::overlay::menu_shown()
@@ -495,7 +461,6 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             *g = None;
         }
         *ROOM_STEP_STICK.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 0.0);
-        *VEH_EYE_Z.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         larp_gpu::vr::set_move_yaw_offset(0.0);
     }
@@ -542,7 +507,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_room_step, smooth_vehicle_eye_z};
+    use super::compute_room_step;
 
     #[test]
     fn room_step_stays_silent_inside_deadzone_and_walks_outside() {
@@ -554,16 +519,5 @@ mod tests {
         assert!(sy > 0.35 && sy <= 0.65, "sy={sy}");
         // Teleport/outlier (> 2.5 m) ignored.
         assert_eq!(compute_room_step([0.0, 0.0, -3.0]), (0.0, 0.0));
-    }
-
-    #[test]
-    fn vehicle_eye_z_damps_bumps_and_snaps_on_teleport() {
-        let mut s = None;
-        assert_eq!(smooth_vehicle_eye_z(&mut s, 10.0), 10.0);
-        // Sudden 0.15 m bump is damped rather than passed through raw.
-        let z1 = smooth_vehicle_eye_z(&mut s, 10.15);
-        assert!(z1 > 10.0 && z1 < 10.06, "z1={z1}");
-        // Large jump (> 1.5 m teleport) snaps immediately.
-        assert_eq!(smooth_vehicle_eye_z(&mut s, 25.0), 25.0);
     }
 }

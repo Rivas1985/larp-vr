@@ -150,7 +150,7 @@ export component MainWindow inherits Window {
     in-out property <int> perf-overlay: 1;
     in-out property <int> ipd-tenths: 630; // 63.0 mm
     in-out property <bool> roomstep: true;
-    in-out property <int> veh-tilt-pct: 35;
+    in-out property <int> veh-tilt-pct: 100;
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
@@ -499,7 +499,7 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Vehicle Horizon Tilt (" + root.veh-tilt-pct + "%)";
-                            subtitle: "0% = locked level horizon, 35% = comfortable default, 100% = full cabin pitch.";
+                            subtitle: "0% = locked level horizon, 35% = gentle slope feel, 100% = full cabin pitch (default).";
                             Slider {
                                 width: 250px;
                                 minimum: 0;

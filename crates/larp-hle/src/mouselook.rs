@@ -400,7 +400,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
             let dh = -(dx as f32) * sens * sx + vr_dh;
-            let vr_fp_pitch_lock = vr_head_live && !larp_gpu::vr::third_person_active();
+            let vr_fp_pitch_lock = vr_head_live
+                && !larp_gpu::vr::third_person_active()
+                && !larp_gpu::vr::in_vehicle();
             let dp = if vr_fp_pitch_lock {
                 // In First-Person VR head tracking, disable vertical stick/mouse pitch so only real head pitch drives up/down.
                 vr_dp
