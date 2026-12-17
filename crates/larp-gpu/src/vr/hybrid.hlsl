@@ -107,21 +107,14 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
     }
     return fresh;
 }
-[numthreads(8,8,1)]
-void Resolve(uint3 tid:SV_DispatchThreadID) {
-    if(tid.x>=width || tid.y>=height)return;
-    float2 size=float2(width,height);
-    float2 uv=(float2(tid.xy)+0.5)/size;
-    uint key=winner[tid.xy];
-    if(key!=0) {
-        float z=((key>>14)-1u)/262142.0;
-        float x=(float)(key&16383u);
-        // Subpixel inverse shift within the winning source footprint.
-        float sub=clamp(tid.x-x-shift*z,-0.5,0.5);
-        float2 src=float2((x+sub+0.5)/size.x,uv.y);
-        outputColor[tid.xy]=stableEdge(uv,src,z,latest.SampleLevel(linearClamp,src,0));
-        if(withFG>0) otherZ[tid.xy]=z;
-    } else {
+float readSrcZ(int2 sp) {
+    float2 uv=(float2(clamp(sp,int2(0,0),int2(width-1,height-1)))+0.5)/float2(width,height);
+    int2 at=clamp(int2(uv*activeSize-jitter),0,int2(activeSize)-1);
+    return invZ(depth.Load(int3(at,0)));
+}
+
+float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
+    if(!skipBridge) {
         // A sloped surface expands in the opposing view. Bridge short gaps
         // only between adjacent source samples on the same surface.
         uint l=0,r=0;
@@ -137,26 +130,140 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
             if(stepX>0 && stepX<=2 && abs(zl-zr)<=max(0.00001,0.06*min(zl,zr))) {
                 float t=float(dl)/float(dl+dr);
                 float x=lerp(float(l&16383u),float(r&16383u),t);
-                outputColor[tid.xy]=latest.SampleLevel(linearClamp,float2((x+0.5)/size.x,uv.y),0);
+                float4 c=latest.SampleLevel(linearClamp,float2((x+0.5)/size.x,uv.y),0);
                 if(withFG>0) otherZ[tid.xy]=lerp(zl,zr,t);
-                return;
+                return c;
             }
         }
-        // Reorient the previous real eye and compensate its translation
-        // using the old depth to fill a hole in the projection.
-        float2 old=uv;
-        if(hasCamera>0) {
-            float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
-            float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
-            float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
-            float2 scale=float2(0.5,-0.5)/extent;
-            float2 turn=0.5+scale*dir.xy/max(0.1,-dir.z);
-            float rz=invZ(priorDepth.Load(int3(clamp(int2(turn*activeSize-oldJitter),0,int2(activeSize)-1),0)));
-            float3 moved=dir+offset*rz/nearZ;
-            old=0.5+scale*moved.xy/max(0.1,-moved.z);
-            if(any(old<0)||any(old>1))old=uv;
+    }
+
+    // Horizontal boundary search on `winner`: find the farther (smaller reverse-Z)
+    // background side, then step 2-4 px inward to skip AA/DLSS foreground fringe.
+    static const int STEPS[20] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256};
+    float bestZ=2.0;
+    int2 bestSrc=int2(tid.xy);
+    int bestSide=1;
+    bool found=false;
+    [unroll] for(int side=-1;side<=1;side+=2) {
+        [loop] for(int si=0;si<20;si++) {
+            int step=STEPS[si];
+            int qx=int(tid.x)+side*step;
+            if(qx<0 || qx>=int(width)) break;
+            uint qk=winner[uint2(qx,tid.y)];
+            if(qk==0) continue;
+            float sideZ=((qk>>14)-1u)/262142.0;
+            int2 sideSrc=int2(int(qk&16383u),int(tid.y));
+            [unroll] for(int m=2;m<=4;m+=2) {
+                int mx=int(tid.x)+side*(step+m);
+                if(mx>=0 && mx<int(width)) {
+                    uint mk=winner[uint2(mx,tid.y)];
+                    if(mk!=0) {
+                        float mz=((mk>>14)-1u)/262142.0;
+                        if(mz<=sideZ*1.01+1e-6) {
+                            sideZ=mz;
+                            sideSrc=int2(int(mk&16383u),int(tid.y));
+                        }
+                    }
+                }
+            }
+            if(sideZ<bestZ) { bestZ=sideZ; bestSrc=sideSrc; bestSide=side; found=true; }
+            break;
         }
-        outputColor[tid.xy]=prior.SampleLevel(linearClamp,old,0);
-        if(withFG>0) otherZ[tid.xy]=invZ(priorDepth.Load(int3(clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1),0)));
+    }
+
+    // Reorient the previous real eye and compensate its translation using old depth.
+    float2 old=uv;
+    if(hasCamera>0) {
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
+        float2 scale=float2(0.5,-0.5)/extent;
+        float2 turn=0.5+scale*dir.xy/max(0.1,-dir.z);
+        float rz=invZ(priorDepth.Load(int3(clamp(int2(turn*activeSize-oldJitter),0,int2(activeSize)-1),0)));
+        float3 moved=dir+offset*rz/nearZ;
+        old=0.5+scale*moved.xy/max(0.1,-moved.z);
+        if(any(old<0)||any(old>1))old=uv;
+    }
+
+    // Prefer the real previous opposite eye when its 8-neighbor depth strictly confirms
+    // unoccluded background (rejecting stale moved foreground silhouettes / double hands).
+    int2 pq0=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
+    float pMaxZ=invZ(priorDepth.Load(int3(pq0,0)));
+    static const int2 RING8[8] = {
+        int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
+        int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
+    };
+    [unroll] for(int k=0;k<8;k++) {
+        int2 pq=clamp(pq0+RING8[k],0,int2(activeSize)-1);
+        pMaxZ=max(pMaxZ,invZ(priorDepth.Load(int3(pq,0))));
+    }
+    if(!found || (pMaxZ<=bestZ*1.04+1e-5 && pMaxZ>=bestZ*0.85)) {
+        if(withFG>0) otherZ[tid.xy]=pMaxZ;
+        return prior.SampleLevel(linearClamp,old,0);
+    }
+
+    // Fallback when `prior` is stale: horizontal-continuity despike + edge-preserving
+    // bilateral 3-tap vertical blend (dy = -1, 0, +1) around the clean interior donor.
+    float3 c0=latest.Load(int3(clamp(bestSrc,int2(0,0),int2(width-1,height-1)),0)).rgb;
+    float zTol=max(1e-6,bestZ*0.03);
+    int2 spU=clamp(bestSrc+int2(0,-1),int2(0,0),int2(width-1,height-1));
+    int2 spD=clamp(bestSrc+int2(0, 1),int2(0,0),int2(width-1,height-1));
+    int2 spH=clamp(bestSrc+int2(bestSide*2,0),int2(0,0),int2(width-1,height-1));
+    bool okU=abs(readSrcZ(spU)-bestZ)<=zTol;
+    bool okD=abs(readSrcZ(spD)-bestZ)<=zTol;
+    bool okH=abs(readSrcZ(spH)-bestZ)<=zTol;
+    float3 cU=latest.Load(int3(spU,0)).rgb;
+    float3 cD=latest.Load(int3(spD,0)).rgb;
+    float3 cH=latest.Load(int3(spH,0)).rgb;
+    if(okU && okD) {
+        float3 vAvg=0.5*(cU+cD);
+        float3 dUD=cU-cD;
+        float3 dC=c0-vAvg;
+        float3 dH=okH ? (c0-cH) : float3(0,0,0);
+        if(dot(dC,dC)>max(0.015,dot(dUD,dUD)*4.0) && (!okH || dot(dH,dH)>0.015)) {
+            c0=vAvg;
+        }
+    }
+    float3 acc=c0*2.0;
+    float wsum=2.0;
+    if(okU) { float3 d=cU-c0; float cw=exp(-dot(d,d)*120.0); acc+=cU*cw; wsum+=cw; }
+    if(okD) { float3 d=cD-c0; float cw=exp(-dot(d,d)*120.0); acc+=cD*cw; wsum+=cw; }
+    if(withFG>0) otherZ[tid.xy]=bestZ;
+    return float4(acc/wsum,1.0);
+}
+
+[numthreads(8,8,1)]
+void Resolve(uint3 tid:SV_DispatchThreadID) {
+    if(tid.x>=width || tid.y>=height)return;
+    float2 size=float2(width,height);
+    float2 uv=(float2(tid.xy)+0.5)/size;
+    uint key=winner[tid.xy];
+    if(key!=0) {
+        float z=((key>>14)-1u)/262142.0;
+        int sx=int(key&16383u);
+        int2 sp=int2(sx,int(tid.y));
+        // If this winning background pixel sits within 2 px of a closer foreground
+        // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
+        bool bgFringe=false;
+        [unroll] for(int o=-2;o<=2;o++) {
+            if(o==0) continue;
+            if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) { bgFringe=true; }
+        }
+        if(bgFringe) {
+            outputColor[tid.xy]=fillDisocclusion(tid,uv,size,true);
+            return;
+        }
+        // Subpixel inverse shift within the winning source footprint; never bilinearly
+        // filter across a depth discontinuity (prevents detached 1-px ghost hairlines).
+        float sub=clamp(tid.x-float(sx)-shift*z,-0.5,0.5);
+        int nDir=(sub<0) ? -1 : 1;
+        float nz=readSrcZ(sp+int2(nDir,0));
+        if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
+        float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
+        float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
+        outputColor[tid.xy]=stableEdge(uv,src,z,sampleCol);
+        if(withFG>0) otherZ[tid.xy]=z;
+    } else {
+        outputColor[tid.xy]=fillDisocclusion(tid,uv,size,false);
     }
 }
