@@ -2048,7 +2048,6 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let_go_idle_with(
         &LOOSE,
         &CARDED,
@@ -2060,16 +2059,79 @@ pub(crate) fn let_go_idle() {
         |s, idle_ms| {
             !s.owned
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                && crate::host::references(&s.buffer) == 1
-                // An off-grid descriptor can keep just an alias alive.
-                && s.lines.as_ref().is_none_or(|lines| {
-                    lines.made.try_lock().is_ok_and(|made| {
-                        made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
-                    })
-                })
+                && unreferenced(s)
         },
         retire_idle,
     );
+}
+
+const IDLE_FRAMES: u64 = 4;
+const CARD_PRESSED_IDLE_MS: u64 = 3_000;
+
+fn unreferenced(s: &Shadow) -> bool {
+    crate::host::references(&s.buffer) == 1
+        && s.lines.as_ref().is_none_or(|lines| {
+            lines.made.try_lock().is_ok_and(|made| {
+                made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
+            })
+        })
+}
+
+fn idle_ms(available: Option<u64>) -> u64 {
+    let base = crate::host::ram_idle_ms(available);
+    match crate::cardmem::figures() {
+        Some(f) if f.budget != 0 && u128::from(f.used) * 10 > u128::from(f.budget) * 6 => {
+            base.min(CARD_PRESSED_IDLE_MS)
+        }
+        _ => base,
+    }
+}
+
+/// Drop unreferenced loose shadow windows over GPU memory that `pager::free_map` just unmapped.
+/// Called after releasing the pager and title locks (`LARP_SHADOW_UNMAP_DROP=0` disables).
+pub(crate) fn unmapped(at: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var("LARP_SHADOW_UNMAP_DROP")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+            .unwrap_or(true)
+    });
+    if len == 0 || !enabled {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let within = |k: &(u64, u64)| k.0 >= at && k.0.saturating_add(k.1) <= end;
+    let may_go = |s: &Shadow, inside: bool| {
+        !s.owned
+            && (inside || crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, IDLE_FRAMES))
+            && unreferenced(s)
+    };
+    let candidates: Vec<_> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        overlapping_windows(&map, at, end, &LONGEST_WINDOW)
+            .filter(|(k, s)| Arc::strong_count(s) == 1 && may_go(s, within(k)))
+            .map(|(k, _)| *k)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let gone: Vec<_> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        candidates
+            .into_iter()
+            .filter_map(|k| {
+                if map.get(&k).is_some_and(|s| Arc::strong_count(s) == 1 && may_go(s, within(&k))) {
+                    map.remove(&k)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if !gone.is_empty() {
+        retire_idle(gone);
+    }
 }
 
 // Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
@@ -2099,7 +2161,7 @@ fn let_go_idle_with<T>(
     if !have_windows {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(available);
+    let idle_ms = idle_ms(available);
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.

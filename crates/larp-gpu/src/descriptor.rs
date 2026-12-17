@@ -590,16 +590,19 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
-/// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// Budget 52 MiB of pages and 4 MiB of index for permanent placed view shapes.
+const SHAPE_CAP: usize = 1 << 19;
+const _: () = assert!(SHAPE_CAP <= setnames::FRAMED_SHAPE as usize);
+
+/// A normalized placed description has ten view words, the address in
+/// words 10 and 11 and four zero words. Only the first ten belong here.
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
-    [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
+static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPE_CAP / SHAPE_PAGE] =
+    [const { std::sync::OnceLock::new() }; SHAPE_CAP / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
@@ -615,8 +618,8 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 /// of buffers bound by address, hundreds of thousands in a session, and a
 /// thread's own list holds few of them: what it does not hold is found
 /// here, without the lock every recording thread would wait for.)
-static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
+static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPE_CAP * 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHAPE_CAP * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
@@ -633,8 +636,8 @@ fn shape_hash(shape: &Shape) -> u64 {
 /// which is `1 << 22`, so `1..=SHAPES` fits in 23 bits). The top 9 bits store
 /// a hash tag so linear-probe collisions reject in 1 cycle without chasing
 /// [`SHAPE_PAGES`].
-const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
-const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_SHIFT: u32 = SHAPE_CAP.ilog2() + 1;
+const SHAPE_INDEX_MASK: u32 = (1 << SHAPE_TAG_SHIFT) - 1;
 const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
 
 #[inline(always)]
@@ -645,10 +648,10 @@ fn shape_tag(h: u64) -> u32 {
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
-    const _: () = assert!((SHAPES * 2).is_power_of_two());
-    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
-    let mask = (SHAPES * 2) - 1;
-    let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    const _: () = assert!(SHAPE_CAP.is_power_of_two());
+    const _: () = assert!(SHAPE_CAP <= SHAPE_INDEX_MASK as usize);
+    let mask = SHAPE_INDEX.len() - 1;
+    let mut at = (h >> (64 - SHAPE_INDEX.len().trailing_zeros())) as usize;
     let tag = shape_tag(h);
     loop {
         let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
@@ -836,9 +839,9 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    debug_assert_eq!(desc[12..], [0; 4]);
+    let mut rest = [0u32; 10];
+    rest.copy_from_slice(&desc[..10]);
     (
         (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -862,9 +865,8 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&rest);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -885,12 +887,10 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        let limit = if setnames::enabled() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
-        if self.shapes >= limit {
-            return None;
-        }
         let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
+        let page = SHAPE_PAGES
+            .get(at / SHAPE_PAGE)?
+            .get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);

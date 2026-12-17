@@ -1725,6 +1725,7 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    let mut unmapped_ranges: Vec<(u64, u64)> = Vec::new();
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
@@ -1742,6 +1743,7 @@ pub unsafe fn free_map(map: *mut u8) {
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             unmap_block(at, bytes as usize);
+            unmapped_ranges.push((at as u64, bytes));
         }
     }
     let freed_budget = t.used() < used_before;
@@ -1749,6 +1751,9 @@ pub unsafe fn free_map(map: *mut u8) {
     let pending = st.take_pending();
     drop(g);
     drop(t);
+    for (at, len) in unmapped_ranges {
+        crate::shadow::unmapped(at, len);
+    }
     finish_decommits(pending);
     notify_freed(freed_budget, freed_slots);
 }

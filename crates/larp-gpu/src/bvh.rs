@@ -63,21 +63,36 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
-    packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records))
+    packed_len_read(d0, d1, |offset, records| {
+        ib.checked_add(12 + offset as u64).is_some_and(|at| read_records(at as *const u8, records))
+    })
 }
 
 /// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
 /// by `read` into this thread's scratch ([`with_records_scratch`]). Records
 /// that cannot be read, whatever part of them `read` wrote before it failed,
 /// are not used: the furthest placement is then the format's furthest.
-fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
-    let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
-    with_records_scratch(len, |records| {
-        let read = len != 0 && read(records);
-        packed_indices_len(d0, d1, if read { records } else { &[] })
+fn packed_len_read(d0: u32, d1: u32, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> u64 {
+    const _: () = assert!(RECORDS_SCRATCH_KEEP % 16 == 0);
+    let len = (d0 & 0x1FFFF) as usize * 16;
+    if len == 0 {
+        return packed_indices_end(d0, d1, 0x1FFFF);
+    }
+    // Scan whole records in bounded 256 KiB chunks so even a 2 MiB outlier reuses
+    // the same allocation, and any failed chunk invalidates the entire scan.
+    with_records_scratch(len.min(RECORDS_SCRATCH_KEEP), |scratch| {
+        let mut furthest = 0;
+        for offset in (0..len).step_by(scratch.len()) {
+            let n = (len - offset).min(scratch.len());
+            if !read(offset, &mut scratch[..n]) {
+                return packed_indices_end(d0, d1, 0x1FFFF);
+            }
+            furthest = furthest.max(furthest_record(&scratch[..n]));
+        }
+        packed_indices_end(d0, d1, furthest)
     })
 }
 
@@ -134,20 +149,26 @@ fn read_records_with(
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
 /// block records read (none: there are none or they could not be read,
 /// and the furthest placement is the format's furthest).
+#[cfg(test)]
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
+    packed_indices_end(d0, d1, if records.is_empty() { 0x1FFFF } else { furthest_record(records) })
+}
+
+fn packed_indices_end(d0: u32, d1: u32, furthest: u64) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
+    indices + 2 * furthest + 256 + 4
+}
+
+fn furthest_record(records: &[u8]) -> u64 {
     let mut furthest = 0u64;
     for r in records.chunks_exact(16) {
         let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
         furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
     }
-    if records.is_empty() {
-        furthest = 0x1FFFF;
-    }
-    indices + 2 * furthest + 256 + 4
+    furthest
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -570,7 +591,7 @@ mod tests {
         std::thread::spawn(|| {
             let (d0, d1) = (8u32, 5u32);
             let fallback = packed_indices_len(d0, d1, &[]);
-            let len = packed_len_read(d0, d1, |records| {
+            let len = packed_len_read(d0, d1, |_, records| {
                 read_records_with(
                     std::ptr::null(),
                     records,
@@ -590,7 +611,7 @@ mod tests {
             for i in 0..8u32 {
                 good.extend_from_slice(&record(0, if i == 2 { 0x10 } else { 0 }));
             }
-            let read = packed_len_read(d0, d1, |records| read_records(good.as_ptr(), records));
+            let read = packed_len_read(d0, d1, |_, records| read_records(good.as_ptr(), records));
             assert_eq!(read, packed_indices_len(d0, d1, &good));
             assert!(read < fallback);
         })
