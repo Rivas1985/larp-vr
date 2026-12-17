@@ -588,18 +588,20 @@ export component MainWindow inherits Window {
                             ComboBox {
                                 width: 250px;
                                 model: [
-                                    "Default",
-                                    "1728x1600 (VR Low)",
-                                    "2048x1888 (VR Medium-Low)",
-                                    "2304x2128 (VR Medium)",
-                                    "2560x2368 (VR Performance)",
-                                    "2880x2672 (VR Balanced)",
+                                    "Default (2688x2496 VR)",
+                                    "1440x1080 (VR Ultra-Low 4:3)",
+                                    "1600x1200 (VR Low 4:3)",
+                                    "1920x1776 (VR Performance)",
+                                    "2304x2144 (VR Medium)",
+                                    "2688x2496 (VR Balanced)",
                                     "3072x2848 (VR High)",
                                     "3456x3200 (VR Ultra)",
-                                    "3840x3552 (VR Max)",
-                                    "4480x4144 (VR SS 4.5K)",
-                                    "5120x4736 (VR SS 5K)",
-                                    "6016x5568 (VR Extreme 6K)"
+                                    "3840x3552 (VR Native 3.8K)",
+                                    "4224x3904 (VR SS 4.2K)",
+                                    "4608x4256 (VR SS 4.6K)",
+                                    "4992x4608 (VR SS 5.0K)",
+                                    "5376x4960 (VR SS 5.4K)",
+                                    "5760x5312 (VR Extreme 5.8K)"
                                 ];
                                 current-index <=> root.vr-resolution-idx;
                             }
