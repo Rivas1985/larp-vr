@@ -543,7 +543,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.02, 0.98);
             float2 over = max(abs(t) - float2(eff_tw, eff_th), 0.0);
             float over_ang = length(over / (1.0 + ct * ct));
-            float atten = exp(-over_ang * 1.4) * 0.72;
+            float atten = max(exp(-over_ang * 0.45) * 0.80, 0.18);
             int se = ((flags & F_AER) != 0u) ? e : 0;
             float2 px_uv = uv * float2((float)src_w, (float)src_h);
             float3 amb = (
