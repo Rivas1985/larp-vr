@@ -89,6 +89,7 @@ static const uint F_AER            = 1u << 8;
 static const uint F_RETICLE        = 1u << 9;
 static const uint F_HIDE_UI_CENTER = 1u << 10;
 static const uint F_HANDS          = 1u << 11;
+static const uint F_AMBIENT_FILL   = 1u << 16;
 
 // Each eye's share of the disparity: +-0.5 normally; the aiming eye (VIVR) moves the split so one
 // eye gets 0 (the game's own camera, sights aligned) and the other the whole parallax.
@@ -535,9 +536,9 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
     if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
-        // In immersive VR (not floating menu screens), fill out-of-FOV peripheral edges
-        // with a soft, dimmed ambient sample from the nearest edge instead of black bars.
-        if ((flags & F_FLAT) == 0u)
+        // In immersive VR gameplay only (disabled for cutscenes, menus, and floating screens),
+        // fill out-of-FOV peripheral edges with a soft dimmed ambient sample instead of black bars.
+        if ((flags & F_AMBIENT_FILL) != 0u)
         {
             float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
             float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.02, 0.98);
@@ -570,7 +571,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
 
     float edge = 1.0;
-    if (edge_fade > 0.0 && (flags & F_FLAT) != 0u)
+    if (edge_fade > 0.0 && (flags & F_AMBIENT_FILL) == 0u)
     {
         // Fast exact-derivative angular edge fade on floating screens; immersive mode
         // transitions directly into the ambient peripheral fill without a black seam.

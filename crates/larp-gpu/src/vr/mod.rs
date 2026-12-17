@@ -3988,6 +3988,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             } else if recovery==HybridPath::Shared || stereo_mono() || !has_depth_tex || ipd_m <= 1e-5 {
                 flags |= F_FLAT;
             }
+            if head_on && !overlay_open && modes.display == 0 && (flags & F_FLAT) == 0 {
+                flags |= stereo::F_AMBIENT_FILL;
+            }
             let mut ui_scale=1.0;
             if ui_tex.is_some() {
                 flags |= F_HAS_UI;

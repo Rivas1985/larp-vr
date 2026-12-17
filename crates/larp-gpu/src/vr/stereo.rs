@@ -48,6 +48,9 @@ pub(crate) const F_RETICLE: u32 = 1 << 9;
 pub(crate) const F_HIDE_UI_CENTER: u32 = 1 << 10;
 /// Draw the VR hand markers (`hand_r` / `hand_l`).
 pub(crate) const F_HANDS: u32 = 1 << 11;
+/// Fill out-of-FOV peripheral edges with a soft dimmed ambient sample (immersive gameplay only;
+/// disabled for cutscenes, menus, F10 overlay, and floating theater screens).
+pub(crate) const F_AMBIENT_FILL: u32 = 1 << 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
