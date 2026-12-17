@@ -88,7 +88,7 @@ See the [upgrade instructions and VR guide](VR-README.md) before updating from v
 |---|---|
 | **Left / Right Thumbstick** | Left Stick / Right Stick |
 | **Left / Right Stick Click** | `L3` / `R3` |
-| **Left / Right Trigger** | `LT` / `RT` (analog). When unarmed on foot with Motion Controls on, hold **Trigger** (not Grip) to close your fist and **swing briskly** to punch. `LT` still works for lock-on / looting / carrying. |
+| **Left / Right Trigger** | `LT` / `RT` (analog). When unarmed on foot with Motion Controls on, hold **RT** (or **both triggers `LT+RT`** for two-handed boxing without drawing a gun) and **swing briskly** to punch. Hold **LT alone** to loot / carry bodies. |
 | **Left / Right Grip** | `LB` / `RB` (radial menus / cover — not fists) |
 | **Right A / B** | `A` / `B` (`B` also performs standard button melee) |
 | **Left X / Y** | `X` / `Y` |

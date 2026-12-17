@@ -2973,10 +2973,14 @@ mod host {
         buttons |= pointed.buttons;
         Some(PadState {
             buttons,
-            // Drop LT during the brief 90 ms fist-swing pulse so left-hand punches
-            // never send LT+RT together (which tells the title to aim and draw a gun),
-            // while keeping LT active whenever not swinging for lock-on / pickup / loot.
-            left_trigger: if swing_punch { 0.0 } else { trig_dz(vr.left_trigger) },
+            // Two-trigger boxing guard: suppress LT while RT is squeezed (or during a swing
+            // pulse) when unarmed so holding both triggers lets you box with both fists without
+            // pulling out a gun, while holding LT alone still passes through for loot/pickup.
+            left_trigger: if swing_punch || (fist_mode && vr.right_trigger >= 0.15) {
+                0.0
+            } else {
+                trig_dz(vr.left_trigger)
+            },
             right_trigger: if pointed.takes_right {
                 0.0
             } else if swing_punch {

@@ -167,8 +167,8 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 
 #### Unarmed Melee (Fist-Swing) Tips
 - Make sure you are **unarmed (fists equipped)**, on foot, in first person with **Motion Controls** enabled.
-- Hold **Left Trigger** or **Right Trigger** (not Grip) to clench your fist, then **swing your arm briskly** to throw a punch.
-- While unarmed with Motion Controls enabled, `RT` is reserved for fist-swing punches (it will not punch by tapping `RT` alone). You can still tap **B** for button melee, and hold **LT** normally to lock on, pick up bodies, or loot.
+- Hold **Right Trigger** (for right-hand punches) or **both Triggers (`LT + RT`)** (boxing guard — clenches both fists and suppresses `LT` so it never pulls out a gun), then **swing either arm briskly** to throw a punch.
+- Hold **Left Trigger (`LT`) alone** (without `RT`) whenever you want to loot, pick up bodies, or lock on. You can also tap **B** for button melee.
 
 ---
 
