@@ -1,6 +1,6 @@
 ---
 name: vodka-upstream
-description: "Evaluate or selectively port a VODKA, LarpCity, vodka-rdna or Tequila change into the current checkout."
+description: "Evaluate or selectively port a VODKA, Larp, vodka-rdna or Tequila change into the current checkout."
 ---
 
 # Compare upstream changes

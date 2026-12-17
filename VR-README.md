@@ -1,6 +1,6 @@
-# LarpCity VR (`larp-vr`) — Standalone PCVR Mod
+# Larp VR (`larp-vr`) — Standalone PCVR Mod
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.3)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.7.3)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** / **[Larp (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
 > **No game files are included.** Supply your own game files (`Game` folder). The core components — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — are bundled in the standalone release zip.
 
@@ -15,7 +15,7 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.9.8-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.9.8-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder (you do **not** need to install Larp/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
    - On first launch, choose **Y** to download the separate PureDark plugin directly from GitHub. The installer verifies both SHA-256 checksums. You can also run **`Install-PureDark-AFW.cmd`** later. Without the plugin, native AFW runs without frame generation.
    - If placed next to your `Game\` folder, it launches immediately.
@@ -80,7 +80,7 @@ The plugin path requires valid reverse-Z depth, motion vectors and consecutive e
 For a GPU smoke test, build `scripts/pd_readback.cpp` using the instructions in the file. Run with --moving to check direction changes, coverage and vector scale. Use --near, --far, --d24 and --d32s8 to check eye separation with converted inputs, including padded depth. It exercises the actual DLL without a headset. Headset visual quality and game performance remain unverified.
 
 
-### Optional: Updating an Existing LarpCity/VODKA Folder
+### Optional: Updating an Existing Larp/VODKA Folder
 - Double-click **`Install-Over-LarpCity.cmd`** (or drag your existing folder onto it) to update `larp.exe`, `Launch-VR.cmd`, `D3D12\`, `dlss\`, `fsr\`, and `shader-replace\` (your original `larp.exe` is backed up to `larp.exe.bak`).
 - Run **`Uninstall-VR.cmd`** to restore your backup at any time.
 
@@ -205,7 +205,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-
 ---
 
 ## Credits
-- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[LarpCity (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
+- **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[Larp (`larp`)](https://github.com/larpcity/larp)** — Xbox Series → PC compatibility layer.
 - **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline.
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
 - **[kagian2 (`kagian2/larp-vr`)](https://github.com/kagian2/larp-vr)** — Halo-free epipolar disocclusion search, 2×2 nearest-depth filtering, and adaptive footprint supersampling for Depth 3D stereo warp.

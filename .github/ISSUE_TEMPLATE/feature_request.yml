@@ -13,6 +13,6 @@ body:
     id: links
     attributes:
       label: Links
-      description: Another build, mod or LarpCity PR that already does it, if any.
+      description: Another build, mod or Larp PR that already does it, if any.
     validations:
       required: false
