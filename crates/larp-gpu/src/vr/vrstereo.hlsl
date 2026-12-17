@@ -536,43 +536,44 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
         // In immersive VR (not floating menu screens), fill out-of-FOV peripheral edges
-        // during fast head turns with a soft, dimmed ambient sample from the nearest edge
-        // instead of harsh black borders (zero extra VRAM or GPU passes).
+        // with a soft, dimmed ambient sample from the nearest edge instead of black bars.
         if ((flags & F_FLAT) == 0u)
         {
             float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
-            float2 uv = float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th));
+            float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.02, 0.98);
             float2 over = max(abs(t) - float2(eff_tw, eff_th), 0.0);
             float over_ang = length(over / (1.0 + ct * ct));
-            float atten = exp(-over_ang * 4.5) * 0.45;
-            if (atten > 0.01)
+            float atten = exp(-over_ang * 1.4) * 0.72;
+            int se = ((flags & F_AER) != 0u) ? e : 0;
+            float2 px_uv = uv * float2((float)src_w, (float)src_h);
+            float3 amb = (
+                frame_at_eye(se, px_uv).rgb +
+                frame_at_eye(se, px_uv + float2(-48.0, -48.0)).rgb +
+                frame_at_eye(se, px_uv + float2( 48.0, -48.0)).rgb +
+                frame_at_eye(se, px_uv + float2(-48.0,  48.0)).rgb +
+                frame_at_eye(se, px_uv + float2( 48.0,  48.0)).rgb
+            ) * 0.2;
+            if ((flags & F_HDR) != 0u)
+                amb = hdr_to_sdr(amb);
+            if (gamma_lift > 1.001)
+                amb = pow(max(amb, 0.0), 1.0 / gamma_lift);
+            amb = saturate(amb * atten);
+            if ((flags & F_OUT_LINEAR) != 0u)
             {
-                int se = ((flags & F_AER) != 0u) ? e : 0;
-                float2 px_uv = uv * float2((float)src_w, (float)src_h);
-                float3 amb = (
-                    frame_at_eye(se, px_uv).rgb +
-                    frame_at_eye(se, px_uv + float2(-12.0, -12.0)).rgb +
-                    frame_at_eye(se, px_uv + float2( 12.0, -12.0)).rgb +
-                    frame_at_eye(se, px_uv + float2(-12.0,  12.0)).rgb +
-                    frame_at_eye(se, px_uv + float2( 12.0,  12.0)).rgb
-                ) * 0.2;
-                if ((flags & F_HDR) != 0u)
-                    amb = hdr_to_sdr(amb);
-                if (gamma_lift > 1.001)
-                    amb = pow(max(amb, 0.0), 1.0 / gamma_lift);
-                write_eye(e, op, float4(amb * atten, 1.0));
-                return;
+                amb = lerp(amb / 12.92, pow((amb + 0.055) / 1.055, 2.4), step(0.04045, amb));
             }
+            write_eye(e, op, float4(amb, 1.0));
+            return;
         }
         write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
     float edge = 1.0;
-    if (edge_fade > 0.0)
+    if (edge_fade > 0.0 && (flags & F_FLAT) != 0u)
     {
-        // Fast exact-derivative angular edge fade (`d(tan theta)/dtheta = 1 + tan^2(theta)`),
-        // replacing 4x `atan()` transcendentals per pixel (96M atan/frame) with 2 multiplies!
+        // Fast exact-derivative angular edge fade on floating screens; immersive mode
+        // transitions directly into the ambient peripheral fill without a black seam.
         float fade_tx = edge_fade * (1.0 + eff_tw * eff_tw);
         float fade_ty = edge_fade * (1.0 + eff_th * eff_th);
         edge = smoothstep(0.0, fade_tx, eff_tw - abs(t.x)) *

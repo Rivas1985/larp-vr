@@ -2895,7 +2895,9 @@ mod host {
         if vr.b {
             buttons |= B;
         }
-        if vr.x && !thumbrest_mod && !both_grips {
+        let fist_mode = larp_gpu::vr::unarmed_fist_mode();
+        let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
+        if (vr.x && !thumbrest_mod && !both_grips) || swing_punch {
             buttons |= X;
         }
         if vr.y && !thumbrest_mod && !both_grips {
@@ -2959,8 +2961,6 @@ mod host {
                 }
             }
         }
-        let fist_mode = larp_gpu::vr::unarmed_fist_mode();
-        let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
         let pointed = menumouse::vr_pointer(
             larp_gpu::vr::map_pointer_uv(),
             trig_dz(vr.right_trigger),
@@ -2977,11 +2977,7 @@ mod host {
             } else {
                 trig_dz(vr.left_trigger)
             },
-            right_trigger: if pointed.takes_right {
-                0.0
-            } else if swing_punch {
-                1.0
-            } else if fist_mode {
+            right_trigger: if pointed.takes_right || fist_mode {
                 0.0
             } else {
                 trig_dz(vr.right_trigger)
