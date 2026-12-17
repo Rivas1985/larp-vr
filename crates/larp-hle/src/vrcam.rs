@@ -116,8 +116,10 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
         let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
+        let in_cutscene = crate::vehicle::is_cinematic_camera_active();
         larp_gpu::vr::set_third_person_active(is_third_person);
         larp_gpu::vr::set_in_vehicle(in_vehicle);
+        larp_gpu::vr::set_in_cutscene(in_cutscene);
         let (hd, six_dof_off) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
             // Pass 1 (Right eye, `dt = 0`): reuse Pass 0's exact head orientation & 6DoF offset
             // so Left and Right eyes share the identical pose `Q_0` (zero Right-eye ATW judder!).
@@ -416,6 +418,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         }
         *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         larp_gpu::vr::set_move_yaw_offset(0.0);
+        larp_gpu::vr::set_in_cutscene(crate::vehicle::is_cinematic_camera_active());
     }
 
     unsafe { orig(frame, cam, vp) };

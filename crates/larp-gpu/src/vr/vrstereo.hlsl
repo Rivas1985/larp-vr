@@ -514,6 +514,9 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         dot(float3(rot3, rot4, rot5), ray),
         dot(float3(rot6, rot7, rot8), ray)
     );
+    // Keep the unwarped ray (before per-eye AER `asw_qr` and `F_PREDICT`) for the shared
+    // `ui_tex` plane so HUD and button prompts never split/double across eyes on head turns.
+    float3 wr_ui = wr;
     if ((flags & (F_AER | F_AFW)) == F_AER && e == (int)asw_stale && asw_qr_w < 0.999999)
     {
         wr = q_rotate(float4(asw_qr_x, asw_qr_y, asw_qr_z, asw_qr_w), wr);
@@ -859,9 +862,16 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     // the center of the FOV by `ui_scale` so minimap, health, subtitles, and prompts sit inside
     // the headset's sweet spot. When VR motion-control aiming is active, mask out the title's
     // built-in white center-screen aim dot so only our 3D holographic reticle is shown.
-    if ((flags & F_HAS_UI) != 0u)
+    if ((flags & F_HAS_UI) != 0u && wr_ui.z < -1e-4)
     {
-        float2 raw_uv = f / float2((float)src_w, (float)src_h);
+        float2 t_ui = float2(wr_ui.x, -wr_ui.y) / max(-wr_ui.z, 1e-6);
+        // Place the HUD/prompts at ~2.5 m convergence during immersive 3D gameplay instead of
+        // optical infinity so eyes fuse button prompts cleanly near close-up doors/NPCs/cars.
+        if ((flags & F_AMBIENT_FILL) != 0u && eye_half > 1e-4)
+        {
+            t_ui.x += ((e == 0) ? -eye_half : eye_half) / 2.5;
+        }
+        float2 raw_uv = (t_ui / float2(tw, th) + 1.0) * 0.5;
         float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
             : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
         if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)

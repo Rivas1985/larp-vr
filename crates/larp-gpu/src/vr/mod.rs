@@ -188,6 +188,7 @@ static GAMEPAD_AIMING: AtomicBool = AtomicBool::new(false);
 static THIRD_PERSON_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THIRD_PERSON_AIMING: AtomicBool = AtomicBool::new(false);
 static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+static IN_CUTSCENE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_third_person_active(on: bool) {
     THIRD_PERSON_ACTIVE.store(on, Ordering::Relaxed);
@@ -200,6 +201,12 @@ pub fn set_in_vehicle(on: bool) {
 }
 pub fn in_vehicle() -> bool {
     IN_VEHICLE.load(Ordering::Relaxed)
+}
+pub fn set_in_cutscene(on: bool) {
+    IN_CUTSCENE.store(on, Ordering::Relaxed);
+}
+pub fn in_cutscene() -> bool {
+    IN_CUTSCENE.load(Ordering::Relaxed)
 }
 pub fn set_gamepad_aiming(aiming: bool) {
     GAMEPAD_AIMING.store(aiming, Ordering::Relaxed);
@@ -524,7 +531,7 @@ pub fn menu_screen_deg() -> u32 {
 }
 
 pub fn set_menu_screen_deg(d: u32) {
-    MENU_SCREEN_DEG.store(if d == 0 { 0 } else { d.clamp(20, 90) }, Ordering::Relaxed);
+    MENU_SCREEN_DEG.store(if d == 0 { 0 } else { d.clamp(20, 100) }, Ordering::Relaxed);
 }
 
 pub fn hand_markers() -> bool {
@@ -1409,17 +1416,15 @@ impl FrameModes {
             let th = ((vfov * 0.5).tan() * screen_scale).clamp(0.20, 2.5);
             (th * aspect, th)
         } else if !head_on {
-            // In-game title/pause menus & cutscenes: a floating screen of a fixed height
-            // (F10 -> VR -> Menu & Cutscene Screen), capped to the title's own vertical FOV so
-            // narrow close-up cutscene lenses are never magnified past 1x; or 0.70x the title's
-            // FOV if set to follow it (`menu_deg == 0`).
+            // In-game title/pause menus & cutscenes: honor the user's chosen screen height
+            // directly (F10 -> VR -> Menu & Cutscene Screen) without shrinking down to narrow
+            // close-up cutscene lenses (e.g. 27 deg). When set to Follow (`menu_deg == 0`),
+            // clamp to a readable minimum so close-up shots never become tiny.
             let deg = menu_deg;
             let th = if deg > 0 {
-                let cap = (deg as f32 * 0.5).to_radians().tan();
-                let title = (vfov * 0.5).tan().clamp(0.20, 2.0);
-                cap.min(title)
+                (deg as f32 * 0.5).to_radians().tan().clamp(0.18, 2.5)
             } else {
-                ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0)
+                (vfov * 0.5).tan().clamp(0.40, 2.0)
             };
             (th * aspect, th)
         } else if fixed_tw > 0.1 {
@@ -3310,7 +3315,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             recenter_gen: RECENTER_GEN.load(Ordering::Relaxed),
         };
 
-        let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open;
+        let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open && !in_cutscene();
         // Re-zero 6DoF origin whenever gameplay head-tracking starts (so headset sitting on desk
         // during loading never leaves the player 0.75 m too tall!).
         if head_on && !was_head_on && frame.position_valid {

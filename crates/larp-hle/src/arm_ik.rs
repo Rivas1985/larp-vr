@@ -124,7 +124,11 @@ pub fn camera(cam: Matrix) {
     if !vr::larp_arms() && INSTANCE.load(Relaxed) == 0 {
         return;
     }
-    let frame = if vr::larp_arms() && crate::firstperson::on() && !vr::in_vehicle() {
+    let frame = if vr::larp_arms()
+        && crate::firstperson::on()
+        && !vr::in_vehicle()
+        && !crate::vehicle::is_cinematic_camera_active()
+    {
         capture(base, cam)
     } else {
         None
@@ -1086,7 +1090,11 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
             return None;
         }
     }
-    if !crate::firstperson::on() || vr::in_vehicle() || !vr::head_tracking_live() {
+    if !crate::firstperson::on()
+        || vr::in_vehicle()
+        || !vr::head_tracking_live()
+        || crate::vehicle::is_cinematic_camera_active()
+    {
         return None;
     }
     let frame = (*ACTOR.lock().unwrap_or_else(|e| e.into_inner()))?;
@@ -1942,6 +1950,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         || !crate::firstperson::on()
         || vr::in_vehicle()
         || !vr::head_tracking_live()
+        || crate::vehicle::is_cinematic_camera_active()
     {
         return;
     }
