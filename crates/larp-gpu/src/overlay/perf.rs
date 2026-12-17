@@ -790,12 +790,7 @@ mod sampler {
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line("Pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
-                let queued = waiting.saturating_sub(making);
-                rows.push(line(
-                    "Compiling",
-                    format!("{making} active, {queued} queued"),
-                    Tone::Fixed,
-                ));
+                rows.push(pipeline_progress(making, waiting));
             }
             Panel { columns: COLUMNS, rows }
         }
@@ -817,6 +812,29 @@ mod sampler {
         assert_eq!(head[0].text, "36");
         assert_eq!(head[1].text, "(72)");
         assert_eq!(head.last().unwrap().text, "27.8 ms");
+    }
+
+    fn pipeline_progress(making: u64, waiting: u64) -> Row {
+        let queued = waiting.saturating_sub(making);
+        let label = "in progress";
+        let room = usize::from(COLUMNS) - label.len() - 1;
+        let mut value = format!("{making} now, {queued} queued");
+        if value.len() > room {
+            value = format!("{making} + {queued} queued");
+        }
+        if value.len() > room {
+            value = if waiting > 999_999_999 { "999M+ left".into() } else { format!("{waiting} left") };
+        }
+        line(label, value, Tone::Fixed)
+    }
+
+    /// What limits the frame rate (`super::super::advisor`): the figure,
+    /// and under it what helps.
+    fn limiter_rows(rows: &mut Vec<Row>, d: &super::super::advisor::Diagnosis) {
+        rows.push(line("Limiter", d.short(), d.tone()));
+        if let Some(tip) = d.tip() {
+            rows.push(Row { band: Band::Plain, spans: vec![right(tip, Tone::Dim)] });
+        }
     }
 
     /// Formats 1–3 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
@@ -872,6 +890,86 @@ mod sampler {
                     let value = &row.spans[1];
                     assert!(row.spans[0].text.len() < value.column as usize);
                     assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+                }
+            }
+        }
+
+        #[test]
+        fn headline_uses_a_second_even_when_the_graph_holds_less() {
+            let now = Instant::now();
+            let mut s = Sampler {
+                session: 0,
+                last: now,
+                times: VecDeque::new(),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::new(),
+                columns: COLUMNS,
+            };
+            // A 100 ms outlier immediately before the window must stay out.
+            s.minute.push_back(100.0);
+            s.minute.extend([10.0; 40]);
+            s.minute.extend([5.0; 120]);
+            s.times.extend(std::iter::repeat_n(5.0, graph(COLUMNS)));
+            let panel = s.panel();
+            let head = &panel.rows[0].spans;
+            assert_eq!(head[0].text, "160");
+            assert_eq!(head.last().unwrap().text, "6.2 ms");
+
+            // At startup only the available intervals contribute.
+            s.minute = VecDeque::from([20.0, 30.0]);
+            s.times.clone_from(&s.minute);
+            let panel = s.panel();
+            assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
+        fn limiter_rows_fit_columns_and_the_simple_panel_shows_only_memory() {
+            use super::super::super::advisor::{Diagnosis, GpuFix, Usage, VramFix};
+            let cases = [
+                Diagnosis::Measuring,
+                Diagnosis::VramFull {
+                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    fix: VramFix::NeuralRendering,
+                },
+                Diagnosis::VramFull {
+                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    fix: VramFix::RayReconstruction,
+                },
+                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
+                Diagnosis::LowMemory { left: 1 << 30, shared: true },
+                Diagnosis::CompilingShaders { left: u64::MAX },
+                Diagnosis::FrameCap { cap: 240 },
+                Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
+                Diagnosis::CpuBound { busy: 54.0, frame_generation: false },
+            ];
+            for d in cases {
+                let mut rows = Vec::new();
+                limiter_rows(&mut rows, &d);
+                assert_eq!(rows.len(), 1 + usize::from(d.tip().is_some()));
+                let figure = &rows[0].spans[1];
+                assert!(rows[0].spans[0].text.len() < figure.column as usize, "{d:?}");
+                for row in &rows {
+                    for span in &row.spans {
+                        assert!(span.column as usize + span.text.chars().count() <= COLUMNS as usize, "{d:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn pipeline_queue_fits_the_expanded_panel() {
+            for waiting in [42, 123_456, u64::MAX] {
+                let row = pipeline_progress(2, waiting);
+                let [label, value] = row.spans.as_slice() else { panic!("expected label and value") };
+                assert_eq!(label.text, "in progress");
+                assert!(label.text.len() < usize::from(value.column));
+                assert_eq!(usize::from(value.column) + value.text.len(), usize::from(COLUMNS));
+                if waiting == 42 {
+                    assert_eq!(value.text, "2 now, 40 queued");
+                } else if waiting == 123_456 {
+                    assert_eq!(value.text, "2 + 123454 queued");
                 }
             }
         }
