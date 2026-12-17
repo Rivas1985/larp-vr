@@ -34,17 +34,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The second dispatch reads the cleared warp. An opaque input makes
     // alpha a coverage mask even if the original backbuffer used zero alpha.
     [branch] if(activeSize.x==0) {
+        static const int2 RING8[8] = {
+            int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
+            int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
+        };
         int2 p=int2(id.xy);
-        // Mask both silhouettes with a 2 px dilation so moving hands/weapons don't
-        // leave a thin ghost halo just outside the near-body bypass cutoff.
+        // Mask both silhouettes with an 8-neighbor 2 px dilation (cardinal + diagonal)
+        // so moving hands/weapons don't leave a thin ghost halo outside the cutoff.
         [branch] if(cutoff>0) {
             float2 at=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
             int2 q=clamp(int2(at),0,int2(priorSize)-1);
             float z=max(priorDepth.Load(int3(q,0)),depth.Load(int3(p,0)));
-            [unroll] for(int k=0;k<4;k++) {
-                int2 dOff=int2((k&1)*4-2,(k&2)*2-2);
-                int2 pq=clamp(q+dOff,0,int2(priorSize)-1);
-                int2 dq=clamp(p+dOff,0,int2(w-1,h-1));
+            [unroll] for(int k=0;k<8;k++) {
+                int2 pq=clamp(q+RING8[k],0,int2(priorSize)-1);
+                int2 dq=clamp(p+RING8[k],0,int2(w-1,h-1));
                 z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
             }
             if(z>=cutoff) {
@@ -57,6 +60,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             static const int STEPS[20] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256};
             float bestZ=2;
             int2 bestQ=p;
+            int bestSide=1;
             bool found=false;
             // Stereo disocclusions are horizontal. Find the exact boundary on each side,
             // step 2-4 px inward to skip the character's 1-3 px anti-aliased/DLSS fringe,
@@ -81,36 +85,49 @@ void main(uint3 id : SV_DispatchThreadID) {
                             }
                         }
                     }
-                    if(sideZ<bestZ) {bestZ=sideZ;bestQ=sideQ;found=true;}
+                    if(sideZ<bestZ) {bestZ=sideZ;bestQ=sideQ;bestSide=side;found=true;}
                     break;
                 }
             }
             float3 fill=color.Load(int3(p,0)).rgb;
             if(found) {
-                // Depth-aware vertical 3-tap blend around the interior background donor
-                // so disocclusion fills stay smooth without single-pixel horizontal streaks.
-                float3 acc=motion.Load(int3(bestQ,0)).rgb;
-                float wsum=1.0;
+                // Edge-preserving despike + bilateral 3-tap vertical blend (dy = -1, 0, +1):
+                // removes isolated 1-px edge speckles while preserving crisp horizontal
+                // structure (brick mortar, trim, horizon lines) that continues inward.
+                float3 c0=motion.Load(int3(bestQ,0)).rgb;
                 float zTol=max(1e-6,bestZ*0.03);
-                [unroll] for(int dy=-2;dy<=2;dy+=4) {
-                    int2 vq=clamp(bestQ+int2(0,dy),0,int2(w-1,h-1));
-                    float4 vd=motion.Load(int3(vq,0));
-                    float vz=depth.Load(int3(vq,0));
-                    if(vd.a>=0.95 && abs(vz-bestZ)<=zTol) {
-                        acc+=vd.rgb;
-                        wsum+=1.0;
+                int2 vqU=clamp(bestQ+int2(0,-1),0,int2(w-1,h-1));
+                int2 vqD=clamp(bestQ+int2(0, 1),0,int2(w-1,h-1));
+                int2 hqI=clamp(bestQ+int2(bestSide*2,0),0,int2(w-1,h-1));
+                float4 vdU=motion.Load(int3(vqU,0));
+                float4 vdD=motion.Load(int3(vqD,0));
+                float4 hdI=motion.Load(int3(hqI,0));
+                bool okU=vdU.a>=0.95 && abs(depth.Load(int3(vqU,0))-bestZ)<=zTol;
+                bool okD=vdD.a>=0.95 && abs(depth.Load(int3(vqD,0))-bestZ)<=zTol;
+                bool okH=hdI.a>=0.95 && abs(depth.Load(int3(hqI,0))-bestZ)<=zTol;
+                if(okU && okD) {
+                    float3 vAvg=0.5*(vdU.rgb+vdD.rgb);
+                    float3 dUD=vdU.rgb-vdD.rgb;
+                    float3 dC=c0-vAvg;
+                    float3 dH=okH ? (c0-hdI.rgb) : float3(0,0,0);
+                    if(dot(dC,dC)>max(0.015,dot(dUD,dUD)*4.0) && (!okH || dot(dH,dH)>0.015)) {
+                        c0=vAvg;
                     }
                 }
+                float3 acc=c0*2.0;
+                float wsum=2.0;
+                if(okU) { float3 d=vdU.rgb-c0; float cw=exp(-dot(d,d)*120.0); acc+=vdU.rgb*cw; wsum+=cw; }
+                if(okD) { float3 d=vdD.rgb-c0; float cw=exp(-dot(d,d)*120.0); acc+=vdD.rgb*cw; wsum+=cw; }
                 fill=acc/wsum;
-                // Prefer the real previous frame of this target eye when its neighborhood
+                // Prefer the real previous frame of this target eye when its 8-neighbor
                 // depth strictly confirms it is the unoccluded background (not a foreground
                 // character silhouette shifted from the previous frame).
                 [branch] if(priorSize.x>0 && priorSize.y>0) {
                     float2 pat=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
                     int2 pq0=clamp(int2(pat),0,int2(priorSize)-1);
                     float pMaxZ=priorDepth.Load(int3(pq0,0));
-                    [unroll] for(int k=0;k<4;k++) {
-                        int2 pq=clamp(pq0+int2((k&1)*4-2,(k&2)*2-2),0,int2(priorSize)-1);
+                    [unroll] for(int k=0;k<8;k++) {
+                        int2 pq=clamp(pq0+RING8[k],0,int2(priorSize)-1);
                         pMaxZ=max(pMaxZ,priorDepth.Load(int3(pq,0)));
                     }
                     if(pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90) {
