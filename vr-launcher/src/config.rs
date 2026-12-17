@@ -22,6 +22,7 @@ pub struct LauncherConfig {
     pub motion_controls: bool,  // Controller Aim
     pub foveated_dlss_pct: i32, // 0 = Off (saved as 100), 20..=95 = box size %
     pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Performance
+    pub adaptive_lod: i32,      // 0=Off, 1=Grass and clutter, 2=Grass, clutter + distance
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
     pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
@@ -62,6 +63,7 @@ impl Default for LauncherConfig {
             motion_controls: true,
             foveated_dlss_pct: 0,
             vrs_mode: 0,
+            adaptive_lod: 2,
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
@@ -287,15 +289,15 @@ const PS5_PRO_VR_PRESET: &[(&str, &str)] = &[
     ("volumetrics_quality", "medium"),
     ("volumetrics_lighting_quality", "medium"),
     ("rt_directional_shadows", "low"),
-    ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "high"),
-    ("shadow_soft_shadows", "high"),
-    ("shadow_alpha_shadow_quality", "high"),
-    ("shadow_alpha_tinted_shadows", "on"),
-    ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "on"),
-    ("shadow_particle_shadows", "on"),
-    ("directional_screen_space_shadow_quality", "2"),
+    ("directional_shadow_quality", "medium"),
+    ("local_shadow_quality", "medium"),
+    ("shadow_soft_shadows", "medium"),
+    ("shadow_alpha_shadow_quality", "medium"),
+    ("shadow_alpha_tinted_shadows", "off"),
+    ("shadow_grass_shadows", "medium"),
+    ("shadow_long_shadows", "off"),
+    ("shadow_particle_shadows", "off"),
+    ("directional_screen_space_shadow_quality", "0"),
 ];
 
 impl LauncherConfig {
@@ -358,6 +360,7 @@ impl LauncherConfig {
             raw_fov_pct.clamp(20, 95)
         };
         cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
+        cfg.adaptive_lod = get_i32(&vr, "adaptive_lod", cfg.adaptive_lod).clamp(0, 2);
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
         cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
@@ -469,6 +472,7 @@ impl LauncherConfig {
                     },
                 ),
                 ("vrs_mode", self.vrs_mode.to_string()),
+                ("adaptive_lod", self.adaptive_lod.to_string()),
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),

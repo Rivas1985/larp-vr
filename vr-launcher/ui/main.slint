@@ -143,6 +143,7 @@ export component MainWindow inherits Window {
     in-out property <bool> motion-controls: true;
     in-out property <int> foveated-dlss-pct: 0; // 0 = Off (writes 100), 20..95 = box size %
     in-out property <int> vrs-mode: 0;
+    in-out property <int> adaptive-lod: 2;
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
@@ -685,6 +686,20 @@ export component MainWindow inherits Window {
                                     "Performance (Tight + 4x4)"
                                 ];
                                 current-index <=> root.vrs-mode;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Adaptive LOD";
+                            subtitle: "Scales grass, clutter, and draw distance to help sustain your target VR framerate.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Off",
+                                    "Grass and clutter",
+                                    "Grass, clutter + distance"
+                                ];
+                                current-index <=> root.adaptive-lod;
                             }
                         }
 
