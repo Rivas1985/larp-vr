@@ -16,7 +16,7 @@ mod stereo;
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
+pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
 pub mod pose_export;
@@ -1015,6 +1015,7 @@ pub fn save_settings() {
          camera_prediction = {}\n\
          afw_near = {}\n\
          hybrid_fill = {}\n\
+         hybrid_reflect = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1060,6 +1061,7 @@ pub fn save_settings() {
         camera_prediction(),
         afw_near(),
         hybrid_fill(),
+        hybrid_reflect(),
         wrist_pitch_deg(),
         tracked_hands(),
         fps_lock_mode(),
@@ -1141,6 +1143,7 @@ fn load_saved_settings() {
             "camera_prediction" => if let Ok(n) = val.parse::<u32>() { set_camera_prediction(n); loaded += 1; },
             "afw_near" => if let Ok(n) = val.parse::<u32>() { set_afw_near(n); loaded += 1; },
             "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
+            "hybrid_reflect" => if let Ok(n) = val.parse::<u32>() { set_hybrid_reflect(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {

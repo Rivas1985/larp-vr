@@ -162,7 +162,8 @@ impl Hybrid {
                         }
                         params[11 + 4 * i] = dot(&diff, &b[i]);
                     }
-                    params[22] = 1.;
+                    // 2 = camera history plus the view-dependent (mirror/reflection) search.
+                    params[22] = if crate::vr::hybrid_reflect() != 0 { 2. } else { 1. };
                 }
             }
             // Each dispatch table is immutable until the worker fence retires.

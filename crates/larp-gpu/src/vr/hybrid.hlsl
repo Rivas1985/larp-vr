@@ -54,6 +54,46 @@ float errorRGB(float3 a,float3 b) {
     return max(d.x,max(d.y,d.z));
 }
 
+float readSrcZ(int2 sp) {
+    float2 uv=(float2(clamp(sp,int2(0,0),int2(width-1,height-1)))+0.5)/float2(width,height);
+    int2 at=clamp(int2(uv*activeSize-jitter),0,int2(activeSize)-1);
+    return invZ(depth.Load(int3(at,0)));
+}
+
+// Worst per-channel error of a small cross patch: latest around `a`, prior around `b`.
+float patchError(float2 a,float2 b) {
+    float2 px=float2(2.0/width,0), py=float2(0,1.0/height);
+    float e=errorRGB(latest.SampleLevel(linearClamp,a,0).rgb,prior.SampleLevel(linearClamp,b,0).rgb);
+    e=max(e,errorRGB(latest.SampleLevel(linearClamp,a-px,0).rgb,prior.SampleLevel(linearClamp,b-px,0).rgb));
+    e=max(e,errorRGB(latest.SampleLevel(linearClamp,a+px,0).rgb,prior.SampleLevel(linearClamp,b+px,0).rgb));
+    e=max(e,errorRGB(latest.SampleLevel(linearClamp,a-py,0).rgb,prior.SampleLevel(linearClamp,b-py,0).rgb));
+    e=max(e,errorRGB(latest.SampleLevel(linearClamp,a+py,0).rgb,prior.SampleLevel(linearClamp,b+py,0).rgb));
+    return e;
+}
+
+// See stableEdge. `old` is where this eye's last real view saw the surface point.
+float4 viewDependent(float2 uv,float2 old,float z,float4 fresh) {
+    float d=shift*z; // full surface disparity in output pixels
+    float2 freshSrc=uv-float2(d/width,0);
+    float freshErr=patchError(freshSrc,old);
+    if(freshErr<0.06) return fresh;
+    float best=freshErr;
+    float2 bestSrc=freshSrc;
+    [unroll] for(int i=0;i<5;i++) {
+        float t=i*0.2; // 0 = reflected scene far away, 0.8 = close behind the surface
+        float2 cand=uv-float2(d*t/width,0);
+        if(cand.x<=0 || cand.x>=1) continue;
+        // Stay on the same reflective surface: never pull color from another object.
+        if(abs(readSrcZ(int2(cand*float2(width,height)))-z)>0.04*z) continue;
+        float e=patchError(cand,old);
+        if(e<best) { best=e; bestSrc=cand; }
+    }
+    // Only a clear match: a far better fit than the surface shift, and close to
+    // what this eye really saw. Anything else keeps the normal projection.
+    if(best<min(0.05,freshErr*0.4)) return latest.SampleLevel(linearClamp,bestSrc,0);
+    return fresh;
+}
+
 // Depth alone can place a stationary edge at a different column every
 // other frame. Reproject the real destination eye to the current pose.
 // Accept a small horizontal disparity correction only if both sides of
@@ -104,13 +144,18 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
             if(max(errorRGB(a,refColor.rgb),errorRGB(b,fresh.rgb))<limit)
                 return refColor;
         }
+        // Mirrors, reflections and specular highlights are view-dependent: in the
+        // other eye they sit at the disparity of the reflected scene (a far street
+        // seen in a mirror has almost none), not at the surface's. Shifting them by
+        // the surface depth puts this eye's copy ~surface-disparity off, and since
+        // the eyes swap roles every frame the reflection jumps sideways and back.
+        // Search shifts from none to the surface's for the one whose current color
+        // matches this eye's own last real view on the same surface.
+        [branch] if(hasCamera>1.5 && delta>0.06) {
+            return viewDependent(uv,old,z,fresh);
+        }
     }
     return fresh;
-}
-float readSrcZ(int2 sp) {
-    float2 uv=(float2(clamp(sp,int2(0,0),int2(width-1,height-1)))+0.5)/float2(width,height);
-    int2 at=clamp(int2(uv*activeSize-jitter),0,int2(activeSize)-1);
-    return invZ(depth.Load(int3(at,0)));
 }
 
 float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
