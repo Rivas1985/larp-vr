@@ -405,7 +405,7 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// Latest polled OpenXR VR controller state (sticks, triggers, grips, face/menu buttons).
-/// Emulated Xbox console profile (`0 = Xbox Series X`, `1 = Xbox Series S`; takes effect on next launch).
+/// Emulated console / preset profile (`0 = Xbox Series X`, `1 = Xbox Series S`, `2 = PS5 Pro (VR-Tuned)`).
 static VR_CONSOLE_PROFILE: AtomicU32 = AtomicU32::new(0);
 /// VR D-Pad & Menu modifier choice (`0 = Thumbrest`, `1 = A + B Touch`, `2 = Both`).
 static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
@@ -449,7 +449,7 @@ pub fn console_profile() -> u32 {
 }
 
 pub fn set_console_profile(v: u32) {
-    VR_CONSOLE_PROFILE.store(v.min(1), Ordering::Relaxed);
+    VR_CONSOLE_PROFILE.store(v.min(2), Ordering::Relaxed);
 }
 
 pub fn dpad_mod_mode() -> u32 {
@@ -657,21 +657,31 @@ fn lock_label() -> &'static str {
     }
 }
 
-/// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
-pub fn saved_console_is_series_s() -> bool {
+/// Reads `console_profile` from `vr_settings.ini` at boot before the title starts
+/// (`0 = Xbox Series X`, `1 = Xbox Series S`, `2 = PS5 Pro (VR-Tuned)`).
+pub fn saved_console_profile() -> u32 {
     let Ok(text) = std::fs::read_to_string(vr_settings_path()) else {
-        return false;
+        return 0;
     };
     for raw in text.lines() {
         let line = raw.trim();
         if let Some((k, v)) = line.split_once('=') {
             if k.trim() == "console_profile" {
                 let val = v.trim().to_ascii_lowercase();
-                return matches!(val.as_str(), "1" | "series-s" | "seriess" | "s" | "true");
+                return match val.as_str() {
+                    "1" | "series-s" | "seriess" | "s" | "true" => 1,
+                    "2" | "ps5-pro" | "ps5pro" | "ps5" | "pro" => 2,
+                    _ => 0,
+                };
             }
         }
     }
-    false
+    0
+}
+
+/// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
+pub fn saved_console_is_series_s() -> bool {
+    saved_console_profile() == 1
 }
 
 /// Latest packed VR controller rumble amplitudes from `larp-hle` (`(left_u16 << 16) | right_u16`).

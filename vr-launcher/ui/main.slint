@@ -154,7 +154,6 @@ export component MainWindow inherits Window {
     in-out property <bool> pose-export: false;
 
     // Graphics & Advanced
-    in-out property <int> graphics-preset: 0;
     in-out property <int> vr-resolution-idx: 6;
     in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
@@ -584,19 +583,6 @@ export component MainWindow inherits Window {
                         spacing: 14px;
 
                         SettingRow {
-                            title: "Graphics Preset";
-                            subtitle: "PS5 Pro (VR-Tuned) boosts textures, water, hair & shadows while skipping heavy RR, ultra BVH, RT shadows & tree tessellation.";
-                            ComboBox {
-                                width: 250px;
-                                model: [
-                                    "Default (Console / Custom)",
-                                    "PS5 Pro (VR-Tuned)"
-                                ];
-                                current-index <=> root.graphics-preset;
-                            }
-                        }
-
-                        SettingRow {
                             title: "VR Output Resolution";
                             subtitle: "Used when clicking Launch in VR. OpenXR swapchain auto-matches 1:1.";
                             ComboBox {
@@ -719,10 +705,10 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Console Profile";
-                            subtitle: "Target console hardware graphics tier.";
+                            subtitle: "PS5 Pro (VR-Tuned) runs Series X with higher textures, water, hair & shadows (no heavy RR/ultra BVH/RT shadows).";
                             ComboBox {
                                 width: 250px;
-                                model: ["Xbox Series X", "Xbox Series S"];
+                                model: ["Xbox Series X", "Xbox Series S", "PS5 Pro (VR-Tuned)"];
                                 current-index <=> root.console-profile;
                             }
                         }

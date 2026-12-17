@@ -77,6 +77,71 @@ const VR_MENU_SCREEN_STEPS: &[u32] = &[30, 35, 40, 45, 50, 55, 60, 0];
 const VR_HUD_STEPS: &[f32] = &[0.30, 0.35, 0.40, 0.45, 0.50, 0.56, 0.62, 0.68, 0.75, 0.82, 0.90, 1.00];
 const VR_FOV_DLSS_STEPS: &[u32] = &[100, 75, 65, 55, 45, 35, 25];
 
+/// VR-tuned adaptation of the PS5 Pro quality preset (from larp-more-better).
+/// Boots on Series X and raises crisp textures, surface detail, water, hair, and raster
+/// shadows while skipping heavy VR GPU killers (Ray Reconstruction, ultra BVH, RT dynamic/LOD
+/// shadows, unclamped full-res volumetrics, and tree tessellation) and turning motion blur off.
+const PS5_PRO_VR_PRESET: &[(&str, &str)] = &[
+    ("motion_blur", "off"),
+    ("async_compute_enabled", "off"),
+    ("tree_tessellation_enabled", "off"),
+    ("texture_quality", "high"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("weapon_max_texture_quality", "high"),
+    ("decoration_resolution_shift", "0"),
+    ("texture_streaming_quality", "medium"),
+    ("timecycle_quality", "medium"),
+    ("lighting_quality", "high"),
+    ("particle_quality", "high"),
+    ("subsurface_scatter_quality", "high"),
+    ("tessellation", "high"),
+    ("decal_quality", "high"),
+    ("deepsurface_quality", "high"),
+    ("pom_quality", "high"),
+    ("damage_models_enabled", "on"),
+    ("fur_display_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("map_msaa", "on"),
+    ("water_quality", "high"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("volumetrics_quality", "medium"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("rt_directional_shadows", "low"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("directional_screen_space_shadow_quality", "2"),
+];
+
+fn apply_ps5_pro_vr_preset(s: &mut State, enable: bool) {
+    for &(key, val) in PS5_PRO_VR_PRESET {
+        let Some(o) = s.opts.iter().position(|opt| opt.def.key == key) else {
+            continue;
+        };
+        let pick = if enable {
+            s.opts[o]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text.eq_ignore_ascii_case(val))
+        } else {
+            None
+        };
+        change(s, o, pick);
+    }
+}
+
 fn nearest_u32(steps: &[u32], val: u32) -> usize {
     steps.iter().enumerate().min_by_key(|(_, a)| a.abs_diff(val)).map_or(0, |(i, _)| i)
 }
@@ -224,6 +289,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             vec![
                 if booted_s { "Xbox Series X (Restart)".into() } else { "Xbox Series X".into() },
                 if booted_s { "Xbox Series S".into() } else { "Xbox Series S (Restart)".into() },
+                if booted_s { "PS5 Pro (VR-Tuned, Restart)".into() } else { "PS5 Pro (VR-Tuned)".into() },
             ]
         }
         VrRow::Resolution => {
@@ -352,7 +418,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
     match r {
         VrRow::FirstPerson => usize::from(crate::firstperson::on()),
         VrRow::DisplayMode => (vr::display_mode() as usize).min(4),
-        VrRow::ConsoleProfile => (vr::console_profile() as usize).min(1),
+        VrRow::ConsoleProfile => (vr::console_profile() as usize).min(2),
         VrRow::Resolution => resolution_opt(s).map_or(0, |o| {
             let indices = vr_resolution_indices(s);
             let default_pos = indices
@@ -412,8 +478,19 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         }
         VrRow::DisplayMode => vr::set_display_mode(idx as u32),
         VrRow::ConsoleProfile => {
-            vr::set_console_profile(idx as u32);
-            s.menu.note = Some("Console Profile saved — takes effect on next restart.".to_owned());
+            let prev = vr::console_profile();
+            let next = (idx as u32).min(2);
+            vr::set_console_profile(next);
+            if next == 2 {
+                apply_ps5_pro_vr_preset(s, true);
+            } else if prev == 2 {
+                apply_ps5_pro_vr_preset(s, false);
+            }
+            s.menu.note = Some(if next == 2 {
+                "PS5 Pro (VR-Tuned) applied — restart for full effect if switching from Series S.".to_owned()
+            } else {
+                "Console Profile saved — takes effect on next restart.".to_owned()
+            });
         }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
@@ -550,7 +627,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
     match r {
         VrRow::FirstPerson => ("Camera Perspective", "Toggle First Person and Third Person live (or press F7)."),
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
-        VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X and Xbox Series S (lighter graphics/LODs for higher FPS). Takes effect on next launch."),
+        VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "Kestrel Hybrid projects the newest eye over the previous opposite eye using depth. DLSS FG adds intermediate pairs to Hybrid or PureDark AFW."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono."),

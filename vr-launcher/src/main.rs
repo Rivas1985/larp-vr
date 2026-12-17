@@ -54,7 +54,6 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
         .iter()
         .position(|r| r.eq_ignore_ascii_case(cfg.flat_resolution.trim()))
         .unwrap_or(3) as i32;
-    ui.set_graphics_preset(cfg.graphics_preset);
     ui.set_vr_resolution_idx(vr_res_idx);
     ui.set_flat_resolution_idx(flat_res_idx);
     ui.set_upscaler(cfg.upscaler);
@@ -87,7 +86,6 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
     cfg.pose_export = ui.get_pose_export();
 
-    cfg.graphics_preset = ui.get_graphics_preset();
     cfg.vr_resolution = config::VR_RESOLUTIONS
         .get(ui.get_vr_resolution_idx() as usize)
         .copied()

@@ -25,7 +25,7 @@ pub struct LauncherConfig {
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
     pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
-    pub console_profile: i32,   // 0=Series X, 1=Series S
+    pub console_profile: i32,   // 0=Xbox Series X, 1=Xbox Series S, 2=PS5 Pro (VR-Tuned)
     pub perf_overlay: i32,      // 0=Off, 1=Small, 2=Full
     pub ipd_mm: f32,
     pub world_scale: f32,
@@ -40,7 +40,6 @@ pub struct LauncherConfig {
     pub neural_rendering_scale: i32, // 0=default, 1=100%, 2=75%, 3=50%, 4=25%
 
     // launcher_env.ini (passed as env vars to larp.exe)
-    pub graphics_preset: i32, // 0=Default (Console / Custom), 1=PS5 Pro (VR-Tuned)
     pub roomstep: bool,
     pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
     pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
@@ -77,7 +76,6 @@ impl Default for LauncherConfig {
             frame_rate: 3,
             neural_rendering: 0,
             neural_rendering_scale: 0,
-            graphics_preset: 0,
             roomstep: true,
             veh_tilt_pct: 100,
             defer_lists: 0,
@@ -363,7 +361,7 @@ impl LauncherConfig {
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
         cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
-        cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 1);
+        cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 2);
         cfg.perf_overlay = get_i32(&vr, "perf_overlay", cfg.perf_overlay).clamp(0, 2);
         cfg.ipd_mm = get_f32(&vr, "ipd_mm", cfg.ipd_mm).clamp(50.0, 78.0);
         cfg.world_scale = get_f32(&vr, "world_scale", cfg.world_scale).clamp(0.5, 2.0);
@@ -418,7 +416,9 @@ impl LauncherConfig {
         {
             cfg.flat_resolution = v.clone();
         }
-        cfg.graphics_preset = get_i32(&env, "graphics_preset", 0).clamp(0, 1);
+        if cfg.console_profile == 0 && get_i32(&env, "graphics_preset", 0) == 1 {
+            cfg.console_profile = 2;
+        }
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 100).clamp(0, 100);
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
@@ -444,8 +444,14 @@ impl LauncherConfig {
             let _ = fs::write(app_dir.join("game_path.txt"), format!("{s}\r\n"));
         }
 
+        let vr_path = app_dir.join("vr_settings.ini");
+        let prev_profile = parse_ini_map(&vr_path)
+            .get("console_profile")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+
         update_ini_preserving(
-            &app_dir.join("vr_settings.ini"),
+            &vr_path,
             None,
             &[
                 ("stereo_mode", self.stereo_mode.to_string()),
@@ -511,10 +517,11 @@ impl LauncherConfig {
             .to_string();
 
         let env_path = app_dir.join("launcher_env.ini");
-        let prev_preset = parse_ini_map(&env_path)
+        let prev_legacy = parse_ini_map(&env_path)
             .get("graphics_preset")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
+        let was_ps5_pro = prev_profile == 2 || prev_legacy == 1;
 
         let mut pic_updates: Vec<(&str, String)> = vec![
             ("resolution", res),
@@ -524,13 +531,13 @@ impl LauncherConfig {
             ("neural_rendering", nr),
             ("neural_rendering_scale", nr_scale),
         ];
-        if self.graphics_preset == 1 {
+        if self.console_profile == 2 {
             for &(k, v) in PS5_PRO_VR_PRESET {
                 pic_updates.push((k, v.to_string()));
             }
-        } else if prev_preset == 1 {
-            // Switching back from PS5 Pro (VR-Tuned) to Default restores its keys cleanly
-            // without touching manual edits when staying on Default.
+        } else if was_ps5_pro {
+            // Switching away from PS5 Pro (VR-Tuned) restores its keys cleanly
+            // without touching manual edits when staying on Series X or S.
             for &(k, _) in PS5_PRO_VR_PRESET {
                 pic_updates.push((k, "default".to_string()));
             }
@@ -544,7 +551,7 @@ impl LauncherConfig {
             &[
                 ("vr_resolution", self.vr_resolution.trim().to_string()),
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
-                ("graphics_preset", self.graphics_preset.to_string()),
+                ("graphics_preset", "0".to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
                 ("defer_lists", self.defer_lists.to_string()),

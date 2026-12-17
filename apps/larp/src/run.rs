@@ -112,14 +112,24 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    let saved_profile = larp_gpu::vr::saved_console_profile();
     let console = console.unwrap_or_else(|| {
-        if larp_gpu::vr::saved_console_is_series_s() {
+        if saved_profile == 1 {
             Console::SeriesS
         } else {
             Console::SeriesX
         }
     });
-    larp_gpu::vr::set_console_profile(u32::from(matches!(console, Console::SeriesS)));
+    let active_profile = match console {
+        Console::SeriesS => 1,
+        Console::SeriesX if saved_profile == 2 => 2,
+        Console::SeriesX => 0,
+    };
+    larp_gpu::vr::set_console_profile(active_profile);
+    if active_profile == 2 && std::env::var_os("LARP_ANISOTROPY").is_none() {
+        // SAFETY: invoked before title threads start.
+        unsafe { std::env::set_var("LARP_ANISOTROPY", "16") };
+    }
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
