@@ -29,6 +29,7 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+mod quest;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,10 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Meta Quest Touch controllers' buttons (grips as the shoulders) in
+    /// place of the title's Xbox pictures; never a look of its own, see
+    /// [`hook::pad_look`].
+    Quest,
 }
 
 impl Style {
@@ -53,6 +58,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Quest => quest::quest(movie, glyph),
         }
     }
 }
@@ -732,7 +738,8 @@ pub(crate) const ICON_CLASS: &[u8] = b"platform_xbsx.input_icons.Main_Button_";
 /// place of `platform_xbsx`: `None` for the title's own Xbox pictures.
 pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
     match style {
-        None => b"platform_xbox",
+        // Quest buttons only ever stand in for the Xbox pictures.
+        None | Some(Style::Quest) => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
     }

@@ -206,6 +206,8 @@ pub fn run(
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    //   `quest` (also `meta`, `touch`) is `auto` with Meta Quest Touch buttons
+    //   drawn in place of the Xbox pictures, for the VR controllers.
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
@@ -214,6 +216,7 @@ pub fn run(
             .map(|s| s.trim().to_ascii_lowercase());
         enum SelectedPrompts {
             Auto,
+            Quest,
             Fixed(Style),
             Off,
         }
@@ -222,8 +225,10 @@ pub fn run(
             Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
             Some("auto") => SelectedPrompts::Auto,
+            Some("quest" | "meta" | "touch") => SelectedPrompts::Quest,
             _ => match mnk::prompt_mode() {
                 PromptMode::Auto => SelectedPrompts::Auto,
+                PromptMode::Quest => SelectedPrompts::Quest,
                 PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
                 PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
                 PromptMode::Xbox => SelectedPrompts::Off,
@@ -233,8 +238,12 @@ pub fn run(
             larp_game::prompts::use_bound_keys(mnk::bound_keys());
         }
         if let Some(b) = larp_game::identify(&hash) {
+            let quest = matches!(selected, SelectedPrompts::Quest);
+            if quest {
+                larp_game::prompts::hook::pad_look(Style::Quest);
+            }
             match selected {
-                SelectedPrompts::Auto => {
+                SelectedPrompts::Auto | SelectedPrompts::Quest => {
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
                         Some(Style::PlayStation)
                     } else if larp_hle::modules::gameinput::xinput_connected() {
@@ -262,6 +271,7 @@ pub fn run(
                             pick,
                         )
                     } {
+                        Ok(()) if quest => println!("prompts        live auto (KBM / PlayStation / Meta Quest): hook placed"),
                         Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
                         Err(refused) => println!("prompts        live auto: {refused}"),
                     }
@@ -270,6 +280,7 @@ pub fn run(
                     let label = match style {
                         Style::PlayStation => "PlayStation symbols",
                         Style::KeyCaps => "Keyboard key caps",
+                        Style::Quest => "Meta Quest buttons",
                     };
                     let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
                     // SAFETY: image is mapped and no title threads run yet.

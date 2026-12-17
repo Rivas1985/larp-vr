@@ -23,10 +23,10 @@ use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 
 /// A point in twips, y down, before it is rounded.
-type Twips = [f64; 2];
+pub(super) type Twips = [f64; 2];
 
 /// The middle of an icon's cell, where the key caps are drawn too.
-const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
+pub(super) const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
 
 /// The share of its disc a letter of the title's button pictures takes
 /// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
@@ -84,7 +84,7 @@ const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
+pub(super) enum Symbol {
     Cross,
     Circle,
     Square,
@@ -93,7 +93,7 @@ enum Symbol {
 
 /// What an icon becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Redraw {
+pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
     /// The back shape becomes a tag in the frame's colour and the front
@@ -155,7 +155,7 @@ fn turning(points: &[Twips]) -> f64 {
 
 /// A closed polygon through `points`, turned clockwise for a filled outline
 /// or the other way for a hole, as [`gfx::shape`] fills them.
-fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
+pub(super) fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
     let mut points = points.to_vec();
     if (turning(&points) > 0.0) != filled {
         points.reverse();
@@ -172,7 +172,7 @@ fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
 }
 
 /// A circle of eight curves, clockwise when `filled`.
-fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
+pub(super) fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     const CURVES: u32 = 8;
     let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
     let reach = radius / (step / 2.0).cos();
@@ -452,7 +452,7 @@ fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
 }
 
 /// The left, top, right and bottom edges of a shape or of contours.
-type Room = [f64; 4];
+pub(super) type Room = [f64; 4];
 
 fn middle([left, top, right, bottom]: Room) -> Twips {
     [(left + right) / 2.0, (top + bottom) / 2.0]
@@ -484,7 +484,7 @@ fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmP
 
 /// `text` from `glyphs`, as large as fits in `room` and centred in it,
 /// each character's contours apart.
-fn lettering(
+pub(super) fn lettering(
     text: &str,
     glyphs: &HashMap<char, Glyph>,
     room: Room,
@@ -504,7 +504,7 @@ fn lettering(
 
 // Every point lies near the title's own icons, so the conversion keeps it.
 #[expect(clippy::cast_possible_truncation, reason = "a position near one icon")]
-fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
+pub(super) fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
     contours
         .iter()
         .map(|contour| {
@@ -574,7 +574,7 @@ fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
 const READABLE: f64 = 96.0;
 
 /// A shape's room and the colour of its fill, when that is one colour.
-fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
+pub(super) fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
     let look = movie.shape_look(shape)?;
     let room = [look.low.x, look.low.y, look.high.x, look.high.y].map(f64::from);
     (room[2] > room[0] && room[3] > room[1]).then_some((room, look.rgba?))
@@ -582,7 +582,7 @@ fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
 
 /// The new bodies of one icon's shapes, back to front; `None` when the icon
 /// keeps its picture.
-fn redrawn(
+pub(super) fn redrawn(
     movie: &Movie,
     redraw: Redraw,
     shapes: &[u16],
