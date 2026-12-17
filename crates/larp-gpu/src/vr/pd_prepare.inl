@@ -39,15 +39,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
         };
         int2 p=int2(id.xy);
-        // Mask both silhouettes with an 8-neighbor 2 px dilation (cardinal + diagonal)
-        // so moving hands/weapons don't leave a thin ghost halo outside the cutoff.
+        // Mask both silhouettes with a 12-tap 4 px dilation (2 px inner cardinal +
+        // 4 px outer cardinal/diagonal) so fast-moving hands/weapons don't leave a
+        // ghost halo outside the near-body bypass cutoff without skipping thin fingers.
         [branch] if(cutoff>0) {
+            static const int2 CUT12[12] = {
+                int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
+                int2(-4,0), int2(4,0), int2(0,-4), int2(0,4),
+                int2(-3,-3), int2(3,-3), int2(-3,3), int2(3,3)
+            };
             float2 at=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
             int2 q=clamp(int2(at),0,int2(priorSize)-1);
             float z=max(priorDepth.Load(int3(q,0)),depth.Load(int3(p,0)));
-            [unroll] for(int k=0;k<8;k++) {
-                int2 pq=clamp(q+RING8[k],0,int2(priorSize)-1);
-                int2 dq=clamp(p+RING8[k],0,int2(w-1,h-1));
+            [unroll] for(int k=0;k<12;k++) {
+                int2 pq=clamp(q+CUT12[k],0,int2(priorSize)-1);
+                int2 dq=clamp(p+CUT12[k],0,int2(w-1,h-1));
                 z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
             }
             if(z>=cutoff) {
@@ -135,7 +141,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                     }
                 }
             }
-            if(pixel.a<0.5) {
+            // Replace partial-alpha pixels at background depth directly with the clean
+            // interior fill (they are hole-border pixels carrying foreground/DLSS bleed),
+            // while keeping smooth alpha blending on closer foreground silhouette edges.
+            float pz=depth.Load(int3(p,0));
+            if(pixel.a<0.5 || (found && pz<=bestZ*1.03+1e-5)) {
                 pixel=float4(fill,1);
             } else {
                 pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
