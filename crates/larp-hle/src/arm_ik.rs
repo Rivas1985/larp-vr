@@ -1780,6 +1780,10 @@ struct Binding {
     key: SocketKey,
     seen: Instant,
     local: [V; 4],
+    /// Distance from the animated wrist (`wrist.from`) to the prop when `local` was latched.
+    /// If the draw animation brings the weapon closer to the palm on subsequent frames, we
+    /// re-latch so weapons never freeze floating mid-draw away from the fingers.
+    anim_dist: f32,
 }
 static BINDINGS: Mutex<[Option<Binding>; 2]> = Mutex::new([None, None]);
 
@@ -1794,6 +1798,18 @@ impl Binding {
         time: Instant,
         wrist: &Wrist,
         body: Matrix,
+        rows: Matrix,
+    ) -> Option<Matrix> {
+        Self::place_with_anim_body(slot, key, time, wrist, body, body, rows)
+    }
+
+    fn place_with_anim_body(
+        slot: &mut Option<Self>,
+        key: SocketKey,
+        time: Instant,
+        wrist: &Wrist,
+        anim_body: Matrix,
+        body: Matrix,
         mut rows: Matrix,
     ) -> Option<Matrix> {
         let axes = basis(body)?;
@@ -1804,10 +1820,34 @@ impl Binding {
                 scale(axes[2], v[2]),
             )
         };
-        if !slot.as_ref().is_some_and(|b| b.fresh(key, time)) {
-            let posed = wrist.transform(body, rows)?;
-            let relative = |v: V| qrot(conj(wrist.rotation), axes.map(|a| dot(a, v)));
-            let offset = relative(sub(sub(world(posed[3]), origin), world_dir(wrist.to)));
+        let anim_axes = basis(anim_body)?;
+        let anim_origin = world(anim_body[3]);
+        let anim_rel = sub(world(rows[3]), anim_origin);
+        let anim_dist = length(sub(
+            anim_axes.map(|a| dot(a, anim_rel)),
+            wrist.from,
+        ));
+        let needs_latch = match slot.as_ref() {
+            Some(b) if b.fresh(key, time) => {
+                // Only re-latch if the previous latch was floating mid-draw (> 9 cm from the
+                // wrist) and the draw animation has now brought the weapon closer to the palm.
+                b.anim_dist > 0.09 && anim_dist.is_finite() && anim_dist + 0.004 < b.anim_dist
+            }
+            _ => true,
+        };
+        if needs_latch {
+            let posed = wrist.transform(anim_body, rows)?;
+            let anim_world_dir = |v: V| {
+                add(
+                    add(scale(anim_axes[0], v[0]), scale(anim_axes[1], v[1])),
+                    scale(anim_axes[2], v[2]),
+                )
+            };
+            let relative = |v: V| qrot(conj(wrist.rotation), anim_axes.map(|a| dot(a, v)));
+            let offset = relative(sub(
+                sub(world(posed[3]), anim_origin),
+                anim_world_dir(wrist.to),
+            ));
             let local = [
                 relative(xyz(posed[0])),
                 relative(xyz(posed[1])),
@@ -1818,6 +1858,7 @@ impl Binding {
                 key,
                 seen: time,
                 local,
+                anim_dist,
             });
         }
         let binding = slot.as_mut()?;
@@ -2010,9 +2051,9 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let refreshed = goal.and_then(|target| w.motion.refreshed(target));
         let wrist = refreshed.as_ref().unwrap_or(&w.motion);
         let new = if own >= 0 {
-            Binding::place(slot, key, w.when, wrist, body, rows)
+            Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows)
         } else {
-            wrist.transform(body, rows)
+            wrist.transform(w.body, rows)
         };
         drop(bindings);
         if let Some(mut new) = new {
