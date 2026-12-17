@@ -35,35 +35,94 @@ void main(uint3 id : SV_DispatchThreadID) {
     // alpha a coverage mask even if the original backbuffer used zero alpha.
     [branch] if(activeSize.x==0) {
         int2 p=int2(id.xy);
-        // Mask both silhouettes. One covers the old hand, the other
-        // removes its displaced AFW copy when the hand is moving.
+        // Mask both silhouettes with a 2 px dilation so moving hands/weapons don't
+        // leave a thin ghost halo just outside the near-body bypass cutoff.
         [branch] if(cutoff>0) {
             float2 at=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
             int2 q=clamp(int2(at),0,int2(priorSize)-1);
             float z=max(priorDepth.Load(int3(q,0)),depth.Load(int3(p,0)));
+            [unroll] for(int k=0;k<4;k++) {
+                int2 dOff=int2((k&1)*4-2,(k&2)*2-2);
+                int2 pq=clamp(q+dOff,0,int2(priorSize)-1);
+                int2 dq=clamp(p+dOff,0,int2(w-1,h-1));
+                z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
+            }
             if(z>=cutoff) {
                 result[id.xy]=float4(prior.Load(int3(p,0)).rgb,1);
                 return;
             }
         }
         float4 pixel=motion.Load(int3(p,0));
-        [branch] if(pixel.a < .5) {
+        [branch] if(pixel.a < 0.99) {
+            static const int STEPS[20] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256};
             float bestZ=2;
-            float3 fill=color.Load(int3(p,0)).rgb;
-            // Stereo disocclusions are horizontal. Prefer the farther side
-            // of the boundary, keeping the closest donor at similar depth.
+            int2 bestQ=p;
+            bool found=false;
+            // Stereo disocclusions are horizontal. Find the exact boundary on each side,
+            // step 2-4 px inward to skip the character's 1-3 px anti-aliased/DLSS fringe,
+            // and pick the farther (smaller reverse-Z) background side.
             [unroll] for(int side=-1;side<=1;side+=2) {
-                [loop] for(int step=1;step<=256;step*=2) {
+                [loop] for(int si=0;si<20;si++) {
+                    int step=STEPS[si];
                     int2 q=p+int2(side*step,0);
                     if(q.x<0 || q.x>=int(w)) break;
                     float4 donor=motion.Load(int3(q,0));
-                    if(donor.a<.5) continue;
-                    float z=depth.Load(int3(q,0));
-                    if(z<bestZ) {bestZ=z;fill=donor.rgb;}
+                    if(donor.a<0.95) continue;
+                    float sideZ=depth.Load(int3(q,0));
+                    int2 sideQ=q;
+                    [unroll] for(int m=2;m<=4;m+=2) {
+                        int2 mq=p+int2(side*(step+m),0);
+                        if(mq.x>=0 && mq.x<int(w)) {
+                            float4 md=motion.Load(int3(mq,0));
+                            float mz=depth.Load(int3(mq,0));
+                            if(md.a>=0.95 && mz<=sideZ*1.01+1e-6) {
+                                sideZ=mz;
+                                sideQ=mq;
+                            }
+                        }
+                    }
+                    if(sideZ<bestZ) {bestZ=sideZ;bestQ=sideQ;found=true;}
                     break;
                 }
             }
-            pixel=float4(fill,1);
+            float3 fill=color.Load(int3(p,0)).rgb;
+            if(found) {
+                // Depth-aware vertical 3-tap blend around the interior background donor
+                // so disocclusion fills stay smooth without single-pixel horizontal streaks.
+                float3 acc=motion.Load(int3(bestQ,0)).rgb;
+                float wsum=1.0;
+                float zTol=max(1e-6,bestZ*0.03);
+                [unroll] for(int dy=-2;dy<=2;dy+=4) {
+                    int2 vq=clamp(bestQ+int2(0,dy),0,int2(w-1,h-1));
+                    float4 vd=motion.Load(int3(vq,0));
+                    float vz=depth.Load(int3(vq,0));
+                    if(vd.a>=0.95 && abs(vz-bestZ)<=zTol) {
+                        acc+=vd.rgb;
+                        wsum+=1.0;
+                    }
+                }
+                fill=acc/wsum;
+                // Prefer the real previous frame of this target eye when its neighborhood
+                // depth strictly confirms it is the unoccluded background (not a foreground
+                // character silhouette shifted from the previous frame).
+                [branch] if(priorSize.x>0 && priorSize.y>0) {
+                    float2 pat=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
+                    int2 pq0=clamp(int2(pat),0,int2(priorSize)-1);
+                    float pMaxZ=priorDepth.Load(int3(pq0,0));
+                    [unroll] for(int k=0;k<4;k++) {
+                        int2 pq=clamp(pq0+int2((k&1)*4-2,(k&2)*2-2),0,int2(priorSize)-1);
+                        pMaxZ=max(pMaxZ,priorDepth.Load(int3(pq,0)));
+                    }
+                    if(pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90) {
+                        fill=prior.Load(int3(p,0)).rgb;
+                    }
+                }
+            }
+            if(pixel.a<0.5) {
+                pixel=float4(fill,1);
+            } else {
+                pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
+            }
         }
         result[id.xy]=pixel;
         return;
