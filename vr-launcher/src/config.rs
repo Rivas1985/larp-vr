@@ -38,6 +38,7 @@ pub struct LauncherConfig {
     pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
     pub texture_detail: i32,         // 0=default (full), 1=1 level down, 2=2 levels down
     pub texture_distance: i32,       // 0=default, 1=0.25, 2=0.5, 3=0.75, 4=1, 5=1.5, 6=2, 7=4
+    pub heat_haze: i32,              // 0=default (on), 1=off, 2=on
     pub frame_rate: i32,             // 0=default, 1=30, 2=40, 3=60
     pub neural_rendering: i32,       // 0=default, 1=off, 2=on
     pub neural_rendering_scale: i32, // 0=default, 1=100%, 2=75%, 3=50%, 4=25%
@@ -79,6 +80,7 @@ impl Default for LauncherConfig {
             upscaler_mode: 4,
             texture_detail: 0,
             texture_distance: 0,
+            heat_haze: 0,
             frame_rate: 3,
             neural_rendering: 0,
             neural_rendering_scale: 0,
@@ -252,6 +254,7 @@ const NEURAL_RENDERING: [&str; 3] = ["default", "off", "on"];
 const NEURAL_RENDERING_SCALES: [&str; 5] = ["default", "100%", "75%", "50%", "25%"];
 const TEXTURE_DETAILS: [&str; 3] = ["default", "1 level down", "2 levels down"];
 const TEXTURE_DISTANCES: [&str; 8] = ["default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"];
+const HEAT_HAZES: [&str; 3] = ["default", "off", "on"];
 
 /// VR-tuned adaptation of the PS5 Pro quality preset (from larp-more-better).
 /// Keeps crisp textures, surface detail, water, hair, and shadows while skipping
@@ -409,6 +412,12 @@ impl LauncherConfig {
                 cfg.texture_distance = idx as i32;
             }
         }
+        if let Some(hh) = pic.get("heat_haze") {
+            let h = hh.trim();
+            if let Some(idx) = HEAT_HAZES.iter().position(|x| x.eq_ignore_ascii_case(h)) {
+                cfg.heat_haze = idx as i32;
+            }
+        }
         if let Some(fr) = pic.get("frame_rate") {
             if let Some(idx) = FRAME_RATES.iter().position(|x| x.eq_ignore_ascii_case(fr)) {
                 cfg.frame_rate = idx as i32;
@@ -550,6 +559,11 @@ impl LauncherConfig {
             .copied()
             .unwrap_or("default")
             .to_string();
+        let heat_haze = HEAT_HAZES
+            .get(self.heat_haze as usize)
+            .copied()
+            .unwrap_or("default")
+            .to_string();
 
         let env_path = app_dir.join("launcher_env.ini");
         let prev_legacy = parse_ini_map(&env_path)
@@ -564,6 +578,7 @@ impl LauncherConfig {
             ("upscaler_mode", upscaler_mode),
             ("texture_detail", tex_detail),
             ("texture_distance_all", tex_distance),
+            ("heat_haze", heat_haze),
             ("frame_rate", frame_rate),
             ("neural_rendering", nr),
             ("neural_rendering_scale", nr_scale),

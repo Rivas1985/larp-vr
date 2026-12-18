@@ -161,6 +161,7 @@ export component MainWindow inherits Window {
     in-out property <int> upscaler-mode: 4;
     in-out property <int> texture-detail: 0;
     in-out property <int> texture-distance: 0;
+    in-out property <int> heat-haze: 0;
     in-out property <int> frame-rate: 3;
     in-out property <int> neural-rendering: 0;
     in-out property <int> neural-rendering-scale: 0;
@@ -770,6 +771,20 @@ export component MainWindow inherits Window {
                                     "4.0x (Max VRAM)"
                                 ];
                                 current-index <=> root.texture-distance;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Heat Haze (heat_haze)";
+                            subtitle: "Off skips heat shimmer distortion while keeping sky and atmosphere intact. Applied on launch.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Default (On)",
+                                    "Off (No Shimmer)",
+                                    "On"
+                                ];
+                                current-index <=> root.heat-haze;
                             }
                         }
 
