@@ -49,7 +49,7 @@ void Project(uint3 tid:SV_DispatchThreadID) {
         uint key=((1u+uint(z*262142.0))<<14)|tid.x;
         InterlockedMax(winner[uint2(x,tid.y)],key);
     }
-    // Bridge 1-3 px point-splat cracks on continuous sloped surfaces (roads, walls,
+    // Bridge 1-7 px point-splat cracks on continuous sloped surfaces (roads, walls,
     // car hoods, close arms/weapons) without ever stretching across a silhouette cliff.
     if(tid.x+1<width) {
         float2 uvN=(float2(tid.x+1,tid.y)+0.5)/float2(width,height);
@@ -59,9 +59,9 @@ void Project(uint3 tid:SV_DispatchThreadID) {
             int xN=int(floor(float(tid.x+1)+shift*zN+0.5));
             int dx=xN-x;
             int adx=abs(dx);
-            if(adx>1 && adx<=4) {
+            if(adx>1 && adx<=8) {
                 int stepDir=(dx>0) ? 1 : -1;
-                [unroll] for(int s=1;s<4;s++) {
+                [unroll] for(int s=1;s<8;s++) {
                     if(s>=adx) break;
                     int bx=x+stepDir*s;
                     if(bx<0 || bx>=int(width)) continue;
@@ -192,6 +192,14 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
     return fresh;
 }
 
+bool isBgFringe(int2 sp, float z) {
+    [unroll] for(int o=-3;o<=3;o++) {
+        if(o==0) continue;
+        if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) return true;
+    }
+    return false;
+}
+
 float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
     if(!skipBridge) {
         // A sloped surface expands in the opposing view. Bridge short gaps
@@ -233,6 +241,8 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
             if(qk==0) continue;
             float sideZ=((qk>>14)-1u)/262142.0;
             int2 sideSrc=int2(int(qk&16383u),int(tid.y));
+            // Skip silhouette-border pixels that carry foreground AA/DLSS fringe.
+            if(isBgFringe(sideSrc, sideZ)) continue;
             [unroll] for(int m=2;m<=6;m+=2) {
                 int mx=int(tid.x)+side*(step+m);
                 if(mx>=0 && mx<int(width)) {
@@ -240,9 +250,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
                     if(mk!=0) {
                         float mz=((mk>>14)-1u)/262142.0;
                         int2 mSrc=int2(int(mk&16383u),int(tid.y));
-                        bool clean=readSrcZ(mSrc+int2(-2,0))<=mz*1.08+1e-5
-                                && readSrcZ(mSrc+int2( 2,0))<=mz*1.08+1e-5;
-                        if(clean && mz<=sideZ*1.01+1e-6) {
+                        if(!isBgFringe(mSrc, mz) && mz<=sideZ*1.03+1e-5) {
                             sideZ=mz;
                             sideSrc=mSrc;
                         }
@@ -282,7 +290,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
         float2 scale=float2(0.5,-0.5)/extent;
         float2 turn=0.5+scale*dir.xy/max(0.1,-dir.z);
-        float rz=invZ(priorDepth.Load(int3(clamp(int2(turn*activeSize-oldJitter),0,int2(activeSize)-1),0)));
+        float rz=found ? bestZ : invZ(priorDepth.Load(int3(clamp(int2(turn*activeSize-oldJitter),0,int2(activeSize)-1),0)));
         float3 moved=dir+offset*rz/nearZ;
         old=0.5+scale*moved.xy/max(0.1,-moved.z);
         if(any(old<0)||any(old>1))old=uv;
@@ -349,12 +357,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         int2 sp=int2(sx,int(tid.y));
         // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
-        bool bgFringe=false;
-        [unroll] for(int o=-3;o<=3;o++) {
-            if(o==0) continue;
-            if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) { bgFringe=true; }
-        }
-        if(bgFringe) {
+        if(isBgFringe(sp, z)) {
             outputColor[tid.xy]=fillDisocclusion(tid,uv,size,true);
             return;
         }

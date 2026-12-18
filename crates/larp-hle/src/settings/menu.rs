@@ -194,19 +194,11 @@ enum VrRow {
 const VR_ROWS: &[VrRow] = &[
     VrRow::FirstPerson,
     VrRow::DisplayMode,
-    VrRow::Resolution,
     VrRow::StereoMode,
     VrRow::OfxrMode,
-    VrRow::FoveatedDlss,
-    VrRow::CheekyPeriphDlaa,
-    VrRow::DlssNr,
-    VrRow::DlssNrStyle,
-    VrRow::Vrs,
-    VrRow::RayTracing,
-    VrRow::TimeOfDay,
-    VrRow::PerfOverlay,
+    VrRow::FgHalfLock,
     VrRow::Fov,
-    VrRow::MenuScreen,
+    VrRow::Sharpening,
     VrRow::TrackedHands,
     VrRow::WristPitch,
     VrRow::MotionControls,
@@ -214,28 +206,36 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::HandMarkers,
     VrRow::DpadMod,
     VrRow::Recenter,
+    VrRow::AfwNear,
+    VrRow::AfwNearVeh,
+    VrRow::HybridReflect,
+    VrRow::FoveatedDlss,
+    VrRow::CheekyPeriphDlaa,
+    VrRow::DlssNr,
+    VrRow::DlssNrStyle,
     VrRow::WorldScale,
     VrRow::HudScale,
-    VrRow::Sharpening,
+    VrRow::MenuScreen,
     VrRow::ContentFilter,
     VrRow::NoNudity,
 ];
 
 const VR_ADV_ROWS: &[VrRow] = &[
-    VrRow::ConsoleProfile,
-    VrRow::FgHalfLock,
+    VrRow::Resolution,
+    VrRow::Vrs,
     VrRow::AdaptiveLod,
-    VrRow::PacingTrace,
+    VrRow::RayTracing,
+    VrRow::ConsoleProfile,
+    VrRow::PerfOverlay,
+    VrRow::TimeOfDay,
     VrRow::HudFollow,
     VrRow::CameraPrediction,
-    VrRow::AfwNear,
-    VrRow::AfwNearVeh,
-    VrRow::HybridFill,
-    VrRow::HybridReflect,
     VrRow::RtHistoryFix,
     VrRow::RtReflHistory,
+    VrRow::HybridFill,
     VrRow::EdgeFade,
     VrRow::ThrottleMirror,
+    VrRow::PacingTrace,
 ];
 
 fn fg_option_selected() -> bool {
@@ -244,28 +244,32 @@ fn fg_option_selected() -> bool {
 }
 
 fn vr_rows_for(page: usize) -> Vec<VrRow> {
+    let mode = larp_gpu::vr::stereo_mode();
+    let pd_afw = matches!(mode, 2 | 5);
+    let hybrid = larp_gpu::vr::hybrid_selected();
     if page == VR_ADV_PAGE {
-        let mode = larp_gpu::vr::stereo_mode();
-        let pd_afw = matches!(mode, 2 | 5);
-        let hybrid = larp_gpu::vr::hybrid_selected();
-        let fg_on = fg_option_selected();
         return VR_ADV_ROWS
             .iter()
             .copied()
             .filter(|row| match row {
-                VrRow::FgHalfLock => fg_on,
-                VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw,
-                VrRow::HybridReflect => pd_afw || hybrid,
                 VrRow::HybridFill => !hybrid,
                 _ => true,
             })
             .collect();
     }
-    if larp_gpu::vr::stereo_aer() {
-        // AFW/Hybrid own reprojection. Keep navigation and rendering on the same row list.
-        return VR_ROWS.iter().copied().filter(|row| !matches!(row, VrRow::OfxrMode)).collect();
-    }
-    VR_ROWS.to_vec()
+    let aer = larp_gpu::vr::stereo_aer();
+    let fg_on = fg_option_selected();
+    VR_ROWS
+        .iter()
+        .copied()
+        .filter(|row| match row {
+            VrRow::OfxrMode => !aer,
+            VrRow::FgHalfLock => fg_on,
+            VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw,
+            VrRow::HybridReflect => pd_afw || hybrid,
+            _ => true,
+        })
+        .collect()
 }
 
 fn resolution_opt(s: &State) -> Option<usize> {
@@ -2517,7 +2521,7 @@ mod tests {
         let rows = vr_rows_for(VR_PAGE);
         assert!(rows.iter().any(|r| matches!(r, VrRow::AimEye)));
         assert!(rows.iter().any(|r| matches!(r, VrRow::HandMarkers)));
-        assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
+        assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r,VrRow::TrackedHands)));
         for (i,deg) in [(0,-90),(16,-10),(36,90),(18,0)] {
             vr_apply(s,VrRow::WristPitch,i);
@@ -2575,7 +2579,7 @@ mod tests {
         assert_eq!(vr_choices(s, VrRow::StereoMode)[5], "AER + PureDark AFW + DLSS FG");
         vr_apply(s, VrRow::StereoMode, 5);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
-        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
+        assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
         let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
             VrRow::AfwNear,
     VrRow::AfwNearVeh, VrRow::HybridFill, VrRow::TrackedHands];
