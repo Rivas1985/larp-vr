@@ -534,6 +534,19 @@ pub(crate) fn take_stick_delta() -> [i32; 2] {
     [dx, dy]
 }
 
+/// True when the title has locked or paused gameplay look input (`LookInputBlock`
+/// locked or `look_pull` idle for >= 250 ms), independent of mouse capture state.
+pub(crate) fn look_locked() -> bool {
+    if !installed() {
+        return false;
+    }
+    if LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
+        return true;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+}
+
 /// True when the gameplay look camera (`look_pull`) has gone idle or had its
 /// look inputs locked on `LookInputBlock` while the mouse is captured in-world,
 /// indicating a locked-camera minigame (hotwiring, car hijack, lockpicking, fishing).

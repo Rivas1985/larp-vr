@@ -274,6 +274,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 // residual so the player's body & walking direction smoothly match where you look.
                 let gta_yaw = f[1][1].atan2(f[1][0]);
                 let gta_pitch = f[1][2].clamp(-1.0, 1.0).asin();
+                let look_locked = crate::mouselook::look_locked();
                 let target_yaw = {
                     let mut guard = FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
                     let a = match *guard {
@@ -281,9 +282,16 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                             if prev.recenter_gen == hd.recenter_gen
                                 && wrap_pi(gta_yaw - prev.prev_gta_yaw).abs() < 1.2 =>
                         {
-                            if hd.right_stick_active {
-                                prev.anchor_yaw =
-                                    wrap_pi(prev.anchor_yaw + wrap_pi(gta_yaw - prev.prev_gta_yaw));
+                            let dg = wrap_pi(gta_yaw - prev.prev_gta_yaw);
+                            let cur_drawn = wrap_pi(prev.anchor_yaw + hd.yaw);
+                            let cur_div = wrap_pi(cur_drawn - gta_yaw);
+                            // Advance anchor when the player uses right-stick, when the title
+                            // locks look input (e.g. melee grapple/counter/stagger), or when
+                            // a forced body spin is actively rotating `gta_yaw` away from our
+                            // view past ~75 deg. Natural 1:1 head look (`hd.yaw`) is never clamped.
+                            let forced_spin_away = cur_div.abs() > 1.30 && (dg * cur_div) < -1e-4;
+                            if hd.right_stick_active || look_locked || forced_spin_away {
+                                prev.anchor_yaw = wrap_pi(prev.anchor_yaw + dg);
                             }
                             prev.prev_gta_yaw = gta_yaw;
                             prev
@@ -320,7 +328,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                     hup[2] * cp - hfwd[2] * sp,
                     f[2][3],
                 ];
-                if hd.right_stick_active {
+                if hd.right_stick_active || look_locked {
                     larp_gpu::vr::set_cam_residual(0.0, 0.0);
                 } else {
                     larp_gpu::vr::set_cam_residual(
