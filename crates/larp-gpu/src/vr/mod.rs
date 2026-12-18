@@ -1443,12 +1443,12 @@ impl FrameModes {
     }
 }
 
-/// Clamps an OpenXR eye FOV to the rendered game frustum (`tw`, `th`, plus a 2° margin for
-/// edge-fade / head roll) intersected with the headset's real FOV. Submitting this exact
-/// tightened FOV to both `vrstereo.hlsl` and `xrEndFrame` ensures 100% of swapchain pixels map
-/// 1:1 onto rendered pixels instead of shrinking the game into the center with black borders.
+/// Clamps an OpenXR eye FOV to the rendered game frustum (`tw`, `th`, plus an 8° margin for
+/// ambient peripheral edge fill / head roll) intersected with the headset's real FOV. Submitting
+/// this tightened FOV to both `vrstereo.hlsl` and `xrEndFrame` keeps high center PPD while giving
+/// the peripheral ambient fill shader room to extend 4x wider along every edge at zero GPU cost.
 fn tighten_fov(eye: openxr::XrFovf, tw: f32, th: f32) -> openxr::XrFovf {
-    let margin = 2.0_f32.to_radians();
+    let margin = 8.0_f32.to_radians();
     let max_h = (tw.atan() + margin).min(1.45);
     let max_v = (th.atan() + margin).min(1.45);
     let left = eye.angleLeft.max(-max_h);
@@ -3796,14 +3796,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         smooth_asw_vel = [0.0; 3];
                         prev_asw_left = None;
                     }
-                    // In Synced Sequential, always lock the UI plane to Pass 0 (`fl.ui`, live sim
-                    // tick) so 3D-projected HUD elements never jump sideways for 1-2 frames when
-                    // `fl.fence_val` and `fr.fence_val` momentarily reorder.
-                    let pair_ui = if stereo_synced() {
-                        fl.ui.clone().or_else(|| fr.ui.clone())
-                    } else {
-                        fresh.ui.clone()
-                    };
+                    // Always lock the UI plane to Pass 0 (`fl.ui`) across all AER modes (Synced
+                    // Sequential, PureDark AFW, Kestrel Hybrid, and raw AER) so 3D-projected HUD
+                    // prompts never alternate between Left-eye and Right-eye projections on every
+                    // game frame (which causes horizontal double vision in AFW / AER).
+                    let pair_ui = fl.ui.clone().or_else(|| fr.ui.clone());
                     if recovery==HybridPath::Shared {
                         // Normally use the left image even on a right-eye tick.
                         // Do not freeze on a stale left queue after a cut.
