@@ -3874,7 +3874,34 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // Use `pick_ready` (already-completed GPU copy) for Depth 3D & Mono too, so `vr_queue`
             // NEVER stalls on the title's 25-55 ms main GPU queue and misses OpenXR's display deadline!
             let mut g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
-            pick_ready(&mut g).map(|f| {
+            // Depth 3D / Mono with the title's DLSS-FG under the FPS lock: every picture (real or
+            // generated) is meant for exactly one refresh, so take them in order: the oldest
+            // finished copy after the one shown last, not the newest. Two copies finishing in the
+            // same refresh (a late GPU copy behind the title's work) then show one after the other
+            // instead of one twice and the next never. A backlog of three jumps to the newest.
+            let in_order = crate::dlssfg::generated_each() > 0 && fps_lock_period().is_some();
+            let picked = if in_order && pace_last_copy != 0 {
+                let ahead: Vec<usize> = (0..g.len())
+                    .filter(|&i| g[i].fence_val > pace_last_copy && g[i].fence_val <= copy_done)
+                    .collect();
+                let pick = match ahead.len() {
+                    0 => g.iter().rposition(|f| f.fence_val <= pace_last_copy),
+                    1 | 2 => ahead.first().copied(),
+                    _ => ahead.last().copied(),
+                };
+                match pick {
+                    Some(i) => {
+                        let f = g[i].clone();
+                        // Keep the pick (a repeat may need it) and everything after it.
+                        g.drain(..i);
+                        Some(f)
+                    }
+                    None => pick_ready(&mut g),
+                }
+            } else {
+                pick_ready(&mut g)
+            };
+            picked.map(|f| {
                 mailbox.active_slot.store(f.slot as u32, Ordering::Release);
                 (
                     f.color.clone(),
