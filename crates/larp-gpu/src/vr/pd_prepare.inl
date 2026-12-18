@@ -112,14 +112,16 @@ void main(uint3 id : SV_DispatchThreadID) {
                 z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
             }
             if(z>=cutoff) {
+                // Use rotation-only reprojection for near bypassed geometry (hands/weapons/car
+                // cockpit): they move WITH the player/vehicle, so applying world-space camera
+                // translation shifts the cockpit backward while driving and causes flicker.
                 float2 uv = (float2(p) + 0.5) / float2(w, h);
                 float2 old = uv;
-                if (extent.x > 0 && nearZ > 0) {
+                if (extent.x > 0) {
                     float3 v = float3((uv * 2 - 1) * float2(extent.x, -extent.y), -1);
                     float3 dir = float3(dot(prevRight.xyz, v), dot(prevUp.xyz, v), dot(prevBack.xyz, v));
-                    float3 moved = dir + float3(prevRight.w, prevUp.w, prevBack.w) * (z / nearZ);
-                    if (-moved.z >= 0.5 && -moved.z <= 2.0) {
-                        float2 proj = 0.5 + float2(0.5, -0.5) / extent * moved.xy / (-moved.z);
+                    if (-dir.z >= 0.5) {
+                        float2 proj = 0.5 + float2(0.5, -0.5) / extent * dir.xy / (-dir.z);
                         if (all(proj >= 0) && all(proj <= 1)) old = proj;
                     }
                 }
