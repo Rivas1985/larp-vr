@@ -240,6 +240,9 @@ impl Interpolator {
                     self.output[k][i] = Some(texture(&out, INPUT_REST).ok_or("output allocation failed")?);
                 }
             }
+            for k in n as usize..self.output.len() {
+                self.output[k][i] = None;
+            }
             if self.features[i].is_none() {
                 self.features[i] = Some(
                     make_ngx_dlss_feature(list, made)

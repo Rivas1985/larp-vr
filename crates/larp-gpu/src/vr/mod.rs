@@ -3645,15 +3645,25 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         // Use the same single-frame depth fallback as Hybrid for this tick.
         let guarded_stereo=hybrid || (matches!(projection,2|AFW_FG_STEREO) && afw_enabled());
         if projection!=last_projection && gpu_inputs.is_empty() {
-            // Never pair frames across reconstruction methods.
+            // Never pair frames across reconstruction methods; release all mode-specific
+            // VRAM buffers (NGX DLSS-G features/outputs, Kestrel Hybrid textures, ahead
+            // prepass, and stale queued snapshots) immediately after fence retirement.
             post=Default::default();
             hybrid_state=None;
             hybrid_error=false;
+            prepared=None;
+            pinned_pair=None;
             midpoint_time=None;
             mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
             mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+            if let Ok(mut g) = mailbox.aer_eyes.lock() {
+                for q in g.iter_mut() {
+                    while q.len() > 1 { q.pop_front(); }
+                }
+            }
             meter.publish(elapsed_ms(),None);
             continuity = cadence::Continuity::default();
+            vr_log(&format!("vr: cleared mode buffers (stereo {last_projection} -> {projection})"));
             last_projection=projection;
         }
         if !post_selected && gpu_inputs.is_empty() && post.has_resources() {
