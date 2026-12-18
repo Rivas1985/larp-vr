@@ -1532,9 +1532,11 @@ pub fn set_ofxr_mode(mode: u32) {
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
-    if screen_view() {
-        // Cutscenes and menus in a two-eye mode show one flat image, like Depth 3D: let the
-        // title's own DLSS-FG fill the refreshes per the VR Frame Gen choice.
+    if screen_view() && !afw_fg_selected() {
+        // Cutscenes and menus in non-post-FG two-eye modes show one flat image, like Depth 3D:
+        // let the title's own DLSS-FG fill the refreshes. Skip this in AFW/Hybrid + DLSS FG so
+        // we never keep a 3rd full-res NGX DLSS-G feature (~500-700 MB VRAM) resident alongside
+        // the two per-eye post-FG features on 16 GB GPUs.
         return matches!(frame_gen_preference(OFXR_MODE.load(Ordering::Relaxed)), 0 | 1 | 2);
     }
     matches!(ofxr_mode(), 0 | 1 | 2)
@@ -4388,7 +4390,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let reconstructed;
                 let generated;
                 let hybrid_output;
-                if (hybrid || recovery==HybridPath::Fresh) && let Some((old,fresh))=afw && let Some(r)=right {
+                if hybrid && let Some((old,fresh))=afw && let Some(r)=right {
                     let history=recovery==HybridPath::Pair;
                     let newest=if asw_stale==0 {r}else{left};
                     let inputs=if history {[left,r]}else{[newest,newest]};
@@ -4416,6 +4418,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                             if let Some(q)=stamped_l {atw_render_q=q;}
                         }
                     }
+                } else if !hybrid && recovery == HybridPath::Fresh {
+                    // Never allocate Kestrel Hybrid's 5 full-res textures (~180 MB VRAM) as a
+                    // transient fallback while PureDark AFW is already resident; fall back
+                    // directly to a zero-allocation shared view for this tick.
+                    if post_selected {
+                        post.guide_gap();
+                    }
+                    c.flags &= !(stereo::F_AFW|stereo::F_HYBRID|F_AER);
+                    c.flags |= F_FLAT;
+                    right = None;
+                    if let Some(q) = stamped_l { atw_render_q = q; }
                 } else if !hybrid && matches!(projection,2|AFW_FG_STEREO) && let Some((old, fresh)) = afw && let Some(r) = right {
                     let current = if asw_stale == 0 { r } else { left };
                     let early = prepared.take();
