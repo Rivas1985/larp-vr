@@ -45,24 +45,33 @@ float patchError(float2 a, float2 b, float w, float h) {
     e = max(e, errorRGB(color.SampleLevel(linearClamp, a + py, 0).rgb, prior.SampleLevel(linearClamp, b + py, 0).rgb));
     return e;
 }
+float patchErrorMotion(float2 a, float2 b, float w, float h) {
+    float2 px = float2(2.0 / w, 0), py = float2(0, 1.0 / h);
+    float e = errorRGB(motion.SampleLevel(linearClamp, a, 0).rgb, prior.SampleLevel(linearClamp, b, 0).rgb);
+    e = max(e, errorRGB(motion.SampleLevel(linearClamp, a - px, 0).rgb, prior.SampleLevel(linearClamp, b - px, 0).rgb));
+    e = max(e, errorRGB(motion.SampleLevel(linearClamp, a + px, 0).rgb, prior.SampleLevel(linearClamp, b + px, 0).rgb));
+    e = max(e, errorRGB(motion.SampleLevel(linearClamp, a - py, 0).rgb, prior.SampleLevel(linearClamp, b - py, 0).rgb));
+    e = max(e, errorRGB(motion.SampleLevel(linearClamp, a + py, 0).rgb, prior.SampleLevel(linearClamp, b + py, 0).rgb));
+    return e;
+}
 float4 viewDependentAFW(float2 uv, float2 old, float z, float4 fresh, uint w, uint h) {
     float d = shift * z;
-    float2 freshSrc = uv - float2(d / float(w), 0);
-    float freshErr = patchError(freshSrc, old, float(w), float(h));
+    float freshErr = patchErrorMotion(uv, old, float(w), float(h));
     bool debugView = reflMode > 1.5;
     if (freshErr < 0.04) return fresh;
     float best = freshErr;
-    float2 bestSrc = freshSrc;
-    [unroll] for (int i = 0; i < 5; i++) {
-        float t = i * 0.2;
+    float2 bestSrc = uv;
+    bool matched = false;
+    [unroll] for (int i = 0; i < 6; i++) {
+        float t = i * 0.16;
         float2 cand = uv - float2(d * t / float(w), 0);
         if (cand.x <= 0 || cand.x >= 1) continue;
         int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
-        if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.04 * z) continue;
+        if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.05 * z) continue;
         float e = patchError(cand, old, float(w), float(h));
-        if (e < best) { best = e; bestSrc = cand; }
+        if (e < best) { best = e; bestSrc = cand; matched = true; }
     }
-    if (best < min(0.08, freshErr * 0.5)) {
+    if (matched && best < min(0.12, freshErr * 0.65)) {
         float4 c = color.SampleLevel(linearClamp, bestSrc, 0);
         if (debugView) c.rgb = lerp(c.rgb, float3(1, 0, 1), 0.6);
         return float4(c.rgb, 1);

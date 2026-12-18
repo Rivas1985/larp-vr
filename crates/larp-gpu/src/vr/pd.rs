@@ -82,7 +82,7 @@ pub(super) fn record(
             let a = *cam;
             let diff: [f32; 3] = std::array::from_fn(|i| a[3][i] + base * a[0][i] - b[3][i]);
             let dot = |x: &[f32], y: &[f32]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-            if dot(&diff, &diff) < 4. && dot(&a[2], &b[2]) > 0.90 {
+            if dot(&diff, &diff) < 25. && dot(&a[2], &b[2]) > 0.90 {
                 let half = (d.fov_rad * 0.5).tan();
                 let desc = unsafe { color.GetDesc() };
                 let (w, h) = (desc.Width as f32, desc.Height as f32);

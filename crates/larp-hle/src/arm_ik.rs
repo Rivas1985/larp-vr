@@ -1385,7 +1385,7 @@ mod tests {
             !slot
                 .as_ref()
                 .unwrap()
-                .fresh(key, now + Duration::from_millis(180))
+                .fresh(key, now + Duration::from_millis(2100))
         );
     }
 
@@ -1623,14 +1623,14 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.1, 0.39, 1.235]);
+                    close(xyz(draw()[3]), [0.07, 0.39, 1.235]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.1, 0.39, 1.385]);
+            close(xyz(draw()[3]), [0.07, 0.39, 1.385]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
@@ -1646,7 +1646,7 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.47, 0.395, 1.32]);
+            close(xyz(immediate[3]), [0.47, 0.395, 1.29]);
             close(xyz(immediate[0]), [1., 0., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
@@ -1658,7 +1658,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.1, 0.39, 1.235]);
+            close(xyz(result[3]), [0.07, 0.39, 1.235]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -1806,7 +1806,9 @@ static BINDINGS: Mutex<[Option<Binding>; 2]> = Mutex::new([None, None]);
 
 impl Binding {
     fn fresh(&self, key: SocketKey, now: Instant) -> bool {
-        self.key == key && now.saturating_duration_since(self.seen) < Duration::from_millis(150)
+        // Keep the socket latched across brief hitches, pauses, or 3x FG pacing so the
+        // weapon does not randomly re-latch mid-animation with a different hand offset.
+        self.key == key && now.saturating_duration_since(self.seen) < Duration::from_millis(2000)
     }
 
     fn place(
@@ -1872,6 +1874,13 @@ impl Binding {
                 relative(xyz(posed[2])),
                 offset,
             ];
+            vr::log_msg(&format!(
+                "vr: IK weapon latched offset_mm=[fwd={:.1}, up={:.1}, right={:.1}] anim_dist_mm={:.1}",
+                offset[0] * 1000.0,
+                offset[1] * 1000.0,
+                offset[2] * 1000.0,
+                anim_dist * 1000.0
+            ));
             *slot = Some(Self {
                 key,
                 seen: time,
@@ -2070,13 +2079,15 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         drop(bindings);
         if let Some(mut new) = new {
             if side == 1 && own >= 0 {
-                // Controller-local +Y is up. Apply once after socket placement,
-                // outside the cached animation offset, so roll follows the hand.
+                // Controller-local +Y is up, +Z is right. Apply once after socket placement,
+                // outside the cached animation offset, so roll follows the hand and the grip
+                // sits squarely in the palm instead of floating to the right.
                 let Some(axes) = basis(body) else { return };
                 let up = qrot(wrist.rotation, [0., 1., 0.]);
+                let right = qrot(wrist.rotation, [0., 0., 1.]);
                 for i in 0..3 {
                     for j in 0..3 {
-                        new[3][j] -= 0.015 * up[i] * axes[i][j];
+                        new[3][j] -= (0.015 * up[i] + 0.030 * right[i]) * axes[i][j];
                     }
                 }
             }
