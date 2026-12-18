@@ -3086,7 +3086,22 @@ float nearby(float2 p) {
 
 float4 peripheral(uint2 id) {
     float2 p=render_pixel(id);
-    float4 c=src_color.SampleLevel(lin_clamp,p/float2(tex_w,tex_h),0);
+    float2 inv_tex=1.0/float2(tex_w,tex_h);
+    float2 hi=float2(ren_w,ren_h)-0.5;
+    // Fast Karis-weighted 5-tap spatial anti-aliasing prefilter (zero extra VRAM):
+    // suppresses high-frequency sub-pixel foliage/wire/specular shimmer outside the
+    // Cheeky fovea box without needing a second NGX DLAA neural network.
+    float4 c0=src_color.SampleLevel(lin_clamp,p*inv_tex,0);
+    float4 c1=src_color.SampleLevel(lin_clamp,clamp(p+float2(-0.75,-0.75),0.5,hi)*inv_tex,0);
+    float4 c2=src_color.SampleLevel(lin_clamp,clamp(p+float2( 0.75,-0.75),0.5,hi)*inv_tex,0);
+    float4 c3=src_color.SampleLevel(lin_clamp,clamp(p+float2(-0.75, 0.75),0.5,hi)*inv_tex,0);
+    float4 c4=src_color.SampleLevel(lin_clamp,clamp(p+float2( 0.75, 0.75),0.5,hi)*inv_tex,0);
+    float w0=2.0/(1.0+brightness(c0.rgb));
+    float w1=1.0/(1.0+brightness(c1.rgb));
+    float w2=1.0/(1.0+brightness(c2.rgb));
+    float w3=1.0/(1.0+brightness(c3.rgb));
+    float w4=1.0/(1.0+brightness(c4.rgb));
+    float4 c=(c0*w0+c1*w1+c2*w2+c3*w3+c4*w4)/max(w0+w1+w2+w3+w4,1e-5);
     float y=brightness(c.rgb);
     // Look beyond even a 4x4 coarse shading block. Supporting samples
     // on opposite sides keep extended highlights and thin lines intact.
@@ -3529,9 +3544,9 @@ void CS_Downsample(uint3 tid : SV_DispatchThreadID) {
     pub(super) fn dlaa_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("LARP_VR_CHEEKY_DLAA").map_or(true, |v| {
+            std::env::var("LARP_VR_CHEEKY_DLAA").map_or(false, |v| {
                 let s = v.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+                s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
             })
         })
     }
