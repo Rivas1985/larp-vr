@@ -8,7 +8,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 ---
 
-## LarpCity VR 0.9.25 (beta, on larp-vr v0.9.24)
+## LarpCity VR 0.9.241 (on larp-vr v0.9.24)
 
 - **3x frame generation in Kestrel Hybrid + DLSS FG.** With **FPS Lock 1/3**, DLSS FG (multi frame generation, RTX 50) makes two intermediate pairs per real pair, so the game needs only a third of the refresh: 24 fps at 72 Hz, 30 at 90, 40 at 120. Each intermediate pair is shown on its own refresh with the head pose blended at 1/3 and 2/3. On cards without multi frame generation it stays 2x.
 - **Cutscenes, the title screen and menus get DLSS FG in the two-eye modes too** (Kestrel Hybrid, AER, PureDark AFW). These show one flat image with head tracking off, so the title's own DLSS-FG runs there like in Depth 3D (2x at 1/2, 3x at 1/3), and stops when gameplay resumes. Before, a 1/3 cutscene ran at a third of the refresh with every frame shown three times.
