@@ -134,28 +134,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
         float4 pixel=motion.Load(int3(p,0));
-        float pz=depth.Load(int3(p,0));
-        // Catch opaque background pixels within 3 px of a closer foreground silhouette cliff
-        // (e.g., arm hair / finger / weapon DLSS fringes) and replace them with clean interior fill.
-        bool bgFringe=false;
-        if(pixel.a >= 0.99) {
-            [unroll] for(int o=-3;o<=3;o++) {
-                if(o==0) continue;
-                int2 np=clamp(p+int2(o,0),int2(0,0),int2(w-1,h-1));
-                if(depth.Load(int3(np,0)) > pz*1.12+1e-4) {
-                    bgFringe=true;
-                }
-            }
-        }
-        [branch] if(pixel.a < 0.99 || bgFringe) {
+        [branch] if(pixel.a < 0.99) {
             static const int STEPS[24] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,448,512};
             float bestZ=2;
             int2 bestQ=p;
             int bestSide=1;
             bool found=false;
             // Stereo disocclusions are horizontal. Find the exact boundary on each side,
-            // skip silhouette-border pixels near a foreground cliff, step 2-6 px inward
-            // to clear anti-aliased/DLSS fringe, and pick the farther background side.
+            // step 2-6 px inward to clear anti-aliased/DLSS fringe, and pick the farther
+            // (smaller reverse-Z) background side.
             [unroll] for(int side=-1;side<=1;side+=2) {
                 [loop] for(int si=0;si<24;si++) {
                     int step=STEPS[si];
@@ -164,18 +151,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                     float4 donor=motion.Load(int3(q,0));
                     if(donor.a<0.95) continue;
                     float sideZ=depth.Load(int3(q,0));
-                    bool qFringe=depth.Load(int3(clamp(q+int2(-2,0),int2(0,0),int2(w-1,h-1)),0)) > sideZ*1.12+1e-4
-                              || depth.Load(int3(clamp(q+int2( 2,0),int2(0,0),int2(w-1,h-1)),0)) > sideZ*1.12+1e-4;
-                    if(qFringe) continue;
                     int2 sideQ=q;
                     [unroll] for(int m=2;m<=6;m+=2) {
                         int2 mq=p+int2(side*(step+m),0);
                         if(mq.x>=0 && mq.x<int(w)) {
                             float4 md=motion.Load(int3(mq,0));
                             float mz=depth.Load(int3(mq,0));
-                            bool mFringe=depth.Load(int3(clamp(mq+int2(-2,0),int2(0,0),int2(w-1,h-1)),0)) > mz*1.12+1e-4
-                                      || depth.Load(int3(clamp(mq+int2( 2,0),int2(0,0),int2(w-1,h-1)),0)) > mz*1.12+1e-4;
-                            if(!mFringe && md.a>=0.95 && mz<=sideZ*1.02+1e-6) {
+                            if(md.a>=0.95 && mz<=sideZ*1.01+1e-6) {
                                 sideZ=mz;
                                 sideQ=mq;
                             }
@@ -242,10 +224,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                     }
                 }
             }
-            // Replace partial-alpha or fringe pixels at background depth directly with clean
+            // Replace partial-alpha pixels at background depth directly with clean
             // interior fill (hole-border pixels carrying foreground/DLSS bleed), while keeping
             // smooth alpha blending on closer foreground silhouette edges.
-            if(pixel.a<0.5 || bgFringe || (found && pz<=bestZ*1.03+1e-5)) {
+            float pz=depth.Load(int3(p,0));
+            if(pixel.a<0.5 || (found && pz<=bestZ*1.03+1e-5)) {
                 pixel=float4(fill,1);
             } else {
                 pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
