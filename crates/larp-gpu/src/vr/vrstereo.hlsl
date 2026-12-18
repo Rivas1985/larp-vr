@@ -544,19 +544,28 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         if ((flags & F_AMBIENT_FILL) != 0u)
         {
             float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
-            float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.02, 0.98);
+            float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.04, 0.96);
             float2 over = max(abs(t) - float2(eff_tw, eff_th), 0.0);
             float over_ang = length(over / (1.0 + ct * ct));
-            float atten = max(exp(-over_ang * 0.45) * 0.80, 0.18);
+            // 3x slower angular falloff and higher floor so ambient fill reaches far into the periphery.
+            float atten = max(exp(-over_ang * 0.14) * 0.88, 0.45);
             int se = ((flags & F_AER) != 0u) ? e : 0;
-            float2 px_uv = uv * float2((float)src_w, (float)src_h);
+            float2 dims = float2((float)src_w, (float)src_h);
+            float2 px_uv = uv * dims;
+            float r1 = max(24.0, dims.y * 0.022);
+            float r2 = r1 * 2.0; // ~144-156 px at 3552p (3x previous 48 px blur radius)
+            float2 hi = max(dims - 1.0, 0.0);
             float3 amb = (
                 frame_at_eye(se, px_uv).rgb +
-                frame_at_eye(se, px_uv + float2(-48.0, -48.0)).rgb +
-                frame_at_eye(se, px_uv + float2( 48.0, -48.0)).rgb +
-                frame_at_eye(se, px_uv + float2(-48.0,  48.0)).rgb +
-                frame_at_eye(se, px_uv + float2( 48.0,  48.0)).rgb
-            ) * 0.2;
+                frame_at_eye(se, clamp(px_uv + float2(-r1, 0.0), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2( r1, 0.0), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2(0.0, -r1), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2(0.0,  r1), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2(-r2, -r2), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2( r2, -r2), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2(-r2,  r2), 0.0, hi)).rgb +
+                frame_at_eye(se, clamp(px_uv + float2( r2,  r2), 0.0, hi)).rgb
+            ) * (1.0 / 9.0);
             if ((flags & F_HDR) != 0u)
                 amb = hdr_to_sdr(amb);
             if (gamma_lift > 1.001)
