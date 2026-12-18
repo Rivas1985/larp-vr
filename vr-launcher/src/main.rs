@@ -39,6 +39,8 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_cheeky_periph_dlaa(cfg.cheeky_periph_dlaa);
     ui.set_vrs_mode(cfg.vrs_mode);
     ui.set_adaptive_lod(cfg.adaptive_lod);
+    ui.set_afw_near(cfg.afw_near);
+    ui.set_afw_near_veh(cfg.afw_near_veh);
     ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
     ui.set_dlss_nr_style(cfg.dlss_nr_style);
     ui.set_rt_mode(cfg.rt_mode);
@@ -85,6 +87,8 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.cheeky_periph_dlaa = ui.get_cheeky_periph_dlaa();
     cfg.vrs_mode = ui.get_vrs_mode();
     cfg.adaptive_lod = ui.get_adaptive_lod();
+    cfg.afw_near = ui.get_afw_near();
+    cfg.afw_near_veh = ui.get_afw_near_veh();
     cfg.dlss_nr_mode = ui.get_dlss_nr_mode();
     cfg.dlss_nr_style = ui.get_dlss_nr_style();
     cfg.rt_mode = ui.get_rt_mode();
