@@ -355,8 +355,17 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for. In VR's single-image modes (Depth 3D Parallel/Converged, Mono) with
+/// DLSS-FG allowed by the VR Frame Gen mode, the FPS lock decides it: a real frame plus its
+/// generated ones fill the lock's refreshes exactly (1/2 -> 2x, 1/3 -> 3x).
 fn asked() -> u32 {
+    if crate::vr::active() && (!crate::vr::stereo_true() || crate::vr::screen_view()) && crate::vr::ofxr_allow_dlssfg() {
+        match crate::vr::fps_lock_mode() {
+            1 => return 1,
+            2 => return 2,
+            _ => {}
+        }
+    }
     ASKED.load(Relaxed)
 }
 
@@ -478,6 +487,27 @@ pub fn prepare() -> Vec<String> {
     lines
 }
 
+/// The most frames NGX DLSS-G generates to one frame (`DLSSG.MultiFrameCountMax`), probed
+/// directly: the VR paths call NGX without Streamline.
+pub(crate) fn ngx_most_generated() -> Result<u32, String> {
+    let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
+    let _held = crate::dlss::lock();
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: NGX capability probe under `crate::dlss::lock()`.
+    let result = unsafe { (ngx.get_capability)(&mut caps) };
+    if !crate::dlss::succeeded(result) || caps.is_null() {
+        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+    }
+    let map = crate::dlss::Map { params: caps, layout: ngx.layout };
+    let avail = map.get_i32(c"FrameGeneration.Available");
+    let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
+    unsafe { (ngx.destroy)(caps) };
+    if avail != Some(1) {
+        return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
+    }
+    Ok(most)
+}
+
 /// The most frames DLSS generates to one of the title's, or why it is not
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
@@ -486,22 +516,7 @@ fn available_dlss() -> Result<u32, String> {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
     if crate::vr::active() {
-        let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
-        let _held = crate::dlss::lock();
-        let mut caps = std::ptr::null_mut();
-        // SAFETY: NGX capability probe under `crate::dlss::lock()`.
-        let result = unsafe { (ngx.get_capability)(&mut caps) };
-        if !crate::dlss::succeeded(result) || caps.is_null() {
-            return Err(format!("NGX gave no capability parameters ({result:#x})"));
-        }
-        let map = crate::dlss::Map { params: caps, layout: ngx.layout };
-        let avail = map.get_i32(c"FrameGeneration.Available");
-        let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
-        unsafe { (ngx.destroy)(caps) };
-        if avail != Some(1) {
-            return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
-        }
-        return Ok(most);
+        return ngx_most_generated();
     }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
@@ -2444,7 +2459,13 @@ pub(crate) fn present(
     // Adapted from Rivas1985/larp-vr v0.9.12test.
     static LAST_HEADSET_SEQ: AtomicU64 = AtomicU64::new(0);
     let fg_on = target.1 > 0 || generated_each() > 0;
-    let synced = if fg_on { None } else { crate::vr::fps_lock_headset_frames() };
+    // Single-image VR modes (Depth 3D, Mono) with the title's own DLSS-FG are paced the same way:
+    // the real frame is released on the headset's frame, and its generated ones follow it.
+    let synced = if fg_on && crate::vr::stereo_true() && !crate::vr::screen_view() {
+        None
+    } else {
+        crate::vr::fps_lock_headset_frames()
+    };
     if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
         let last = LAST_HEADSET_SEQ.load(Relaxed);
         let now_seq = crate::vr::headset_frame_seq();
@@ -3410,6 +3431,9 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 }
 
 /// The thread that shows the pictures that wait, each at its time.
+/// The headset frame the pacer last put a picture in (VR single-image modes).
+static VR_SHOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
     // Elevate FG pacer to THREAD_PRIORITY_HIGHEST (+2) so half-frame fence
@@ -3451,11 +3475,39 @@ fn pacer(host: &'static Host) {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
-                if at > now {
+                // VR single-image modes under the FPS lock: one picture per headset frame, shown
+                // half a refresh after `xrWaitFrame` so the worker always takes it on the next
+                // frame. A timer alone lands pictures on either side of the worker's pick,
+                // showing one twice and skipping the next (judder). A backlog skips the gate.
+                let slot = if at <= now
+                    && crate::vr::active()
+                    && (!crate::vr::stereo_true() || crate::vr::screen_view())
+                    && crate::vr::fps_lock_period().is_some()
+                    && presenting.as_ref().is_some_and(|p| p.waiting.len() as u32 <= generated_each() + 1)
+                    && let Some((seq, began, interval)) = crate::vr::last_headset_frame()
+                {
+                    let mid = began + interval / 2;
+                    if seq <= VR_SHOWN_SEQ.load(Relaxed) {
+                        Some(Err(mid + interval))
+                    } else if now < mid {
+                        Some(Err(mid))
+                    } else {
+                        Some(Ok(seq))
+                    }
+                } else {
+                    None
+                };
+                if let Some(Err(wake)) = slot {
+                    let wait = wake.saturating_duration_since(now).max(Duration::from_micros(200));
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                } else if at > now {
                     let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
                     tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
                     guard
                 } else {
+                    if let Some(Ok(seq)) = slot {
+                        VR_SHOWN_SEQ.store(seq, Relaxed);
+                    }
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown, eye_opt)) = p.waiting.pop_front()
                     {

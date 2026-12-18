@@ -16,7 +16,7 @@ mod stereo;
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
+pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
 pub mod pose_export;
@@ -604,8 +604,30 @@ fn note_headset_frame(now: std::time::Instant) {
     }
     WAIT_LAST_MS.store(elapsed_ms(), Ordering::Relaxed);
     let (lock, cv) = &WAIT_SEQ;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *seq += 1;
+    *LAST_HEADSET_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some((*seq, now));
+    drop(seq);
     cv.notify_all();
+}
+
+static LAST_HEADSET_FRAME: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// The last headset frame (its number and when `xrWaitFrame` returned) and the measured interval,
+/// while the worker is live. Lets the title's frame-generation pacer put one picture in each
+/// headset frame, half a refresh before the worker picks it up.
+pub(crate) fn last_headset_frame() -> Option<(u64, std::time::Instant, std::time::Duration)> {
+    if !active() || elapsed_ms().saturating_sub(WAIT_LAST_MS.load(Ordering::Relaxed)) > 250 {
+        return None;
+    }
+    let interval = WAIT_INTERVAL_NS.load(Ordering::Relaxed);
+    if !(3_000_000..=60_000_000).contains(&interval) {
+        return None;
+    }
+    LAST_HEADSET_FRAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(seq, at)| (seq, at, std::time::Duration::from_nanos(interval)))
 }
 
 /// Headset-synced FPS lock (no pre-AFW frame generation): how many headset frames each title
@@ -1018,6 +1040,7 @@ pub fn save_settings() {
          afw_near = {}\n\
          afw_near_veh = {}\n\
          hybrid_fill = {}\n\
+         hybrid_reflect = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1065,6 +1088,7 @@ pub fn save_settings() {
         afw_near(),
         afw_near_veh(),
         hybrid_fill(),
+        hybrid_reflect(),
         wrist_pitch_deg(),
         tracked_hands(),
         fps_lock_mode(),
@@ -1148,6 +1172,7 @@ fn load_saved_settings() {
             "afw_near" => if let Ok(n) = val.parse::<u32>() { set_afw_near(n); loaded += 1; },
             "afw_near_veh" => if let Ok(n) = val.parse::<u32>() { set_afw_near_veh(n); loaded += 1; },
             "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
+            "hybrid_reflect" => if let Ok(n) = val.parse::<u32>() { set_hybrid_reflect(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {
@@ -1507,7 +1532,19 @@ pub fn set_ofxr_mode(mode: u32) {
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
+    if screen_view() {
+        // Cutscenes and menus in a two-eye mode show one flat image, like Depth 3D: let the
+        // title's own DLSS-FG fill the refreshes per the VR Frame Gen choice.
+        return matches!(frame_gen_preference(OFXR_MODE.load(Ordering::Relaxed)), 0 | 1 | 2);
+    }
     matches!(ofxr_mode(), 0 | 1 | 2)
+}
+
+/// A two-eye mode (AER, Hybrid, Synced) is showing the flat screen: a cutscene, the title
+/// screen or a menu with head tracking off. Set by the worker every frame.
+static SCREEN_VIEW: AtomicBool = AtomicBool::new(false);
+pub fn screen_view() -> bool {
+    SCREEN_VIEW.load(Ordering::Relaxed)
 }
 /// Whether DLSS-FG should use pure per-eye RTX Optical Flow (OFA) with zeroed game MVs
 /// (`DLSSG.MvecScale = 0`, `CameraMotionIncluded = 0`) so cross-eye MVs never warp L/R eyes.
@@ -3563,6 +3600,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+        SCREEN_VIEW.store(stereo_true() && !head_on, Ordering::Relaxed);
         let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
         let baseline = if aer_swap_eyes() { -ipd_m } else { ipd_m };
         // pin() ran only after the previous display fence retired. If these
@@ -3858,7 +3896,34 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // Use `pick_ready` (already-completed GPU copy) for Depth 3D & Mono too, so `vr_queue`
             // NEVER stalls on the title's 25-55 ms main GPU queue and misses OpenXR's display deadline!
             let mut g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
-            pick_ready(&mut g).map(|f| {
+            // Depth 3D / Mono with the title's DLSS-FG under the FPS lock: every picture (real or
+            // generated) is meant for exactly one refresh, so take them in order: the oldest
+            // finished copy after the one shown last, not the newest. Two copies finishing in the
+            // same refresh (a late GPU copy behind the title's work) then show one after the other
+            // instead of one twice and the next never. A backlog of three jumps to the newest.
+            let in_order = crate::dlssfg::generated_each() > 0 && fps_lock_period().is_some();
+            let picked = if in_order && pace_last_copy != 0 {
+                let ahead: Vec<usize> = (0..g.len())
+                    .filter(|&i| g[i].fence_val > pace_last_copy && g[i].fence_val <= copy_done)
+                    .collect();
+                let pick = match ahead.len() {
+                    0 => g.iter().rposition(|f| f.fence_val <= pace_last_copy),
+                    1 | 2 => ahead.first().copied(),
+                    _ => ahead.last().copied(),
+                };
+                match pick {
+                    Some(i) => {
+                        let f = g[i].clone();
+                        // Keep the pick (a repeat may need it) and everything after it.
+                        g.drain(..i);
+                        Some(f)
+                    }
+                    None => pick_ready(&mut g),
+                }
+            } else {
+                pick_ready(&mut g)
+            };
+            picked.map(|f| {
                 mailbox.active_slot.store(f.slot as u32, Ordering::Release);
                 (
                     f.color.clone(),
@@ -3929,7 +3994,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         let q_r = stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q));
                         let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
                         atw_render_q = q_fresh;
-                        if post_selected { midpoint_q = Some(q_nlerp(q_stale, q_fresh, 0.5)); }
+                        if post_selected { midpoint_q = Some((q_stale, q_fresh)); }
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
                             let q_no_roll = |q: XrQuaternionf| {
                                 let (_, _, r) = quat_to_ypr(q);
@@ -4300,6 +4365,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let mut hybrid_active = false;
             let mut pd_active = false;
             let mut midpoint = false;
+            // Position of a generated pair between the two real pairs (1/2 at 2x; 1/3, 2/3 at 3x).
+            let mut midpoint_t = 0.5f32;
             let rec = (|| -> Result<bool, String> {
                 unsafe {
                     allocator.Reset().map_err(|e| format!("alloc reset: {e}"))?;
@@ -4324,6 +4391,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                             if asw_stale==0 { left=&hybrid_output.0; } else { right=Some(&hybrid_output.0); }
                             if let Some(pair)=&hybrid_output.1 {
                                 left=&pair[0];right=Some(&pair[1]);midpoint=true;
+                                midpoint_t=post.fraction();
                             }
                             c.asw_stale_eye=2;
                             c.flags |= 1<<16; // distinguish cached Hybrid and AFW images
@@ -4444,14 +4512,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let pinned = if projection == AFW_FG_STEREO && pd_active { selected_ids } else { None };
                 continuity.observe(pinned, frame.predicted_display_time);
                 stereo_holds += u32::from(held_stereo);
-                if post_selected { submitted_pair = Some((copy_val, midpoint)); }
+                // Each in-between pair of a 3x set counts as its own image.
+                let midpoint_k = if midpoint { (midpoint_t * 8.0).round() as u64 } else { 0 };
+                if post_selected { submitted_pair = Some((copy_val * 16 + midpoint_k, midpoint)); }
                 midpoint_time = midpoint.then_some(frame.predicted_display_time);
                 if post_selected && !midpoint && previous_midpoint.is_none() && copy_val == pace_last_copy {
                     repeated_real += 1;
                 }
                 if midpoint {
                     post_frames += 1;
-                    atw_render_q = midpoint_q.unwrap_or(atw_render_q);
+                    atw_render_q = midpoint_q.map_or(atw_render_q, |(a, b)| q_nlerp(a, b, midpoint_t));
                 }
                 gpu_inputs.extend(depth_snap.iter().cloned());
                 gpu_inputs.extend(afw_old.iter().cloned());
