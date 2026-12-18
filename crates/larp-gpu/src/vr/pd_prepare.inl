@@ -59,20 +59,22 @@ float4 viewDependentAFW(float2 uv, float2 old, float z, float4 fresh, uint w, ui
     float d = shift * z;
     float freshErr = patchErrorMotion(uv, old, float(w), float(h));
     bool debugView = reflMode > 1.5;
-    if (freshErr < 0.04) return fresh;
+    if (freshErr < 0.05) return fresh;
     float best = freshErr;
     float2 bestSrc = uv;
     bool matched = false;
-    [unroll] for (int i = 0; i < 6; i++) {
-        float t = i * 0.16;
+    [unroll] for (int i = 0; i < 5; i++) {
+        float t = i * 0.2;
         float2 cand = uv - float2(d * t / float(w), 0);
         if (cand.x <= 0 || cand.x >= 1) continue;
-        int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
-        if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.05 * z) continue;
+        if (i > 0) {
+            int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
+            if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.06 * z) continue;
+        }
         float e = patchError(cand, old, float(w), float(h));
         if (e < best) { best = e; bestSrc = cand; matched = true; }
     }
-    if (matched && best < min(0.12, freshErr * 0.65)) {
+    if (matched && best < min(0.16, freshErr * 0.70)) {
         float4 c = color.SampleLevel(linearClamp, bestSrc, 0);
         if (debugView) c.rgb = lerp(c.rgb, float3(1, 0, 1), 0.6);
         return float4(c.rgb, 1);
@@ -218,24 +220,43 @@ void main(uint3 id : SV_DispatchThreadID) {
             } else {
                 pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
             }
-        } else if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0) {
+        } else if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0 && extent.x > 0 && nearZ > 0) {
             float z = depth.Load(int3(p, 0));
-            if (z > 0 && abs(shift * z) >= 2.0) {
+            if (z > 0.0001) {
                 float2 uv = (float2(p) + 0.5) / float2(w, h);
                 float3 v = float3((uv * 2 - 1) * float2(extent.x, -extent.y), -1);
                 float3 dir = float3(dot(prevRight.xyz, v), dot(prevUp.xyz, v), dot(prevBack.xyz, v));
                 float3 moved = dir + float3(prevRight.w, prevUp.w, prevBack.w) * (z / nearZ);
+                float2 old = float2(-1, -1);
+                bool validOld = false;
+                // First try world-stationary reprojection (buildings, puddles, parked mirrors).
                 if (-moved.z >= 0.75 && -moved.z <= 1.25) {
-                    float2 old = 0.5 + float2(0.5, -0.5) / extent * moved.xy / (-moved.z);
-                    if (all(old > 0) && all(old < 1)) {
-                        int2 pq = clamp(int2(old * float2(priorSize) - float2(oldX, oldY)), int2(0, 0), int2(priorSize) - 1);
+                    float2 candOld = 0.5 + float2(0.5, -0.5) / extent * moved.xy / (-moved.z);
+                    if (all(candOld > 0) && all(candOld < 1)) {
+                        int2 pq = clamp(int2(candOld * float2(priorSize) - float2(oldX, oldY)), int2(0, 0), int2(priorSize) - 1);
                         float rz = priorDepth.Load(int3(pq, 0));
-                        if (abs(rz * (-moved.z) - z) <= 0.04 * z) {
-                            float4 refColor = prior.SampleLevel(linearClamp, old, 0);
-                            if (errorRGB(refColor.rgb, pixel.rgb) > 0.04) {
-                                pixel = viewDependentAFW(uv, old, z, pixel, w, h);
-                            }
+                        if (abs(rz * (-moved.z) - z) <= 0.06 * z) {
+                            old = candOld;
+                            validOld = true;
                         }
+                    }
+                }
+                // Fallback to rotation-only reprojection for moving vehicle mirrors & windshields.
+                if (!validOld && -dir.z >= 0.75 && -dir.z <= 1.25) {
+                    float2 candRot = 0.5 + float2(0.5, -0.5) / extent * dir.xy / (-dir.z);
+                    if (all(candRot > 0) && all(candRot < 1)) {
+                        int2 pq = clamp(int2(candRot * float2(priorSize) - float2(oldX, oldY)), int2(0, 0), int2(priorSize) - 1);
+                        float rz = priorDepth.Load(int3(pq, 0));
+                        if (abs(rz - z) <= 0.06 * z) {
+                            old = candRot;
+                            validOld = true;
+                        }
+                    }
+                }
+                if (validOld) {
+                    float4 refColor = prior.SampleLevel(linearClamp, old, 0);
+                    if (errorRGB(refColor.rgb, pixel.rgb) > 0.05) {
+                        pixel = viewDependentAFW(uv, old, z, pixel, w, h);
                     }
                 }
             }
