@@ -62,7 +62,10 @@ fn convert(camera: Matrix, player: Matrix, grip: GripSample) -> Option<Target> {
     let [r, f, u] = basis(camera)?;
     let axes = basis(player)?;
     let origin = sub(world(camera[3]), world(player[3]));
-    if !(0.0..2.75).contains(&length(origin)) {
+    // In true first-person the camera sits over the player's body (small horizontal XY offset),
+    // whereas automatic third-person cameras (takedowns, finishers, climbs, cover) pull back
+    // 1.2–3.5 m horizontally even when total 3D distance is still < 2.75 m.
+    if !(0.0..2.75).contains(&length(origin)) || origin[0].hypot(origin[1]) > 0.85 {
         return None;
     }
     let local = |v: V| axes.map(|axis| dot(axis, v));
@@ -128,6 +131,7 @@ pub fn camera(cam: Matrix) {
         && crate::firstperson::on()
         && !vr::in_vehicle()
         && !crate::vehicle::is_cinematic_camera_active()
+        && !crate::mouselook::look_locked()
     {
         capture(base, cam)
     } else {
@@ -1094,6 +1098,7 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
         || vr::in_vehicle()
         || !vr::head_tracking_live()
         || crate::vehicle::is_cinematic_camera_active()
+        || crate::mouselook::look_locked()
     {
         return None;
     }
@@ -1162,6 +1167,10 @@ mod tests {
         cam[1] = [-1., 0., 0., 0.];
         close(convert(cam, player, grip).unwrap().wrist, [-0.23, 0.2, 1.3]);
         cam[3][0] = 100.;
+        assert!(convert(cam, player, grip).is_none());
+        // Automatic third-person pullback (e.g. takedown camera 1.5 m behind player) must
+        // disable arm IK even though total 3D distance (~2.19 m) is still under 2.75 m.
+        cam[3] = [-16.0, 0.5, 1.6, f32::from_bits(1)];
         assert!(convert(cam, player, grip).is_none());
     }
 
@@ -1951,6 +1960,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         || vr::in_vehicle()
         || !vr::head_tracking_live()
         || crate::vehicle::is_cinematic_camera_active()
+        || crate::mouselook::look_locked()
     {
         return;
     }
