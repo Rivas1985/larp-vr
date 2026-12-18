@@ -29,6 +29,7 @@ unsafe extern "C" {
         cutoff: f32,
         old_x: f32,
         old_y: f32,
+        refl_params: *const f32,
     ) -> i32;
 }
 
@@ -72,6 +73,33 @@ pub(super) fn record(
     {
         d.near / distance
     } else { 0. };
+    let mut refl_params = [0f32; 17];
+    let refl_mode = hybrid_reflect();
+    if refl_mode != 0 && old.seq != d.seq && old.render == d.render {
+        if let Some(b) = old.cam_mtx {
+            let current = 1 - c.asw_stale_eye as usize;
+            let base = if current == 0 { c.afw_baseline } else { -c.afw_baseline };
+            let a = *cam;
+            let diff: [f32; 3] = std::array::from_fn(|i| a[3][i] + base * a[0][i] - b[3][i]);
+            let dot = |x: &[f32], y: &[f32]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+            if dot(&diff, &diff) < 4. && dot(&a[2], &b[2]) > 0.90 {
+                let half = (d.fov_rad * 0.5).tan();
+                let desc = unsafe { color.GetDesc() };
+                let (w, h) = (desc.Width as f32, desc.Height as f32);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        refl_params[4 * i + j] = dot(&a[j], &b[i]);
+                    }
+                    refl_params[4 * i + 3] = dot(&diff, &b[i]);
+                }
+                refl_params[12] = half * w / h;
+                refl_params[13] = half;
+                refl_params[14] = -base * h / (2. * half * d.near);
+                refl_params[15] = d.near;
+                refl_params[16] = if refl_mode == 1 { 1. } else { 2. };
+            }
+        }
+    }
     // SAFETY: the bridge records synchronously and retains only its own textures.
     // The VR worker holds the current and prior inputs through fence completion.
     let status = unsafe {
@@ -98,6 +126,7 @@ pub(super) fn record(
             d.jitter[1],
             i32::from(d.vectors_jittered),
             prior.as_raw(), prior_depth.as_raw(), cutoff, old.jitter[0], old.jitter[1],
+            refl_params.as_ptr(),
         )
     };
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

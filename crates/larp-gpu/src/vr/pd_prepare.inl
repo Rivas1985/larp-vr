@@ -17,6 +17,8 @@ RWTexture2D<float4> result : register(u2);
 Texture2D<float4> color : register(t2);
 Texture2D<float4> prior : register(t3);
 Texture2D<float> priorDepth : register(t4);
+Texture2D<float> srcDepth : register(t5);
+SamplerState linearClamp : register(s0);
 cbuffer Mapping : register(b0) {
     uint2 activeSize;
     float2 jitter;
@@ -25,7 +27,49 @@ cbuffer Mapping : register(b0) {
     float cutoff;
     uint2 priorSize;
     float oldX, oldY;
+    float4 prevRight, prevUp, prevBack;
+    float2 extent;
+    float shift, nearZ;
+    float reflMode;
 };
+float errorRGB(float3 a, float3 b) {
+    float3 d = abs(a - b);
+    return max(d.x, max(d.y, d.z));
+}
+float patchError(float2 a, float2 b, float w, float h) {
+    float2 px = float2(2.0 / w, 0), py = float2(0, 1.0 / h);
+    float e = errorRGB(color.SampleLevel(linearClamp, a, 0).rgb, prior.SampleLevel(linearClamp, b, 0).rgb);
+    e = max(e, errorRGB(color.SampleLevel(linearClamp, a - px, 0).rgb, prior.SampleLevel(linearClamp, b - px, 0).rgb));
+    e = max(e, errorRGB(color.SampleLevel(linearClamp, a + px, 0).rgb, prior.SampleLevel(linearClamp, b + px, 0).rgb));
+    e = max(e, errorRGB(color.SampleLevel(linearClamp, a - py, 0).rgb, prior.SampleLevel(linearClamp, b - py, 0).rgb));
+    e = max(e, errorRGB(color.SampleLevel(linearClamp, a + py, 0).rgb, prior.SampleLevel(linearClamp, b + py, 0).rgb));
+    return e;
+}
+float4 viewDependentAFW(float2 uv, float2 old, float z, float4 fresh, uint w, uint h) {
+    float d = shift * z;
+    float2 freshSrc = uv - float2(d / float(w), 0);
+    float freshErr = patchError(freshSrc, old, float(w), float(h));
+    bool debugView = reflMode > 1.5;
+    if (freshErr < 0.04) return fresh;
+    float best = freshErr;
+    float2 bestSrc = freshSrc;
+    [unroll] for (int i = 0; i < 5; i++) {
+        float t = i * 0.2;
+        float2 cand = uv - float2(d * t / float(w), 0);
+        if (cand.x <= 0 || cand.x >= 1) continue;
+        int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
+        if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.04 * z) continue;
+        float e = patchError(cand, old, float(w), float(h));
+        if (e < best) { best = e; bestSrc = cand; }
+    }
+    if (best < min(0.08, freshErr * 0.5)) {
+        float4 c = color.SampleLevel(linearClamp, bestSrc, 0);
+        if (debugView) c.rgb = lerp(c.rgb, float3(1, 0, 1), 0.6);
+        return float4(c.rgb, 1);
+    }
+    if (debugView) return float4(lerp(fresh.rgb, float3(0, 1, 1), 0.5), 1);
+    return fresh;
+}
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint w,h;
@@ -151,6 +195,27 @@ void main(uint3 id : SV_DispatchThreadID) {
             } else {
                 pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
             }
+        } else if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0) {
+            float z = depth.Load(int3(p, 0));
+            if (z > 0 && abs(shift * z) >= 2.0) {
+                float2 uv = (float2(p) + 0.5) / float2(w, h);
+                float3 v = float3((uv * 2 - 1) * float2(extent.x, -extent.y), -1);
+                float3 dir = float3(dot(prevRight.xyz, v), dot(prevUp.xyz, v), dot(prevBack.xyz, v));
+                float3 moved = dir + float3(prevRight.w, prevUp.w, prevBack.w) * (z / nearZ);
+                if (-moved.z >= 0.75 && -moved.z <= 1.25) {
+                    float2 old = 0.5 + float2(0.5, -0.5) / extent * moved.xy / (-moved.z);
+                    if (all(old > 0) && all(old < 1)) {
+                        int2 pq = clamp(int2(old * float2(priorSize) - float2(oldX, oldY)), int2(0, 0), int2(priorSize) - 1);
+                        float rz = priorDepth.Load(int3(pq, 0));
+                        if (abs(rz * (-moved.z) - z) <= 0.04 * z) {
+                            float4 refColor = prior.SampleLevel(linearClamp, old, 0);
+                            if (errorRGB(refColor.rgb, pixel.rgb) > 0.04) {
+                                pixel = viewDependentAFW(uv, old, z, pixel, w, h);
+                            }
+                        }
+                    }
+                }
+            }
         }
         result[id.xy]=pixel;
         return;
@@ -202,15 +267,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     outDepth[id.xy]=guide.x;
     outMotion[id.xy]=clamp(guide.yz*ratio,-65504.0,65504.0);
 })";
-        D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0},
-                                           {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 5}};
+        D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0},
+                                           {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 6}};
         D3D12_ROOT_PARAMETER table{};
         table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         table.DescriptorTable = {2, ranges};
         D3D12_ROOT_PARAMETER params[2] = {table, {}};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants = {0, 0, 13};
-        D3D12_ROOT_SIGNATURE_DESC desc{2, params};
+        params[1].Constants = {0, 0, 30};
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.ShaderRegister = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC desc{2, params, 1, &sampler};
         Microsoft::WRL::ComPtr<ID3DBlob> signature, code;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, nullptr)) ||
             FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
@@ -221,7 +293,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
         ps.pRootSignature = root.Get();
         ps.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16,
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 18,
                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
         return SUCCEEDED(device->CreateComputePipelineState(&ps, IID_PPV_ARGS(&pso))) &&
                SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)));
@@ -232,12 +304,13 @@ void main(uint3 id : SV_DispatchThreadID) {
                 Frame &f, UINT rw, UINT rh, Resource *color, DXGI_FORMAT cf, UINT w, UINT h, float jx, float jy,
                 float sx, float sy, float dx, float dy, Resource *filled = nullptr,
                 Resource *prior = nullptr, Resource *priorDepth = nullptr, DXGI_FORMAT priorFormat = DXGI_FORMAT_R32_FLOAT,
-                float cutoff = 0, UINT oldW = 0, UINT oldH = 0, float oldX = 0, float oldY = 0)
+                float cutoff = 0, UINT oldW = 0, UINT oldH = 0, float oldX = 0, float oldY = 0,
+                const float *reflParams = nullptr)
     {
         auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
         const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if (filled)
-            cpu.ptr += 8 * step;
+            cpu.ptr += 9 * step;
         auto srv = [&](Resource *r, DXGI_FORMAT format) {
             D3D12_SHADER_RESOURCE_VIEW_DESC view{};
             view.Format = format;
@@ -252,6 +325,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         srv(color, cf);
         srv(prior, cf);
         srv(priorDepth, priorFormat);
+        srv(filled ? f.depth.tex : depth, filled ? DXGI_FORMAT_R32_FLOAT : df);
         Resource *outputs[] = {f.depth.tex, f.motion.tex, filled ? filled : f.color.tex};
         D3D12_RESOURCE_BARRIER barriers[3]{};
         UINT count = 0;
@@ -277,7 +351,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         list->SetPipelineState(pso.Get());
         auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
         if (filled)
-            gpu.ptr += 8 * step;
+            gpu.ptr += 9 * step;
         list->SetComputeRootDescriptorTable(0, gpu);
         struct
         {
@@ -286,8 +360,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             float cutoff;
             UINT oldW, oldH;
             float oldX, oldY;
-        } mapping{rw, rh, jx, jy, sx, sy, dx, dy, cutoff, oldW, oldH, oldX, oldY};
-        list->SetComputeRoot32BitConstants(1, 13, &mapping, 0);
+            float refl[17];
+        } mapping{rw, rh, jx, jy, sx, sy, dx, dy, cutoff, oldW, oldH, oldX, oldY, {}};
+        if (reflParams)
+            memcpy(mapping.refl, reflParams, sizeof(mapping.refl));
+        list->SetComputeRoot32BitConstants(1, 30, &mapping, 0);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         for (auto &b : barriers)
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
