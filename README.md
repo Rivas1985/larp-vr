@@ -10,7 +10,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 ## LarpCity VR 0.9.25 (beta, on larp-vr v0.9.24)
 
-- **Kestrel Hybrid: mirrors, reflections and shiny highlights no longer jump sideways.** The projected eye shifted them by the depth of the mirror or glass surface. A reflection shows the scene behind it, which in the other eye sits at a much smaller disparity. In a capture of the rear-view mirror, the reflected scene alternated ~215 px left and right every frame, because the eyes swap roles each frame. The projected eye now searches shifts on the same surface for the one that matches its own last real view, and takes the current color from there. **F10 → VR Advanced → Hybrid mirror & reflection fix** (On by default) turns this off for comparison; **Debug** paints the pixels it fixed magenta and the ones it could not match cyan.
+- **Kestrel Hybrid: mirrors, reflections and shiny highlights no longer jump sideways.** The projected eye shifted them by the depth of the mirror or glass surface. A reflection shows the scene behind it, which in the other eye sits at a much smaller disparity. In a capture of the rear-view mirror, the reflected scene alternated ~215 px left and right every frame, because the eyes swap roles each frame. The projected eye now searches shifts on the same surface for the one that matches its own last real view, and takes the current color from there. **F10 → VR Advanced → Hybrid mirror & reflection fix** (Off by default; experimental) turns it on; **Debug** paints the pixels it fixed magenta and the ones it could not match cyan.
 
 ## New in v0.9.8
 
