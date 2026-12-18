@@ -4892,7 +4892,7 @@ fn finish_dump_readback(
     }
 }
 
-static WRIST_PITCH: AtomicI32 = AtomicI32::new(-20);
+static WRIST_PITCH: AtomicI32 = AtomicI32::new(-15);
 pub fn wrist_pitch_deg() -> i32 { WRIST_PITCH.load(Ordering::Relaxed) }
 pub fn set_wrist_pitch_deg(deg: i32) { WRIST_PITCH.store(deg.clamp(-90,90), Ordering::Relaxed); }
 
@@ -4907,21 +4907,30 @@ pub struct GripSample {
 static IK_LIVE: AtomicBool=AtomicBool::new(false);
 static IK_POSES: Mutex<Option<(std::time::Instant,[Option<GripSample>;2])>>=Mutex::new(None);
 
-fn wrist_tilt() -> XrQuaternionf {
-    let half = 0.5 * (wrist_pitch_deg() as f32).to_radians();
-    XrQuaternionf { x:half.sin(), y:0., z:0., w:half.cos() }
+fn wrist_tilt(side: usize) -> XrQuaternionf {
+    let half_p = 0.5 * (wrist_pitch_deg() as f32).to_radians();
+    let qp = XrQuaternionf { x: half_p.sin(), y: 0., z: 0., w: half_p.cos() };
+    if side == 1 {
+        // Compensate for the inward-left yaw of the right-hand weapon bone (~10 deg)
+        // so both the gun barrel and red dot point straight along the controller aim axis.
+        let half_y = 0.5 * (-10.0_f32).to_radians();
+        let qy = XrQuaternionf { x: 0., y: half_y.sin(), z: 0., w: half_y.cos() };
+        q_norm(q_mul(qy, qp))
+    } else {
+        qp
+    }
 }
 
 fn update_grips(cs:&VrControllerState,center:[f32;3],head:XrQuaternionf,live:bool){
     let active=live && larp_arms() && !in_vehicle() && !third_person_active();
     let inv=q_conj(q_norm(q_mul(head,q_from_z_roll(-quat_to_ypr(head).2))));
-    let hands=cs.grips.map(|pose|{
-        let pose=pose?;
+    let hands=[0usize, 1].map(|side|{
+        let pose=cs.grips[side]?;
         let p=pose.position;
         let offset=q_rotate(inv,[p.x-center[0],p.y-center[1],p.z-center[2]]);
         let distance=offset.iter().map(|x| x*x).sum::<f32>();
         if !(0.0001..2.56).contains(&distance) {return None;}
-        let tilt = wrist_tilt();
+        let tilt = wrist_tilt(side);
         let q=q_norm(q_mul(q_mul(inv,pose.orientation),tilt));
         Some(GripSample{offset:offset.map(|x| x*world_scale()),
             forward:q_rotate(q,[0.,0.,-1.]),up:q_rotate(q,[0.,1.,0.])})

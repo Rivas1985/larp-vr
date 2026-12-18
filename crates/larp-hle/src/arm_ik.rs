@@ -1837,8 +1837,8 @@ impl Binding {
                 scale(axes[2], v[2]),
             )
         };
-        let anim_axes = basis(anim_body)?;
-        let anim_origin = world(anim_body[3]);
+        let anim_axes = basis(body)?;
+        let anim_origin = world(body[3]);
         let anim_rel = sub(world(rows[3]), anim_origin);
         let anim_dist = length(sub(
             anim_axes.map(|a| dot(a, anim_rel)),
@@ -1846,15 +1846,15 @@ impl Binding {
         ));
         let needs_latch = match slot.as_ref() {
             Some(b) if b.fresh(key, time) => {
-                // Keep tightening the socket latch while the draw/equip animation brings the
-                // weapon closer to the palm (> 4 cm from the wrist) so weapons never freeze
-                // floating mid-draw away from the fingers.
-                b.anim_dist > 0.04 && anim_dist.is_finite() && anim_dist + 0.002 < b.anim_dist
+                // Only re-latch if the initial latch happened mid-draw (> 12 cm from the
+                // wrist) and the draw animation has brought the weapon noticeably closer.
+                // Never re-latch during normal walking/idle sway.
+                b.anim_dist > 0.12 && anim_dist.is_finite() && anim_dist + 0.006 < b.anim_dist
             }
             _ => true,
         };
         if needs_latch {
-            let posed = wrist.transform(anim_body, rows)?;
+            let posed = wrist.transform(body, rows)?;
             let anim_world_dir = |v: V| {
                 add(
                     add(scale(anim_axes[0], v[0]), scale(anim_axes[1], v[1])),
@@ -2052,28 +2052,20 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let body = read::<Matrix>(player + 0x40)
             .filter(|b| basis(*b).is_some() && length(sub(world(b[3]), world(frame.body[3]))) < 1.5)
             .unwrap_or(frame.body);
-        // Attachment evaluation can precede this frame's main palette.
-        // Convert a newer grip in the camera's matching actor basis. Only
-        // then apply the current root, so stick translation is applied once.
-        let latest = vr::grip_sample_frame().and_then(|(stamp, hands)| {
-            if stamp <= frame.when.max(w.when) {
-                return None;
-            }
-            convert(frame.view, frame.body, hands[side]?)
-        });
-        let goal = latest.or_else(|| {
-            if frame.when > w.when {
-                frame.targets[side]
-            } else {
-                None
-            }
-        });
+        // Keep the weapon strictly synchronized with the hand skeleton's frame (`frame.targets`
+        // / `w.motion`) instead of jumping ahead to an out-of-band OpenXR grip sample that the
+        // hand mesh hasn't been skinned with yet.
+        let goal = if frame.when > w.when {
+            frame.targets[side]
+        } else {
+            None
+        };
         let refreshed = goal.and_then(|target| w.motion.refreshed(target));
         let wrist = refreshed.as_ref().unwrap_or(&w.motion);
         let new = if own >= 0 {
             Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows)
         } else {
-            wrist.transform(w.body, rows)
+            wrist.transform(body, rows)
         };
         drop(bindings);
         if let Some(mut new) = new {
