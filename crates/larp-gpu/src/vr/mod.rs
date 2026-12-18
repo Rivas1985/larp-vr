@@ -438,7 +438,7 @@ static WAIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static RT_HISTORY_FIX: AtomicU32 = AtomicU32::new(1);
 /// RT reflection denoiser history length in frames when the fix is on (`0` = game default,
 /// `1` = no accumulation + camera cut). Shorter = less cross-eye ghosting, more noise.
-static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(1);
+static RT_REFL_HISTORY: AtomicU32 = AtomicU32::new(4);
 /// Aiming eye (VIVR): while ADS in first person, that eye sees the game's own camera (zero
 /// disparity) so iron sights and red dots line up with the target. `0` Off, `1` Right, `2` Left.
 static AIM_EYE: AtomicU32 = AtomicU32::new(1);
