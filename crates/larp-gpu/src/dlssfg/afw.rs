@@ -15,6 +15,7 @@ pub(crate) fn status() -> &'static str {
         };
     }
     match STATE.load(Relaxed) {
+        1 if EACH.load(Relaxed) >= 2 => "DLSS FG 3x after AFW",
         1 => "DLSS FG 2x after AFW",
         2 => "DLSS FG unavailable (AFW only)",
         _ => "DLSS FG waiting for AFW",
@@ -35,11 +36,11 @@ pub(crate) fn running() -> bool {
     state != 2 && recent(crate::vr::elapsed_ms(), LAST_GENERATED.load(Relaxed))
 }
 
-/// In-between pairs wanted per real pair: two (3x) for Kestrel Hybrid under the 1/3 FPS lock,
-/// so a real pair and its generated ones fill exactly three refreshes at any rate (24 fps @ 72 Hz,
-/// 30 @ 90, 40 @ 120); one (2x) otherwise.
+/// In-between pairs wanted per real pair: two (3x) for PureDark AFW and Kestrel Hybrid under the
+/// 1/3 FPS lock, so a real pair and its generated ones fill exactly three refreshes at any rate
+/// (24 fps @ 72 Hz, 30 @ 90, 40 @ 120); one (2x) otherwise.
 pub(crate) fn wanted_each() -> u32 {
-    if crate::vr::hybrid_selected() && crate::vr::fps_lock_mode() == 2 { 2 } else { 1 }
+    if crate::vr::afw_fg_selected() && crate::vr::fps_lock_mode() == 2 { 2 } else { 1 }
 }
 
 pub(crate) struct Pair<'a> {

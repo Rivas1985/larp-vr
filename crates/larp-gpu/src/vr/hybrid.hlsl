@@ -44,10 +44,36 @@ void Project(uint3 tid:SV_DispatchThreadID) {
     if(withFG>0) currentZ[tid.xy]=z;
     float dest=tid.x+shift*z;
     int x=int(floor(dest+0.5));
-    if(x<0 || x>=int(width))return;
-    // 18 depth bits, 14 source coordinate bits. Zero denotes no coverage.
-    uint key=((1u+uint(z*262142.0))<<14)|tid.x;
-    InterlockedMax(winner[uint2(x,tid.y)],key);
+    if(x>=0 && x<int(width)) {
+        // 18 depth bits, 14 source coordinate bits. Zero denotes no coverage.
+        uint key=((1u+uint(z*262142.0))<<14)|tid.x;
+        InterlockedMax(winner[uint2(x,tid.y)],key);
+    }
+    // Bridge 1-3 px point-splat cracks on continuous sloped surfaces (roads, walls,
+    // car hoods, close arms/weapons) without ever stretching across a silhouette cliff.
+    if(tid.x+1<width) {
+        float2 uvN=(float2(tid.x+1,tid.y)+0.5)/float2(width,height);
+        int2 atN=clamp(int2(uvN*activeSize-jitter),0,int2(activeSize)-1);
+        float zN=invZ(depth.Load(int3(atN,0)));
+        if(abs(zN-z)<=max(0.00001,0.03*max(z,zN))) {
+            int xN=int(floor(float(tid.x+1)+shift*zN+0.5));
+            int dx=xN-x;
+            int adx=abs(dx);
+            if(adx>1 && adx<=4) {
+                int stepDir=(dx>0) ? 1 : -1;
+                [unroll] for(int s=1;s<4;s++) {
+                    if(s>=adx) break;
+                    int bx=x+stepDir*s;
+                    if(bx<0 || bx>=int(width)) continue;
+                    float t=float(s)/float(adx);
+                    float bz=lerp(z,zN,t);
+                    uint bSrc=(t<0.5) ? tid.x : (tid.x+1u);
+                    uint bKey=((1u+uint(bz*262142.0))<<14)|bSrc;
+                    InterlockedMax(winner[uint2(bx,tid.y)],bKey);
+                }
+            }
+        }
+    }
 }
 float errorRGB(float3 a,float3 b) {
     float3 d=abs(a-b);
@@ -190,15 +216,16 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         }
     }
 
-    // Horizontal boundary search on `winner`: find the farther (smaller reverse-Z)
-    // background side, then step 2-4 px inward to skip AA/DLSS foreground fringe.
-    static const int STEPS[20] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256};
+    // Horizontal boundary search on `winner` (out to 512 px for wide close-object holes at 4K):
+    // find the farther (smaller reverse-Z) background side, then step 2-6 px inward and reject
+    // any candidate near a foreground depth cliff in `latest` so AA/DLSS fringe never bleeds in.
+    static const int STEPS[24] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,448,512};
     float bestZ=2.0;
     int2 bestSrc=int2(tid.xy);
     int bestSide=1;
     bool found=false;
     [unroll] for(int side=-1;side<=1;side+=2) {
-        [loop] for(int si=0;si<20;si++) {
+        [loop] for(int si=0;si<24;si++) {
             int step=STEPS[si];
             int qx=int(tid.x)+side*step;
             if(qx<0 || qx>=int(width)) break;
@@ -206,21 +233,44 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
             if(qk==0) continue;
             float sideZ=((qk>>14)-1u)/262142.0;
             int2 sideSrc=int2(int(qk&16383u),int(tid.y));
-            [unroll] for(int m=2;m<=4;m+=2) {
+            [unroll] for(int m=2;m<=6;m+=2) {
                 int mx=int(tid.x)+side*(step+m);
                 if(mx>=0 && mx<int(width)) {
                     uint mk=winner[uint2(mx,tid.y)];
                     if(mk!=0) {
                         float mz=((mk>>14)-1u)/262142.0;
-                        if(mz<=sideZ*1.01+1e-6) {
+                        int2 mSrc=int2(int(mk&16383u),int(tid.y));
+                        bool clean=readSrcZ(mSrc+int2(-2,0))<=mz*1.08+1e-5
+                                && readSrcZ(mSrc+int2( 2,0))<=mz*1.08+1e-5;
+                        if(clean && mz<=sideZ*1.01+1e-6) {
                             sideZ=mz;
-                            sideSrc=int2(int(mk&16383u),int(tid.y));
+                            sideSrc=mSrc;
                         }
                     }
                 }
             }
             if(sideZ<bestZ) { bestZ=sideZ; bestSrc=sideSrc; bestSide=side; found=true; }
             break;
+        }
+    }
+    // Vertical fallback when a disocclusion reaches the screen edge horizontally.
+    if(!found) {
+        static const int VSTEPS[8] = {4,8,12,16,24,32,48,64};
+        [unroll] for(int vs=-1;vs<=1;vs+=2) {
+            [loop] for(int vi=0;vi<8;vi++) {
+                int qy=int(tid.y)+vs*VSTEPS[vi];
+                if(qy<0 || qy>=int(height)) break;
+                uint qk=winner[uint2(tid.x,qy)];
+                if(qk==0) continue;
+                float vz=((qk>>14)-1u)/262142.0;
+                if(vz<bestZ) {
+                    bestZ=vz;
+                    bestSrc=int2(int(qk&16383u),qy);
+                    bestSide=1;
+                    found=true;
+                }
+                break;
+            }
         }
     }
 
@@ -238,19 +288,21 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         if(any(old<0)||any(old>1))old=uv;
     }
 
-    // Prefer the real previous opposite eye when its 8-neighbor depth strictly confirms
-    // unoccluded background (rejecting stale moved foreground silhouettes / double hands).
+    // Prefer the real previous opposite eye only when its 16-tap 2-ring depth strictly confirms
+    // unoccluded background (matching PureDark AFW's guard to reject moving foreground halos).
     int2 pq0=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
     float pMaxZ=invZ(priorDepth.Load(int3(pq0,0)));
-    static const int2 RING8[8] = {
+    static const int2 RING16[16] = {
         int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
-        int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
+        int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2),
+        int2(-5,0), int2(5,0), int2(0,-5), int2(0,5),
+        int2(-4,-4), int2(4,-4), int2(-4,4), int2(4,4)
     };
-    [unroll] for(int k=0;k<8;k++) {
-        int2 pq=clamp(pq0+RING8[k],0,int2(activeSize)-1);
+    [unroll] for(int k=0;k<16;k++) {
+        int2 pq=clamp(pq0+RING16[k],0,int2(activeSize)-1);
         pMaxZ=max(pMaxZ,invZ(priorDepth.Load(int3(pq,0))));
     }
-    if(!found || (pMaxZ<=bestZ*1.04+1e-5 && pMaxZ>=bestZ*0.85)) {
+    if(!found || (pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90)) {
         if(withFG>0) otherZ[tid.xy]=pMaxZ;
         return prior.SampleLevel(linearClamp,old,0);
     }
@@ -295,10 +347,10 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         float z=((key>>14)-1u)/262142.0;
         int sx=int(key&16383u);
         int2 sp=int2(sx,int(tid.y));
-        // If this winning background pixel sits within 2 px of a closer foreground
+        // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
         bool bgFringe=false;
-        [unroll] for(int o=-2;o<=2;o++) {
+        [unroll] for(int o=-3;o<=3;o++) {
             if(o==0) continue;
             if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) { bgFringe=true; }
         }

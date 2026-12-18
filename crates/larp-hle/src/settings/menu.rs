@@ -238,18 +238,34 @@ const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::ThrottleMirror,
 ];
 
-fn vr_rows_for(page: usize) -> &'static [VrRow] {
+fn fg_option_selected() -> bool {
+    larp_gpu::vr::afw_fg_selected()
+        || (!larp_gpu::vr::stereo_aer() && larp_gpu::vr::ofxr_allow_dlssfg())
+}
+
+fn vr_rows_for(page: usize) -> Vec<VrRow> {
     if page == VR_ADV_PAGE {
-        return VR_ADV_ROWS;
+        let mode = larp_gpu::vr::stereo_mode();
+        let pd_afw = matches!(mode, 2 | 5);
+        let hybrid = larp_gpu::vr::hybrid_selected();
+        let fg_on = fg_option_selected();
+        return VR_ADV_ROWS
+            .iter()
+            .copied()
+            .filter(|row| match row {
+                VrRow::FgHalfLock => fg_on,
+                VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw,
+                VrRow::HybridReflect => hybrid,
+                VrRow::HybridFill => !hybrid,
+                _ => true,
+            })
+            .collect();
     }
     if larp_gpu::vr::stereo_aer() {
-        // AFW owns reprojection. Keep navigation and rendering on the same row list.
-        static AFW_ROWS: std::sync::OnceLock<Vec<VrRow>> = std::sync::OnceLock::new();
-        return AFW_ROWS.get_or_init(|| {
-            VR_ROWS.iter().copied().filter(|row| !matches!(row, VrRow::OfxrMode)).collect()
-        });
+        // AFW/Hybrid own reprojection. Keep navigation and rendering on the same row list.
+        return VR_ROWS.iter().copied().filter(|row| !matches!(row, VrRow::OfxrMode)).collect();
     }
-    VR_ROWS
+    VR_ROWS.to_vec()
 }
 
 fn resolution_opt(s: &State) -> Option<usize> {
@@ -342,12 +358,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             // Live from the headset: Quest 3 runs 72/80/90/96/100/120/144 Hz.
             let at = |div: f32| match larp_gpu::vr::display_hz() {
                 Some(hz) => format!("{:.0} fps @ {:.0} Hz", hz / div, hz),
-                None => "auto from headset Hz".to_owned(),
+                None => "headset-synced".to_owned(),
             };
             vec![
-                "Off (Uncapped)".into(),
-                format!("1/2 Refresh ({})", at(2.0)),
-                format!("1/3 Refresh ({})", at(3.0)),
+                format!("2x ({})", at(2.0)),
+                format!("3x ({})", at(3.0)),
             ]
         }
         VrRow::FoveatedDlss => vec![
@@ -452,7 +467,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::HybridReflect => vr::hybrid_reflect() as usize,
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
-        VrRow::FgHalfLock => (vr::fps_lock_mode() as usize).min(2),
+        VrRow::FgHalfLock => usize::from(vr::fps_lock_mode() == 2),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
         VrRow::CheekyPeriphDlaa => usize::from(vr::cheeky_periph_dlaa()),
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
@@ -563,7 +578,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             }
             vr::set_tracked_hands(idx as u32);
         }
-        VrRow::FgHalfLock => vr::set_fps_lock_mode(idx as u32),
+        VrRow::FgHalfLock => vr::set_fps_lock_mode(if idx == 1 { 2 } else { 1 }),
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
         VrRow::CheekyPeriphDlaa => vr::set_cheeky_periph_dlaa(idx != 0),
         VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
@@ -659,7 +674,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HybridReflect => ("Hybrid mirror & reflection fix", "Kestrel Hybrid only. Keeps mirrors, reflections and shiny highlights from jumping sideways in the projected eye by matching them to that eye's own last view. Debug tints the pixels it fixed magenta and the ones it could not match cyan."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
-        VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). It also sets the frame generation factor: 1/2 = 2x, 1/3 = 3x, for Kestrel Hybrid + DLSS FG and for Depth 3D / Mono with Frame Gen on DLSS-FG (24 fps @ 72 Hz, 30 @ 90, 40 @ 120 at 1/3; RTX 50 for 3x). The game's own Frame-rate cap (60) still applies above it."),
+        VrRow::FgHalfLock => ("DLSS Framegen", "Sets the DLSS Frame Generation multiplier and locks real game pacing to the headset's live refresh: 2x (1/2 refresh) or 3x (1/3 refresh, e.g. 24 fps @ 72 Hz, 30 @ 90, 40 @ 120; requires RTX 50 for 3x)."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::CheekyPeriphDlaa => ("Cheeky Peripheral DLAA", "Runs a 1/2-scale DLAA pass outside the Cheeky fovea box (uses ~400-600 MB extra VRAM). Off uses zero-VRAM Karis AA."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
@@ -809,13 +824,33 @@ fn picture_page(key: &str) -> usize {
     }
 }
 
+/// Desktop-only or VR-duplicated `[picture]` keys hidden from F10 while VR is active.
+fn hidden_in_vr(key: &str) -> bool {
+    matches!(
+        key,
+        "resolution"
+            | "display_mode"
+            | "frame_generation"
+            | "frame_generator"
+            | "hdr"
+            | "hdr_peak_brightness"
+            | "hdr_black_level"
+            | "hdr_brightness"
+            | "hdr_paper_white"
+            | "sync_interval"
+            | "first_person"
+            | "first_person_fov"
+            | "panel_scale"
+    )
+}
+
 /// Visible option indices in the settings table's order.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     let vr_on = larp_gpu::vr::active();
     (0..s.opts.len())
         .filter(|&i| {
             let def = s.opts[i].def;
-            if def.at_launch() || def.ini_only() || (vr_on && def.key == "resolution") {
+            if def.at_launch() || def.ini_only() || (vr_on && hidden_in_vr(def.key)) {
                 return false;
             }
             match def.page {
@@ -2482,7 +2517,7 @@ mod tests {
         let rows = vr_rows_for(VR_PAGE);
         assert!(rows.iter().any(|r| matches!(r, VrRow::AimEye)));
         assert!(rows.iter().any(|r| matches!(r, VrRow::HandMarkers)));
-        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
+        assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r,VrRow::TrackedHands)));
         for (i,deg) in [(0,-90),(16,-10),(36,90),(18,0)] {
             vr_apply(s,VrRow::WristPitch,i);
@@ -2518,7 +2553,7 @@ mod tests {
         vr_apply(s, VrRow::HandMarkers, 1);
         vr_apply(s, VrRow::MenuScreen, 0);
         vr_apply(s, VrRow::HudScale, 0);
-        vr_apply(s, VrRow::FgHalfLock, 2);
+        vr_apply(s, VrRow::FgHalfLock, 1);
         assert!(vr::hand_markers());
         assert_eq!(vr::menu_screen_deg(), 30);
         assert!((vr::hud_scale() - 0.30).abs() < f32::EPSILON);
@@ -2540,6 +2575,7 @@ mod tests {
         assert_eq!(vr_choices(s, VrRow::StereoMode)[5], "AER + PureDark AFW + DLSS FG");
         vr_apply(s, VrRow::StereoMode, 5);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
         let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
             VrRow::AfwNear,
     VrRow::AfwNearVeh, VrRow::HybridFill, VrRow::TrackedHands];

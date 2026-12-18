@@ -4429,6 +4429,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                                 left = &pair[0];
                                 right = Some(&pair[1]);
                                 midpoint = true;
+                                midpoint_t = post.fraction();
                             }
                         }
                         // Keep F_AFW to bypass the one-depth translation pass.
