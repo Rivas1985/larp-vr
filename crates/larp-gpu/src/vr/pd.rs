@@ -33,9 +33,17 @@ unsafe extern "C" {
 }
 
 pub(super) fn bypass_distance() -> f32 {
-    match afw_near() {
+    let base = match afw_near() {
         0 => 0.,
         n => (n + 1) as f32 * 0.25 * world_scale(),
+    };
+    // Inside a vehicle, extend the real-eye AFW bypass to 1.35 m so the dashboard,
+    // A-pillars, rearview mirror, and side mirrors render directly from the real eye
+    // without AFW depth-warping them by 60-80 px (while AFW still warps the road outside).
+    if in_vehicle() && base > 0. {
+        base.max(1.35 * world_scale())
+    } else {
+        base
     }
 }
 

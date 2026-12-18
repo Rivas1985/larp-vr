@@ -2443,17 +2443,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             | "aeb93e0888250bd3" // Primary_GatherVBuffer
             | "be59cd593738e557" // PPR_Raytrace
     );
-    // In vehicles under AFW, transparent windshields and mirrors flicker when RT reflections
-    // are depth-warped against road/housing depth; fall back to clean cubemaps while driving
-    // and automatically restore full RT reflections when on foot.
-    let vr_veh_refl = is_rt_refl
-        && crate::vr::active()
-        && crate::vr::in_vehicle()
-        && crate::vr::afw_enabled();
     let vr_empty_tlas = vr_rt == 3
         || (vr_rt >= 1 && is_rt_shadow)
-        || (vr_rt >= 2 && is_rt_refl)
-        || vr_veh_refl;
+        || (vr_rt >= 2 && is_rt_refl);
     if vr_empty_tlas {
         list.keep(&ready.empty);
         count(hash, P_BOUND_EMPTY);
