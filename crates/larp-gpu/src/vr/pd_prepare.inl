@@ -39,21 +39,22 @@ void main(uint3 id : SV_DispatchThreadID) {
             int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
         };
         int2 p=int2(id.xy);
-        // Mask both silhouettes with a 12-tap 4 px dilation (2 px inner cardinal +
-        // 4 px outer cardinal/diagonal) so fast-moving hands/weapons don't leave a
-        // ghost halo outside the near-body bypass cutoff without skipping thin fingers.
+        // Mask both silhouettes with a 16-tap 8 px dilation (2 px inner + 5 px mid +
+        // 8 px outer) so close-up arms, fine arm hair, and fast-moving hands/weapons
+        // stay 100% verbatim from the real eye without clipping protruding hair strands.
         [branch] if(cutoff>0) {
-            static const int2 CUT12[12] = {
+            static const int2 CUT16[16] = {
                 int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
-                int2(-4,0), int2(4,0), int2(0,-4), int2(0,4),
-                int2(-3,-3), int2(3,-3), int2(-3,3), int2(3,3)
+                int2(-5,0), int2(5,0), int2(0,-5), int2(0,5),
+                int2(-4,-4), int2(4,-4), int2(-4,4), int2(4,4),
+                int2(-8,0), int2(8,0), int2(0,-8), int2(0,8)
             };
             float2 at=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
             int2 q=clamp(int2(at),0,int2(priorSize)-1);
             float z=max(priorDepth.Load(int3(q,0)),depth.Load(int3(p,0)));
-            [unroll] for(int k=0;k<12;k++) {
-                int2 pq=clamp(q+CUT12[k],0,int2(priorSize)-1);
-                int2 dq=clamp(p+CUT12[k],0,int2(w-1,h-1));
+            [unroll] for(int k=0;k<16;k++) {
+                int2 pq=clamp(q+CUT16[k],0,int2(priorSize)-1);
+                int2 dq=clamp(p+CUT16[k],0,int2(w-1,h-1));
                 z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
             }
             if(z>=cutoff) {

@@ -1020,6 +1020,8 @@ struct Context {
     max_upscale: [u32; 2],
     /// Two per-eye DLSS-SR feature slots so Left and Right eyes keep independent temporal history in True Stereo VR.
     features: [Mutex<FeatureSlot>; 2],
+    /// Two per-eye low-res DLAA feature slots for CheekyFoveated peripheral anti-aliasing.
+    periph_features: [Mutex<FeatureSlot>; 2],
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
     eye_dispatches: [AtomicU64; 2],
@@ -1192,6 +1194,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         features: [Mutex::default(), Mutex::default()],
+        periph_features: [Mutex::default(), Mutex::default()],
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
         eye_dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -2229,6 +2232,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 Some(r) => (r.fov_ren, r.fov_out, true),
                 None => (render, upscale, false),
             };
+            if !foveated_on {
+                let _ = release_idle(&ctx.periph_features[0], |_| true)
+                    | release_idle(&ctx.periph_features[1], |_| true);
+                foveated::release_dlaa_buffers();
+            }
             let sr_wanted_render = if foveated_on { eval_render } else { wanted_render };
             let sr_quality = if foveated_on {
                 let ratio = eval_render[0] as f32 / eval_output[0].max(1) as f32;
@@ -2258,14 +2266,100 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale[0], upscale[1], eval_output[0], eval_output[1],
                 ));
             }
+            let base_reset = reset || crate::rr::switching(false) || (afw && stereo_mvec_on && sr_vectors_hold.is_none());
+            // CheekyFoveated Peripheral DLAA: run a lightweight 1/2-scale per-eye DLAA pass on
+            // the full frame so the peripheral region outside the fovea box is temporally
+            // anti-aliased instead of raw jittered/noisy bilinear pixels.
+            let sr_vectors_res = sr_vectors_hold.as_ref().or(vectors_res.as_ref());
+            let mut periph_dlaa_out: Option<(ID3D12Resource, foveated::FoveatedRect)> = None;
+            if let (Some(r), Some(cres), Some(dres), Some(mvres), Some(ores)) =
+                (fov_rect, color_res.as_ref(), depth_res.as_ref(), sr_vectors_res, dlss_out_res)
+                && foveated::dlaa_enabled()
+                && let Some(psize) = foveated::dlaa_size(render)
+            {
+                let p_req = FeatureRequest {
+                    render: psize,
+                    output: psize,
+                    quality: 5, // DLAA
+                    auto_exposure,
+                    packed: None,
+                    foveated: false,
+                };
+                let (p_feat, p_made) = ensure_feature(ngx, ctx, &ctx.periph_features[eye], raw, psize, p_req);
+                if let Some(p_feat) = p_feat {
+                    if p_made {
+                        crate::vr::log_msg(&format!(
+                            "vr: Cheeky Peripheral DLAA active (periph={}x{} from ren={}x{})",
+                            psize[0], psize[1], render[0], render[1]
+                        ));
+                    }
+                    if let Some(bufs) = foveated::run_downsample(
+                        &list.list, cres, dres, mvres, ores, render, psize, depth_inverted,
+                    ) {
+                        list.keep(&bufs.color_ds);
+                        list.keep(&bufs.depth_ds);
+                        list.keep(&bufs.mv_ds);
+                        list.keep(&bufs.out_dlaa);
+                        foveated::transition_for_dlaa(&list.list, &bufs);
+                        let sx = psize[0] as f32 / render[0].max(1) as f32;
+                        let sy = psize[1] as f32 / render[1].max(1) as f32;
+                        let p_jitter = [jitter[0] * sx, jitter[1] * sy];
+                        let p_scale = [
+                            (if scale[0] == 0.0 { 1.0 } else { scale[0] }) * sx,
+                            (if scale[1] == 0.0 { 1.0 } else { scale[1] }) * sy,
+                        ];
+                        let p_map = Map { params: p_feat.params as *mut Params, layout: ngx.layout };
+                        let p_res = {
+                            let _held = lock();
+                            evaluate_with_history(&p_feat.last_evaluated, eye_dispatch, base_reset, |p_reset| {
+                                set_eval_common(
+                                    &p_map,
+                                    bufs.color_ds.as_raw(),
+                                    bufs.out_dlaa.as_raw(),
+                                    bufs.depth_ds.as_raw(),
+                                    bufs.mv_ds.as_raw(),
+                                    exposure,
+                                    p_jitter,
+                                    p_scale,
+                                    psize,
+                                    eval_frame_ms,
+                                    pre_exposure,
+                                    p_reset,
+                                );
+                                p_map.set_u32(c"DLSS.Input.Color.Subrect.Base.X", 0);
+                                p_map.set_u32(c"DLSS.Input.Color.Subrect.Base.Y", 0);
+                                p_map.set_u32(c"DLSS.Input.Depth.Subrect.Base.X", 0);
+                                p_map.set_u32(c"DLSS.Input.Depth.Subrect.Base.Y", 0);
+                                p_map.set_u32(c"DLSS.Input.MV.Subrect.Base.X", 0);
+                                p_map.set_u32(c"DLSS.Input.MV.Subrect.Base.Y", 0);
+                                p_map.set_u32(c"DLSS.Output.Subrect.Base.X", 0);
+                                p_map.set_u32(c"DLSS.Output.Subrect.Base.Y", 0);
+                                p_map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                                // SAFETY: open host list, live periph DLAA feature, and our owned buffers.
+                                unsafe { (ngx.evaluate)(raw, p_feat.handle as *const c_void, p_map.params, std::ptr::null()) }
+                            })
+                        };
+                        foveated::transition_after_dlaa(&list.list, &bufs, p_res.is_ok());
+                        list.hold(Box::new(p_feat));
+                        if p_res.is_ok() {
+                            let mut pr = r;
+                            pr.render = psize;
+                            periph_dlaa_out = Some((bufs.out_dlaa, pr));
+                        }
+                    }
+                }
+            }
             let fov_pass_ready = if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
-                foveated::run_periph(&list.list, cres, ores, r, jitter)
+                if let Some((ref dlaa_res, pr)) = periph_dlaa_out {
+                    foveated::run_periph(&list.list, dlaa_res, ores, pr, [0.0, 0.0])
+                } else {
+                    foveated::run_periph(&list.list, cres, ores, r, jitter)
+                }
             } else {
                 false
             };
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
-            let base_reset = reset || crate::rr::switching(false) || (afw && stereo_mvec_on && sr_vectors_hold.is_none());
             let subrect_moved = if let Some(r) = fov_rect {
                 let packed_base = (u64::from(r.ren_base[0]) << 32) | u64::from(r.ren_base[1]);
                 let prev = feature.last_subrect_base.swap(packed_base, Relaxed);
@@ -2309,8 +2403,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // pre-tonemap linear HDR, which caused double-tonemapped / wrong colors).
             if fov_pass_ready && result.is_ok() {
                 if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
-                    foveated::run_feather(&list.list, cres, ores, r, jitter);
+                    if let Some((ref dlaa_res, pr)) = periph_dlaa_out {
+                        foveated::run_feather(&list.list, dlaa_res, ores, pr, [0.0, 0.0]);
+                    } else {
+                        foveated::run_feather(&list.list, cres, ores, r, jitter);
+                    }
                 }
+            }
+            if let Some((ref dlaa_res, _)) = periph_dlaa_out {
+                foveated::restore_dlaa_output(&list.list, dlaa_res);
             }
             state.after_foreign(list);
             list.hold(Box::new(feature));
@@ -3302,6 +3403,337 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         let _ = bind_and_dispatch(list, color, out, r, jitter, true);
     }
 
+    const DS_SOURCE: &str = r#"
+#define DS_RS "RootConstants(num32BitConstants=5, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))"
+
+cbuffer DownsamplePC : register(b0) {
+    uint dst_w;
+    uint dst_h;
+    uint ren_w;
+    uint ren_h;
+    uint depth_inv;
+};
+
+Texture2D<float4> ds_color : register(t0);
+Texture2D<float>  ds_depth : register(t1);
+Texture2D<float4> ds_mv    : register(t2);
+RWTexture2D<float4> out_color : register(u0);
+RWTexture2D<float>  out_depth : register(u1);
+RWTexture2D<float2> out_mv    : register(u2);
+
+[RootSignature(DS_RS)]
+[numthreads(8, 8, 1)]
+void CS_Downsample(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= dst_w || tid.y >= dst_h)
+        return;
+    uint bx = (uint)floor(((float)tid.x * (float)ren_w) / (float)dst_w);
+    uint by = (uint)floor(((float)tid.y * (float)ren_h) / (float)dst_h);
+    int2 hi = int2((int)ren_w - 1, (int)ren_h - 1);
+    float4 csum = 0.0;
+    float best_z = (depth_inv != 0u) ? -1.0 : 2.0;
+    float2 best_mv = 0.0;
+    [unroll]
+    for (int dy = 0; dy < 2; ++dy) {
+        [unroll]
+        for (int dx = 0; dx < 2; ++dx) {
+            int2 p = clamp(int2((int)bx + dx, (int)by + dy), int2(0, 0), hi);
+            csum += ds_color.Load(int3(p, 0));
+            float z = ds_depth.Load(int3(p, 0));
+            bool closer = (depth_inv != 0u) ? (z > best_z) : (z < best_z);
+            if (closer) {
+                best_z = z;
+                best_mv = ds_mv.Load(int3(p, 0)).xy;
+            }
+        }
+    }
+    out_color[tid.xy] = csum * 0.25;
+    out_depth[tid.xy] = best_z;
+    out_mv[tid.xy] = best_mv;
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DownsamplePC {
+        dst_w: u32,
+        dst_h: u32,
+        ren_w: u32,
+        ren_h: u32,
+        depth_inv: u32,
+    }
+
+    struct DsPass {
+        root: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+        heap: ID3D12DescriptorHeap,
+        cpu: usize,
+        gpu: u64,
+        step: u32,
+        next: AtomicU32,
+    }
+
+    unsafe impl Send for DsPass {}
+    unsafe impl Sync for DsPass {}
+
+    static DS_PASS: OnceLock<Option<DsPass>> = OnceLock::new();
+
+    fn get_ds_pass() -> Option<&'static DsPass> {
+        DS_PASS
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let device = &host.device;
+                let bc = crate::host::compile(DS_SOURCE, s!("CS_Downsample"), s!("cs_5_1")).ok()?;
+                let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bc) }.ok()?;
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+                    ..Default::default()
+                };
+                let pso = unsafe { device.CreateComputePipelineState(&desc) }.ok();
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                let pso = pso?;
+                let heap: ID3D12DescriptorHeap = unsafe {
+                    device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: TABLES * 6,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }
+                .ok()?;
+                let (cpu, gpu, step) = unsafe {
+                    (
+                        heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                        heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                        device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                    )
+                };
+                Some(DsPass { root, pso, heap, cpu, gpu, step, next: AtomicU32::new(0) })
+            })
+            .as_ref()
+    }
+
+    #[derive(Clone)]
+    pub(super) struct PeriphBuffers {
+        size: [u32; 2],
+        color_fmt: DXGI_FORMAT,
+        out_fmt: DXGI_FORMAT,
+        pub(super) color_ds: ID3D12Resource,
+        pub(super) depth_ds: ID3D12Resource,
+        pub(super) mv_ds: ID3D12Resource,
+        pub(super) out_dlaa: ID3D12Resource,
+    }
+
+    static DLAA_BUFS: std::sync::Mutex<Option<PeriphBuffers>> = std::sync::Mutex::new(None);
+
+    pub(super) fn dlaa_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_VR_CHEEKY_DLAA").map_or(true, |v| {
+                let s = v.trim();
+                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+            })
+        })
+    }
+
+    pub(super) fn dlaa_size(render: [u32; 2]) -> Option<[u32; 2]> {
+        if render[0] < 320 || render[1] < 240 {
+            return None;
+        }
+        let w = ((render[0] / 2) & !1).max(160);
+        let h = ((render[1] / 2) & !1).max(120);
+        Some([w, h])
+    }
+
+    pub(super) fn release_dlaa_buffers() {
+        if let Ok(mut g) = DLAA_BUFS.lock() {
+            *g = None;
+        }
+    }
+
+    fn typed_depth_srv(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+        match fmt {
+            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
+            other => other,
+        }
+    }
+
+    fn make_uav_tex(device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut res,
+                )
+                .ok()?;
+        }
+        res
+    }
+
+    fn ensure_dlaa_buffers(device: &ID3D12Device, size: [u32; 2], color_fmt: DXGI_FORMAT, out_fmt: DXGI_FORMAT) -> Option<PeriphBuffers> {
+        let mut guard = DLAA_BUFS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref b) = *guard
+            && b.size == size
+            && b.color_fmt == color_fmt
+            && b.out_fmt == out_fmt
+        {
+            return Some(b.clone());
+        }
+        let bufs = PeriphBuffers {
+            size,
+            color_fmt,
+            out_fmt,
+            color_ds: make_uav_tex(device, size, color_fmt)?,
+            depth_ds: make_uav_tex(device, size, DXGI_FORMAT_R32_FLOAT)?,
+            mv_ds: make_uav_tex(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
+            out_dlaa: make_uav_tex(device, size, out_fmt)?,
+        };
+        *guard = Some(bufs.clone());
+        Some(bufs)
+    }
+
+    fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    pub(super) fn run_downsample(
+        list: &ID3D12GraphicsCommandList,
+        color: &ID3D12Resource,
+        depth: &ID3D12Resource,
+        mv: &ID3D12Resource,
+        out: &ID3D12Resource,
+        render: [u32; 2],
+        psize: [u32; 2],
+        depth_inverted: bool,
+    ) -> Option<PeriphBuffers> {
+        let pass = get_ds_pass()?;
+        let host = crate::host::host()?;
+        let cfmt = typed_format(unsafe { color.GetDesc() }.Format);
+        let dfmt = typed_depth_srv(unsafe { depth.GetDesc() }.Format);
+        let mfmt = typed_format(unsafe { mv.GetDesc() }.Format);
+        let ofmt = typed_format(unsafe { out.GetDesc() }.Format);
+        let bufs = ensure_dlaa_buffers(&host.device, psize, cfmt, ofmt)?;
+        let idx = pass.next.fetch_add(1, Relaxed) % TABLES;
+        let base_off = (idx * 6) as usize * pass.step as usize;
+        let cpu = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + base_off + slot * pass.step as usize };
+        let gpu0 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + base_off as u64 };
+        let mk_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let mk_uav = |fmt: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        let pc = DownsamplePC {
+            dst_w: psize[0],
+            dst_h: psize[1],
+            ren_w: render[0],
+            ren_h: render[1],
+            depth_inv: u32::from(depth_inverted),
+        };
+        unsafe {
+            host.device.CreateShaderResourceView(color, Some(&mk_srv(cfmt)), cpu(0));
+            host.device.CreateShaderResourceView(depth, Some(&mk_srv(dfmt)), cpu(1));
+            host.device.CreateShaderResourceView(mv, Some(&mk_srv(mfmt)), cpu(2));
+            host.device.CreateUnorderedAccessView(&bufs.color_ds, None, Some(&mk_uav(cfmt)), cpu(3));
+            host.device.CreateUnorderedAccessView(&bufs.depth_ds, None, Some(&mk_uav(DXGI_FORMAT_R32_FLOAT)), cpu(4));
+            host.device.CreateUnorderedAccessView(&bufs.mv_ds, None, Some(&mk_uav(DXGI_FORMAT_R16G16_FLOAT)), cpu(5));
+            list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(0, 5, std::ptr::from_ref(&pc).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            list.SetPipelineState(&pass.pso);
+            list.Dispatch(psize[0].div_ceil(8), psize[1].div_ceil(8), 1);
+        }
+        Some(bufs)
+    }
+
+    fn emit_transitions(list: &ID3D12GraphicsCommandList, mut barriers: Vec<D3D12_RESOURCE_BARRIER>) {
+        unsafe {
+            list.ResourceBarrier(&barriers);
+            for b in &mut barriers {
+                let t = &mut *b.Anonymous.Transition;
+                std::mem::ManuallyDrop::drop(&mut t.pResource);
+                std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+            }
+        }
+    }
+
+    pub(super) fn transition_for_dlaa(list: &ID3D12GraphicsCommandList, bufs: &PeriphBuffers) {
+        emit_transitions(
+            list,
+            vec![
+                transition(&bufs.color_ds, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&bufs.depth_ds, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&bufs.mv_ds, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ],
+        );
+    }
+
+    pub(super) fn transition_after_dlaa(list: &ID3D12GraphicsCommandList, bufs: &PeriphBuffers, ok: bool) {
+        let mut barriers = vec![
+            transition(&bufs.color_ds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&bufs.depth_ds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(&bufs.mv_ds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+        if ok {
+            barriers.push(transition(
+                &bufs.out_dlaa,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+        }
+        emit_transitions(list, barriers);
+    }
+
+    pub(super) fn restore_dlaa_output(list: &ID3D12GraphicsCommandList, out_dlaa: &ID3D12Resource) {
+        emit_transitions(
+            list,
+            vec![transition(
+                out_dlaa,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )],
+        );
+    }
+
     #[cfg(test)]
     mod hdr_test { include!("cheeky_test.rs"); }
 
@@ -3309,7 +3741,8 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
     fn verify_shaders_compile() {
         let p = crate::host::compile(SOURCE, s!("CS_Periph"), s!("cs_5_1")).expect("CS_Periph compile");
         let f = crate::host::compile(SOURCE, s!("CS_Feather"), s!("cs_5_1")).expect("CS_Feather compile");
-        assert!(!p.is_empty() && !f.is_empty());
+        let d = crate::host::compile(DS_SOURCE, s!("CS_Downsample"), s!("cs_5_1")).expect("CS_Downsample compile");
+        assert!(!p.is_empty() && !f.is_empty() && !d.is_empty());
     }
 
     #[test]

@@ -842,15 +842,21 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // Both real and generated AFW outputs use the same raw per-eye
-    // foreground. Include both silhouettes and a one-texel guard band.
+    // Both real and generated AFW outputs use the same raw per-eye foreground.
+    // Include both silhouettes plus a 4-render-texel (~7-8 output px) guard band so
+    // fine arm hair and alpha-tested fringes outside the opaque arm depth stay intact.
     uint near_mm = flags >> 17;
     [branch] if (near_mm != 0u) {
+        static const int2 NEAR12[12] = {
+            int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
+            int2(-4,0), int2(4,0), int2(0,-4), int2(0,4),
+            int2(-3,-3), int2(3,-3), int2(-3,3), int2(3,3)
+        };
         int2 p = texel_at(q);
         float z = max(dep.Load(int3(p,0)), old_dep.Load(int3(p,0)));
         float threshold = near_z * 1000.0 / float(near_mm);
-        [unroll] for (int i=0; i<4; ++i) {
-            int2 tap = clamp(p + int2((i&1)*2-1,(i&2)-1),0,int2(rw,rh)-1);
+        [unroll] for (int i=0; i<12; ++i) {
+            int2 tap = clamp(p + NEAR12[i], 0, int2(rw,rh)-1);
             z = max(z,max(dep.Load(int3(tap,0)),old_dep.Load(int3(tap,0))));
         }
         [branch] if (z >= threshold) {
