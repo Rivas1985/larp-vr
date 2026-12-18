@@ -3026,17 +3026,19 @@ mod host {
             right_y,
         );
         buttons |= pointed.buttons;
+        let boxing_guard = fist_mode && vr.left_trigger >= 0.15 && vr.right_trigger >= 0.15;
         Some(PadState {
             buttons,
-            // Two-trigger boxing guard: suppress LT while RT is squeezed (or during a swing
-            // pulse) when unarmed so holding both triggers lets you box with both fists without
-            // pulling out a gun, while holding LT alone still passes through for loot/pickup.
-            left_trigger: if swing_punch || (fist_mode && vr.right_trigger >= 0.15) {
+            // Two-trigger boxing guard: suppress LT & RT only when BOTH triggers are squeezed
+            // together (or during a swing pulse) when unarmed so holding both triggers lets you
+            // box with both fists without canned punches/aiming, while LT alone (loot/pickup)
+            // and RT alone (dancing, gas pump, boat wash, RT prompts) pass through normally.
+            left_trigger: if swing_punch || boxing_guard {
                 0.0
             } else {
                 trig_dz(vr.left_trigger)
             },
-            right_trigger: if pointed.takes_right || fist_mode {
+            right_trigger: if pointed.takes_right || swing_punch || boxing_guard {
                 0.0
             } else {
                 trig_dz(vr.right_trigger)
