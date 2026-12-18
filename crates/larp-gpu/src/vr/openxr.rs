@@ -802,8 +802,7 @@ pub struct EyeSwapchain {
     pub images: Vec<ID3D12Resource>,
 }
 
-pub const AMBIENT_EYE_SIZE: u32 = 256;
-const XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: u64 = 0x2;
+pub const AMBIENT_EYE_SIZE: u32 = 64;
 
 /// Information for one OpenXR frame between `begin_frame` and `end_frame`.
 pub struct AcquiredFrame {
@@ -1720,7 +1719,10 @@ impl OpenXrSession {
         let proj_layer = XrCompositionLayerProjection {
             ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
             next: ptr::null(),
-            layerFlags: if use_ambient { XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT } else { 0 },
+            // Keep Layer 1 opaque (`layerFlags = 0`) so SteamVR / VD never has to alpha-blend
+            // 17M+ foreground pixels; OpenXR still shows Layer 0's 16-deg ambient fill outside
+            // Layer 1's exact game FOV rectangle!
+            layerFlags: 0,
             space: self.space,
             viewCount: 2,
             views: proj_views.as_ptr(),

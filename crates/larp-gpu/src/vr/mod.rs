@@ -4017,8 +4017,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if head_on && !overlay_open && modes.display == 0 {
                 if want_ambient_layer {
                     submit_fovs = [
-                        tighten_fov(frame.views[0].fov, tw, th, 0.75),
-                        tighten_fov(frame.views[1].fov, tw, th, 0.75),
+                        tighten_fov(frame.views[0].fov, tw, th, 0.0),
+                        tighten_fov(frame.views[1].fov, tw, th, 0.0),
                     ];
                     ambient_fovs = Some([
                         tighten_fov(frame.views[0].fov, tw, th, 16.0),
@@ -4464,6 +4464,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         right,
                         [xr_amb_l, xr_amb_r],
                         ac,
+                        hit,
                     )?;
                 }
                 unsafe { list.Close().map_err(|e| format!("list close: {e}"))? };

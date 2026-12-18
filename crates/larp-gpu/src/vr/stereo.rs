@@ -661,8 +661,10 @@ impl StereoResources {
         Ok(false)
     }
 
-    /// Renders the lightweight 256x256 16-deg peripheral ambient fill background layer and copies
+    /// Renders the lightweight 64x64 16-deg peripheral ambient fill background layer and copies
     /// it into `xr_amb_eyes` (in `RENDER_TARGET` state from OpenXR acquire, restored on return).
+    /// On `cache_hit`, skips `CS_Ambient` and copies the cached ambient textures directly so
+    /// Layer 0 stays pose-locked with Layer 1 at zero compute cost.
     pub fn record_ambient(
         &self,
         device: &ID3D12Device,
@@ -671,7 +673,24 @@ impl StereoResources {
         src_color_r: Option<&ID3D12Resource>,
         xr_amb_eyes: [&ID3D12Resource; 2],
         constants: StereoConstants,
+        cache_hit: bool,
     ) -> Result<(), String> {
+        let [al, ar] = &self.amb_eyes;
+        if cache_hit {
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(xr_amb_eyes[0], al);
+                list.CopyResource(xr_amb_eyes[1], ar);
+                list.ResourceBarrier(&[
+                    transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+            }
+            return Ok(());
+        }
         let sh = shared(device)?;
         let (cpu_base, gpu_base) = sh.alloc_table();
         let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i as usize * sh.step as usize };
@@ -699,7 +718,6 @@ impl StereoResources {
         };
         unsafe { device.CreateShaderResourceView(src_r_res, Some(&src_r_srv), slot(4)) };
 
-        let [al, ar] = &self.amb_eyes;
         for (i, eye_res) in [al, ar].iter().enumerate() {
             let desc = unsafe { eye_res.GetDesc() };
             let uav_fmt = match desc.Format {

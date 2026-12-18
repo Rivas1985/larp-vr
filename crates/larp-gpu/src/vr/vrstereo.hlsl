@@ -539,14 +539,8 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
     if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
-        // 2-layer OpenXR ambient fill: leave out-of-FOV pixels transparent so the dedicated
-        // low-res 16-deg background projection layer shows through with zero PPD loss.
-        if ((flags & F_AMBIENT_FILL) != 0u && edge_fade < -0.5)
-        {
-            write_eye(e, op, float4(0.0, 0.0, 0.0, 0.0));
-            return;
-        }
-        // Single-layer fallback: fill out-of-FOV peripheral edges inline with a soft ambient blur.
+        // Fill any rolled corner pixels with the same soft ambient color so opaque Layer 1
+        // transitions seamlessly into the 16-deg Layer 0 background with zero black slivers.
         if ((flags & F_AMBIENT_FILL) != 0u)
         {
             float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
@@ -993,18 +987,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         c.rgb = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
     }
 
-    float out_a = 1.0;
-    if ((flags & F_AMBIENT_FILL) != 0u && edge_fade < -0.5)
-    {
-        // Soft 0.5-deg premultiplied alpha feather right at the game boundary so the sharp
-        // foreground layer blends seamlessly into the 16-deg blurred background OpenXR layer.
-        float fade_tx = 0.009 * (1.0 + eff_tw * eff_tw);
-        float fade_ty = 0.009 * (1.0 + eff_th * eff_th);
-        out_a = smoothstep(0.0, fade_tx, eff_tw - abs(t.x)) *
-                smoothstep(0.0, fade_ty, eff_th - abs(t.y));
-    }
-
-    write_eye(e, op, float4(saturate(c.rgb) * out_a, out_a));
+    write_eye(e, op, float4(saturate(c.rgb), 1.0));
 }
 
 // ---------------------------------------------------------------------------
