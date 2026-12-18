@@ -539,8 +539,14 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
     if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
-        // In immersive VR gameplay only (disabled for cutscenes, menus, and floating screens),
-        // fill out-of-FOV peripheral edges with a soft dimmed ambient sample instead of black bars.
+        // 2-layer OpenXR ambient fill: leave out-of-FOV pixels transparent so the dedicated
+        // low-res 16-deg background projection layer shows through with zero PPD loss.
+        if ((flags & F_AMBIENT_FILL) != 0u && edge_fade < -0.5)
+        {
+            write_eye(e, op, float4(0.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        // Single-layer fallback: fill out-of-FOV peripheral edges inline with a soft ambient blur.
         if ((flags & F_AMBIENT_FILL) != 0u)
         {
             float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
@@ -987,7 +993,86 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         c.rgb = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
     }
 
-    write_eye(e, op, float4(saturate(c.rgb), 1.0));
+    float out_a = 1.0;
+    if ((flags & F_AMBIENT_FILL) != 0u && edge_fade < -0.5)
+    {
+        // Soft 0.5-deg premultiplied alpha feather right at the game boundary so the sharp
+        // foreground layer blends seamlessly into the 16-deg blurred background OpenXR layer.
+        float fade_tx = 0.009 * (1.0 + eff_tw * eff_tw);
+        float fade_ty = 0.009 * (1.0 + eff_th * eff_th);
+        out_a = smoothstep(0.0, fade_tx, eff_tw - abs(t.x)) *
+                smoothstep(0.0, fade_ty, eff_th - abs(t.y));
+    }
+
+    write_eye(e, op, float4(saturate(c.rgb) * out_a, out_a));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1b: Dedicated 256x256 background OpenXR projection layer for 16-deg
+// ambient peripheral fill (zero PPD loss on the main game swapchain).
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_Ambient(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= 2u * eye_w || tid.y >= eye_h)
+        return;
+
+    int e = (tid.x < eye_w) ? 0 : 1;
+    uint2 op = uint2(e == 0 ? tid.x : tid.x - eye_w, tid.y);
+
+    float2 wu = float2(((float)op.x + 0.5) / (float)eye_w, ((float)op.y + 0.5) / (float)eye_h);
+    float left_t  = (e == 0) ? out_l : in_r;
+    float right_t = (e == 0) ? in_l  : out_r;
+    float top_t   = (e == 0) ? top_l : top_r;
+    float bot_t   = (e == 0) ? bot_l : bot_r;
+
+    float3 ray = float3(-left_t + wu.x * (left_t + right_t), top_t - wu.y * (top_t + bot_t), -1.0);
+    float3 wr = float3(
+        dot(float3(rot0, rot1, rot2), ray),
+        dot(float3(rot3, rot4, rot5), ray),
+        dot(float3(rot6, rot7, rot8), ray)
+    );
+    if (wr.z > -1e-4)
+    {
+        write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float2 t = float2(wr.x, -wr.y) / max(-wr.z, 1e-6);
+    float eff_tw = (clamp_tw > 0.01) ? min(tw, clamp_tw) : tw;
+    float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
+    float2 ct = clamp(t, float2(-eff_tw, -eff_th), float2(eff_tw, eff_th));
+    float2 uv = clamp(float2(0.5 + ct.x / (2.0 * tw), 0.5 + ct.y / (2.0 * th)), 0.04, 0.96);
+    float2 over = max(abs(t) - float2(eff_tw, eff_th), 0.0);
+    float over_ang = length(over / (1.0 + ct * ct));
+    float atten = max(exp(-over_ang * 0.10) * 0.88, 0.42);
+    int se = ((flags & F_AER) != 0u) ? e : 0;
+    float2 dims = float2((float)src_w, (float)src_h);
+    float2 px_uv = uv * dims;
+    float r1 = max(24.0, dims.y * 0.022);
+    float r2 = r1 * 2.0;
+    float2 hi = max(dims - 1.0, 0.0);
+    float3 amb = (
+        frame_at_eye(se, px_uv).rgb +
+        frame_at_eye(se, clamp(px_uv + float2(-r1, 0.0), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2( r1, 0.0), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2(0.0, -r1), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2(0.0,  r1), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2(-r2, -r2), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2( r2, -r2), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2(-r2,  r2), 0.0, hi)).rgb +
+        frame_at_eye(se, clamp(px_uv + float2( r2,  r2), 0.0, hi)).rgb
+    ) * (1.0 / 9.0);
+    if ((flags & F_HDR) != 0u)
+        amb = hdr_to_sdr(amb);
+    if (gamma_lift > 1.001)
+        amb = pow(max(amb, 0.0), 1.0 / gamma_lift);
+    amb = saturate(amb * atten);
+    if ((flags & F_OUT_LINEAR) != 0u)
+    {
+        amb = lerp(amb / 12.92, pow((amb + 0.055) / 1.055, 2.4), step(0.04045, amb));
+    }
+    write_eye(e, op, float4(amb, 1.0));
 }
 
 // ---------------------------------------------------------------------------

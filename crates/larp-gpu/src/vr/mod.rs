@@ -1453,12 +1453,12 @@ impl FrameModes {
     }
 }
 
-/// Clamps an OpenXR eye FOV to the rendered game frustum (`tw`, `th`, plus an 8° margin for
-/// ambient peripheral edge fill / head roll) intersected with the headset's real FOV. Submitting
-/// this tightened FOV to both `vrstereo.hlsl` and `xrEndFrame` keeps high center PPD while giving
-/// the peripheral ambient fill shader room to extend 4x wider along every edge at zero GPU cost.
-fn tighten_fov(eye: openxr::XrFovf, tw: f32, th: f32) -> openxr::XrFovf {
-    let margin = 8.0_f32.to_radians();
+/// Clamps an OpenXR eye FOV to the rendered game frustum (`tw`, `th`, plus `margin_deg`)
+/// intersected with the headset's real FOV. The main game layer uses a tight `0.75°` margin
+/// so 100% of swapchain pixels go to the sharp game image, while the dedicated 256x256
+/// background ambient projection layer uses a wide `16°` margin.
+fn tighten_fov(eye: openxr::XrFovf, tw: f32, th: f32, margin_deg: f32) -> openxr::XrFovf {
+    let margin = margin_deg.to_radians();
     let max_h = (tw.atan() + margin).min(1.45);
     let max_v = (th.atan() + margin).min(1.45);
     let left = eye.angleLeft.max(-max_h);
@@ -3882,6 +3882,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
         let mut atw_render_q = head_q;
         let mut submit_fovs = [frame.views[0].fov, frame.views[1].fov];
+        let mut ambient_fovs: Option<[openxr::XrFovf; 2]> = None;
         let mut midpoint_q = None;
         let mut submitted_pair = None;
         if let Some((color, color_r, ui_tex, format, src_w, src_h, depth_snap, live_fov_rad, copy_val, pose_ms_l, pose_ms_r, stamped_l, stamped_r, dt_game_ms, asw_l, asw_r, asw_stale)) = src_snap {
@@ -4007,11 +4008,28 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let fscale = fov_scale();
             let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
 
+            let want_ambient_layer = head_on
+                && !overlay_open
+                && modes.display == 0
+                && !in_cutscene()
+                && xr.ambient_eyes.is_some()
+                && frame.ambient_indices.is_some();
             if head_on && !overlay_open && modes.display == 0 {
-                submit_fovs = [
-                    tighten_fov(frame.views[0].fov, tw, th),
-                    tighten_fov(frame.views[1].fov, tw, th),
-                ];
+                if want_ambient_layer {
+                    submit_fovs = [
+                        tighten_fov(frame.views[0].fov, tw, th, 0.75),
+                        tighten_fov(frame.views[1].fov, tw, th, 0.75),
+                    ];
+                    ambient_fovs = Some([
+                        tighten_fov(frame.views[0].fov, tw, th, 16.0),
+                        tighten_fov(frame.views[1].fov, tw, th, 16.0),
+                    ]);
+                } else {
+                    submit_fovs = [
+                        tighten_fov(frame.views[0].fov, tw, th, 1.0),
+                        tighten_fov(frame.views[1].fov, tw, th, 1.0),
+                    ];
+                }
             }
             let fl = submit_fovs[0];
             let fr = submit_fovs[1];
@@ -4092,7 +4110,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             } else if recovery==HybridPath::Shared || stereo_mono() || !has_depth_tex || ipd_m <= 1e-5 {
                 flags |= F_FLAT;
             }
-            if head_on && !overlay_open && modes.display == 0 && (flags & F_FLAT) == 0 {
+            if head_on && !overlay_open && modes.display == 0 && !in_cutscene() {
                 flags |= stereo::F_AMBIENT_FILL;
             }
             let mut ui_scale=1.0;
@@ -4409,12 +4427,45 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     ui_tex.as_ref(),
                     real_eyes,
                     [xr_eye_l, xr_eye_r],
-                    c,
+                    {
+                        let mut fc = c;
+                        if ambient_fovs.is_some() {
+                            fc.edge_fade = -1.0;
+                        }
+                        fc
+                    },
                     // The generated and real pair have the same source ID.
                     // A zero ID bypasses the cache and cannot match the next real pair.
                     if midpoint { 0 } else { copy_val },
                     depth_seq,
                 )?;
+                if let (Some(afovs), Some(amb_eyes), Some(ai)) =
+                    (ambient_fovs, &xr.ambient_eyes, frame.ambient_indices)
+                {
+                    let mut ac = c;
+                    ac.eye_w = openxr::AMBIENT_EYE_SIZE;
+                    ac.eye_h = openxr::AMBIENT_EYE_SIZE;
+                    let afl = afovs[0];
+                    let afr = afovs[1];
+                    ac.out_l = (-afl.angleLeft).tan().abs().max(0.1);
+                    ac.in_l = afl.angleRight.tan().abs().max(0.1);
+                    ac.top_l = afl.angleUp.tan().abs().max(0.1);
+                    ac.bot_l = (-afl.angleDown).tan().abs().max(0.1);
+                    ac.in_r = (-afr.angleLeft).tan().abs().max(0.1);
+                    ac.out_r = afr.angleRight.tan().abs().max(0.1);
+                    ac.top_r = afr.angleUp.tan().abs().max(0.1);
+                    ac.bot_r = (-afr.angleDown).tan().abs().max(0.1);
+                    let xr_amb_l = &amb_eyes[0].images[ai[0] as usize];
+                    let xr_amb_r = &amb_eyes[1].images[ai[1] as usize];
+                    stereo.record_ambient(
+                        &device,
+                        &list,
+                        left,
+                        right,
+                        [xr_amb_l, xr_amb_r],
+                        ac,
+                    )?;
+                }
                 unsafe { list.Close().map_err(|e| format!("list close: {e}"))? };
                 Ok(hit)
             })();
@@ -4552,7 +4603,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             render_poses[0].orientation = atw_render_q;
             render_poses[1].orientation = atw_render_q;
         }
-        if let Err(e) = xr.end_frame(&frame, render_poses, submit_fovs) {
+        if let Err(e) = xr.end_frame(&frame, render_poses, submit_fovs, ambient_fovs) {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {
