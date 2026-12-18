@@ -325,7 +325,8 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::PacingTrace => vec!["Off".into(), "On".into()],
         VrRow::HudFollow => vec!["Head (default)".into(), "Lazy".into(), "Room".into()],
         VrRow::AfwNear => ["Off", "0.50 m", "0.75 m", "1.00 m", "1.25 m", "1.50 m"].map(String::from).to_vec(),
-        VrRow::CameraPrediction | VrRow::HybridFill | VrRow::HybridReflect => vec!["Off".into(), "On".into()],
+        VrRow::HybridReflect => vec!["Off".into(), "On".into(), "Debug (Magenta = Fixed, Cyan = Missed)".into()],
+        VrRow::CameraPrediction | VrRow::HybridFill => vec!["Off".into(), "On".into()],
         VrRow::WristPitch => (-18..=18).map(|i| match i {
             0 => "Auto (0 deg)".into(), _ => format!("{:+} deg", i*5)
         }).collect(),
@@ -641,7 +642,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::CameraPrediction => ("Camera Motion Prediction", "Experimental. Predict game camera movement for Hybrid and PureDark AFW with or without DLSS FG. Disable if you notice edge shimmer."),
         VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW with or without DLSS FG. Keep the real eye image inside this distance. Reduces hand trails but may add judder."),
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
-        VrRow::HybridReflect => ("Hybrid mirror & reflection fix", "Kestrel Hybrid only. Keeps mirrors, reflections and shiny highlights from jumping sideways in the projected eye by matching them to that eye's own last view."),
+        VrRow::HybridReflect => ("Hybrid mirror & reflection fix", "Kestrel Hybrid only. Keeps mirrors, reflections and shiny highlights from jumping sideways in the projected eye by matching them to that eye's own last view. Debug tints the pixels it fixed magenta and the ones it could not match cyan."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),

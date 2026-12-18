@@ -19,13 +19,13 @@ option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);
 option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
 /// Kestrel Hybrid: keep mirrors, reflections and highlights in place in the projected eye
-/// (searched view-dependent shift). On by default.
+/// (searched view-dependent shift). 0 Off, 1 On (default), 2 Debug (tints touched pixels).
 static HYBRID_REFLECT: AtomicU32 = AtomicU32::new(1);
 pub fn hybrid_reflect() -> u32 {
     HYBRID_REFLECT.load(Relaxed)
 }
 pub fn set_hybrid_reflect(n: u32) {
-    HYBRID_REFLECT.store(n.min(1), Relaxed)
+    HYBRID_REFLECT.store(n.min(2), Relaxed)
 }
 option!(TRACKED_HANDS, tracked_hands, set_tracked_hands, 2);
 /// `6DoF Motion Controls` = 1: larp-vr's own arm IK (first person).

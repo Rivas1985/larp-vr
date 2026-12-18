@@ -76,7 +76,8 @@ float4 viewDependent(float2 uv,float2 old,float z,float4 fresh) {
     float d=shift*z; // full surface disparity in output pixels
     float2 freshSrc=uv-float2(d/width,0);
     float freshErr=patchError(freshSrc,old);
-    if(freshErr<0.06) return fresh;
+    bool debugView=hasCamera>2.5;
+    if(freshErr<0.04) return fresh;
     float best=freshErr;
     float2 bestSrc=freshSrc;
     [unroll] for(int i=0;i<5;i++) {
@@ -90,7 +91,14 @@ float4 viewDependent(float2 uv,float2 old,float z,float4 fresh) {
     }
     // Only a clear match: a far better fit than the surface shift, and close to
     // what this eye really saw. Anything else keeps the normal projection.
-    if(best<min(0.05,freshErr*0.4)) return latest.SampleLevel(linearClamp,bestSrc,0);
+    if(best<min(0.08,freshErr*0.5)) {
+        float4 c=latest.SampleLevel(linearClamp,bestSrc,0);
+        // Debug: magenta = view-dependent shift applied here.
+        if(debugView) c.rgb=lerp(c.rgb,float3(1,0,1),0.6);
+        return c;
+    }
+    // Debug: cyan = this eye disagrees with its own last view but no shift matched.
+    if(debugView) return float4(lerp(fresh.rgb,float3(0,1,1),0.5),fresh.a);
     return fresh;
 }
 
@@ -151,7 +159,7 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
         // the eyes swap roles every frame the reflection jumps sideways and back.
         // Search shifts from none to the surface's for the one whose current color
         // matches this eye's own last real view on the same surface.
-        [branch] if(hasCamera>1.5 && delta>0.06) {
+        [branch] if(hasCamera>1.5 && delta>0.04) {
             return viewDependent(uv,old,z,fresh);
         }
     }
