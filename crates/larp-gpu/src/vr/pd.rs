@@ -75,7 +75,7 @@ pub(super) fn record(
     } else { 0. };
     let mut refl_params = [0f32; 17];
     let refl_mode = hybrid_reflect();
-    if (refl_mode != 0 || cutoff > 0.) && old.seq != d.seq && old.render == d.render {
+    if old.seq != d.seq && old.render == d.render {
         if let Some(b) = old.cam_mtx {
             let current = 1 - c.asw_stale_eye as usize;
             let base = if current == 0 { c.afw_baseline } else { -c.afw_baseline };

@@ -59,7 +59,7 @@ float4 viewDependentAFW(float2 uv, float2 old, float z, float4 fresh, uint w, ui
     float d = shift * z;
     float freshErr = patchErrorMotion(uv, old, float(w), float(h));
     bool debugView = reflMode > 1.5;
-    if (freshErr < 0.05) return fresh;
+    if (freshErr < 0.04) return fresh;
     float best = freshErr;
     float2 bestSrc = uv;
     bool matched = false;
@@ -67,14 +67,12 @@ float4 viewDependentAFW(float2 uv, float2 old, float z, float4 fresh, uint w, ui
         float t = i * 0.2;
         float2 cand = uv - float2(d * t / float(w), 0);
         if (cand.x <= 0 || cand.x >= 1) continue;
-        if (i > 0) {
-            int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
-            if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.06 * z) continue;
-        }
+        int2 cp = clamp(int2(cand * float2(w, h)), int2(0, 0), int2(w - 1, h - 1));
+        if (abs(srcDepth.Load(int3(cp, 0)) - z) > 0.04 * z) continue;
         float e = patchError(cand, old, float(w), float(h));
         if (e < best) { best = e; bestSrc = cand; matched = true; }
     }
-    if (matched && best < min(0.16, freshErr * 0.70)) {
+    if (matched && best < min(0.08, freshErr * 0.5)) {
         float4 c = color.SampleLevel(linearClamp, bestSrc, 0);
         if (debugView) c.rgb = lerp(c.rgb, float3(1, 0, 1), 0.6);
         return float4(c.rgb, 1);
@@ -90,9 +88,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The second dispatch reads the cleared warp. An opaque input makes
     // alpha a coverage mask even if the original backbuffer used zero alpha.
     [branch] if(activeSize.x==0) {
-        static const int2 RING8[8] = {
+        static const int2 RING16[16] = {
             int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
-            int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2)
+            int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2),
+            int2(-5,0), int2(5,0), int2(0,-5), int2(0,5),
+            int2(-4,-4), int2(4,-4), int2(-4,4), int2(4,4)
         };
         int2 p=int2(id.xy);
         // Mask both silhouettes with a 16-tap 8 px dilation (2 px inner + 5 px mid +
@@ -133,7 +133,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         float4 pixel=motion.Load(int3(p,0));
         [branch] if(pixel.a < 0.99) {
-            static const int STEPS[20] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256};
+            static const int STEPS[24] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,448,512};
             float bestZ=2;
             int2 bestQ=p;
             int bestSide=1;
@@ -142,7 +142,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             // step 2-4 px inward to skip the character's 1-3 px anti-aliased/DLSS fringe,
             // and pick the farther (smaller reverse-Z) background side.
             [unroll] for(int side=-1;side<=1;side+=2) {
-                [loop] for(int si=0;si<20;si++) {
+                [loop] for(int si=0;si<24;si++) {
                     int step=STEPS[si];
                     int2 q=p+int2(side*step,0);
                     if(q.x<0 || q.x>=int(w)) break;
@@ -195,19 +195,30 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if(okU) { float3 d=vdU.rgb-c0; float cw=exp(-dot(d,d)*120.0); acc+=vdU.rgb*cw; wsum+=cw; }
                 if(okD) { float3 d=vdD.rgb-c0; float cw=exp(-dot(d,d)*120.0); acc+=vdD.rgb*cw; wsum+=cw; }
                 fill=acc/wsum;
-                // Prefer the real previous frame of this target eye when its 8-neighbor
-                // depth strictly confirms it is the unoccluded background (not a foreground
-                // character silhouette shifted from the previous frame).
+                // Prefer the real previous frame of this target eye (camera-reprojected to the
+                // current head pose at `bestZ`) when its 16-tap 2-ring depth strictly confirms
+                // unoccluded background (rejecting moving foreground silhouettes & DLSS halos).
                 [branch] if(priorSize.x>0 && priorSize.y>0) {
-                    float2 pat=(float2(p)+0.5)*priorSize/float2(w,h)-float2(oldX,oldY);
+                    float2 uv=(float2(p)+0.5)/float2(w,h);
+                    float2 old=uv;
+                    if(extent.x>0 && nearZ>0) {
+                        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+                        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+                        float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(bestZ/nearZ);
+                        if(-moved.z>=0.75 && -moved.z<=1.25) {
+                            float2 proj=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
+                            if(all(proj>0) && all(proj<1)) old=proj;
+                        }
+                    }
+                    float2 pat=old*float2(priorSize)-float2(oldX,oldY);
                     int2 pq0=clamp(int2(pat),0,int2(priorSize)-1);
                     float pMaxZ=priorDepth.Load(int3(pq0,0));
-                    [unroll] for(int k=0;k<8;k++) {
-                        int2 pq=clamp(pq0+RING8[k],0,int2(priorSize)-1);
+                    [unroll] for(int k=0;k<16;k++) {
+                        int2 pq=clamp(pq0+RING16[k],0,int2(priorSize)-1);
                         pMaxZ=max(pMaxZ,priorDepth.Load(int3(pq,0)));
                     }
                     if(pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90) {
-                        fill=prior.Load(int3(p,0)).rgb;
+                        fill=prior.SampleLevel(linearClamp,old,0).rgb;
                     }
                 }
             }
@@ -222,7 +233,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         } else if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0 && extent.x > 0 && nearZ > 0) {
             float z = depth.Load(int3(p, 0));
-            if (z > 0.0001) {
+            if (z > 0 && abs(shift * z) >= 2.0) {
                 float2 uv = (float2(p) + 0.5) / float2(w, h);
                 float3 v = float3((uv * 2 - 1) * float2(extent.x, -extent.y), -1);
                 float3 dir = float3(dot(prevRight.xyz, v), dot(prevUp.xyz, v), dot(prevBack.xyz, v));
