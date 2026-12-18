@@ -1846,9 +1846,10 @@ impl Binding {
         ));
         let needs_latch = match slot.as_ref() {
             Some(b) if b.fresh(key, time) => {
-                // Only re-latch if the previous latch was floating mid-draw (> 9 cm from the
-                // wrist) and the draw animation has now brought the weapon closer to the palm.
-                b.anim_dist > 0.09 && anim_dist.is_finite() && anim_dist + 0.004 < b.anim_dist
+                // Keep tightening the socket latch while the draw/equip animation brings the
+                // weapon closer to the palm (> 4 cm from the wrist) so weapons never freeze
+                // floating mid-draw away from the fingers.
+                b.anim_dist > 0.04 && anim_dist.is_finite() && anim_dist + 0.002 < b.anim_dist
             }
             _ => true,
         };
