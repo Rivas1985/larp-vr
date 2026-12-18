@@ -2232,7 +2232,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 Some(r) => (r.fov_ren, r.fov_out, true),
                 None => (render, upscale, false),
             };
-            if !foveated_on {
+            if !foveated_on || !foveated::dlaa_enabled() {
                 let _ = release_idle(&ctx.periph_features[0], |_| true)
                     | release_idle(&ctx.periph_features[1], |_| true);
                 foveated::release_dlaa_buffers();
@@ -3542,13 +3542,14 @@ void CS_Downsample(uint3 tid : SV_DispatchThreadID) {
     static DLAA_BUFS: std::sync::Mutex<Option<PeriphBuffers>> = std::sync::Mutex::new(None);
 
     pub(super) fn dlaa_enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LARP_VR_CHEEKY_DLAA").map_or(false, |v| {
+        static ENV_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+        let env = *ENV_OVERRIDE.get_or_init(|| {
+            std::env::var("LARP_VR_CHEEKY_DLAA").ok().map(|v| {
                 let s = v.trim();
                 s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
             })
-        })
+        });
+        env.unwrap_or_else(crate::vr::cheeky_periph_dlaa)
     }
 
     pub(super) fn dlaa_size(render: [u32; 2]) -> Option<[u32; 2]> {

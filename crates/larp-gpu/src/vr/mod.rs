@@ -125,6 +125,7 @@ static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle 
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+static CHEEKY_PERIPH_DLAA: AtomicBool = AtomicBool::new(false);
 /// Committed CheekyFoveated DLSS percentage actually used by `dlss.rs`. Updated only at the
 /// present boundary after `settle_now` drains in-flight command lists (debounced 400 ms while
 /// stepping in F10) so old NGX DLSS features free their VRAM before new ones are allocated.
@@ -1001,6 +1002,7 @@ pub fn save_settings() {
          hud_scale = {:.2}\n\
          throttle_mirror = {}\n\
          foveated_dlss_pct = {}\n\
+         cheeky_periph_dlaa = {}\n\
          dlss_nr_mode = {}\n\
          dlss_nr_style = {}\n\
          vrs_mode = {}\n\
@@ -1046,6 +1048,7 @@ pub fn save_settings() {
         hud_scale(),
         u8::from(throttle_desktop_mirror()),
         foveated_dlss_pct(),
+        u8::from(cheeky_periph_dlaa()),
         dlss_nr_mode(),
         dlss_nr_style(),
         vrs_mode(),
@@ -1113,6 +1116,7 @@ fn load_saved_settings() {
             "hud_scale" => if let Ok(f) = val.parse::<f32>() { set_hud_scale(f); loaded += 1; },
             "throttle_mirror" => { set_throttle_desktop_mirror(b); loaded += 1; }
             "foveated_dlss_pct" => if let Ok(n) = val.parse::<u32>() { set_foveated_dlss_pct(n); loaded += 1; },
+            "cheeky_periph_dlaa" => { set_cheeky_periph_dlaa(b); loaded += 1; }
             "dlss_nr_mode" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_mode(n); loaded += 1; },
             "dlss_nr_style" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_style(n); loaded += 1; },
             "vrs_mode" => if let Ok(n) = val.parse::<u32>() { set_vrs_mode(n); loaded += 1; },
@@ -1185,6 +1189,12 @@ pub fn set_throttle_desktop_mirror(on: bool) {
 }
 pub fn foveated_dlss_pct() -> u32 {
     FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
+}
+pub fn cheeky_periph_dlaa() -> bool {
+    CHEEKY_PERIPH_DLAA.load(Ordering::Relaxed)
+}
+pub fn set_cheeky_periph_dlaa(on: bool) {
+    CHEEKY_PERIPH_DLAA.store(on, Ordering::Relaxed);
 }
 pub fn active_foveated_dlss_pct() -> u32 {
     ACTIVE_FOVEATED_DLSS_PCT.load(Ordering::Relaxed)

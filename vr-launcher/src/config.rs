@@ -21,6 +21,7 @@ pub struct LauncherConfig {
     pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
     pub motion_controls: bool,  // Controller Aim
     pub foveated_dlss_pct: i32, // 0 = Off (saved as 100), 20..=95 = box size %
+    pub cheeky_periph_dlaa: bool,
     pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Performance
     pub adaptive_lod: i32,      // 0=Off, 1=Grass and clutter, 2=Grass, clutter + distance
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
@@ -65,6 +66,7 @@ impl Default for LauncherConfig {
             skeletal_ik: 1,
             motion_controls: true,
             foveated_dlss_pct: 0,
+            cheeky_periph_dlaa: false,
             vrs_mode: 0,
             adaptive_lod: 2,
             dlss_nr_mode: 0,
@@ -368,6 +370,7 @@ impl LauncherConfig {
         } else {
             raw_fov_pct.clamp(20, 95)
         };
+        cfg.cheeky_periph_dlaa = get_i32(&vr, "cheeky_periph_dlaa", 0) != 0;
         cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
         cfg.adaptive_lod = get_i32(&vr, "adaptive_lod", cfg.adaptive_lod).clamp(0, 2);
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
@@ -501,6 +504,7 @@ impl LauncherConfig {
                         self.foveated_dlss_pct.clamp(20, 95).to_string()
                     },
                 ),
+                ("cheeky_periph_dlaa", i32::from(self.cheeky_periph_dlaa).to_string()),
                 ("vrs_mode", self.vrs_mode.to_string()),
                 ("adaptive_lod", self.adaptive_lod.to_string()),
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),

@@ -142,6 +142,7 @@ export component MainWindow inherits Window {
     in-out property <int> skeletal-ik: 1;
     in-out property <bool> motion-controls: true;
     in-out property <int> foveated-dlss-pct: 0; // 0 = Off (writes 100), 20..95 = box size %
+    in-out property <bool> cheeky-periph-dlaa: false;
     in-out property <int> vrs-mode: 0;
     in-out property <int> adaptive-lod: 2;
     in-out property <int> dlss-nr-mode: 0;
@@ -535,6 +536,15 @@ export component MainWindow inherits Window {
                                 changed(v) => {
                                     root.foveated-dlss-pct = v < 10 ? 0 : Math.max(20, Math.round(v));
                                 }
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Cheeky Peripheral DLAA";
+                            subtitle: "Runs a 1/2-scale DLAA pass outside the fovea box (~400-600 MB extra VRAM). Off uses zero-VRAM Karis AA.";
+                            CheckBox {
+                                text: root.cheeky-periph-dlaa ? "Enabled (Extra VRAM)" : "Off (Karis AA)";
+                                checked <=> root.cheeky-periph-dlaa;
                             }
                         }
 

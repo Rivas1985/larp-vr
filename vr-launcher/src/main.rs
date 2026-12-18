@@ -35,6 +35,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_skeletal_ik(cfg.skeletal_ik);
     ui.set_motion_controls(cfg.motion_controls);
     ui.set_foveated_dlss_pct(cfg.foveated_dlss_pct);
+    ui.set_cheeky_periph_dlaa(cfg.cheeky_periph_dlaa);
     ui.set_vrs_mode(cfg.vrs_mode);
     ui.set_adaptive_lod(cfg.adaptive_lod);
     ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
@@ -79,6 +80,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.skeletal_ik = ui.get_skeletal_ik();
     cfg.motion_controls = ui.get_motion_controls();
     cfg.foveated_dlss_pct = ui.get_foveated_dlss_pct();
+    cfg.cheeky_periph_dlaa = ui.get_cheeky_periph_dlaa();
     cfg.vrs_mode = ui.get_vrs_mode();
     cfg.adaptive_lod = ui.get_adaptive_lod();
     cfg.dlss_nr_mode = ui.get_dlss_nr_mode();
