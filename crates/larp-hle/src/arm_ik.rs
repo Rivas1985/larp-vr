@@ -1623,14 +1623,14 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.08, 0.37, 1.325]);
+                    close(xyz(draw()[3]), [0.08, 0.37, 1.312]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.08, 0.37, 1.475]);
+            close(xyz(draw()[3]), [0.08, 0.37, 1.462]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
@@ -1646,7 +1646,7 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.26, 0.37, 1.325]);
+            close(xyz(immediate[3]), [0.26, 0.37, 1.312]);
             close(xyz(immediate[0]), [0., 1., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
@@ -1658,7 +1658,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.08, 0.37, 1.325]);
+            close(xyz(result[3]), [0.08, 0.37, 1.312]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -1987,7 +1987,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         return;
     };
     if frame.player != player
-        || frame.when.elapsed() >= Duration::from_millis(100)
+        || frame.when.elapsed() >= Duration::from_millis(300)
         || length(sub(world(frame.body[3]), world(rows[3]))) > 3.0
     {
         return;
@@ -2021,7 +2021,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let Some(w) = wrist else { continue };
         if w.player != player
             || frame.targets[side].is_none()
-            || w.when.elapsed() >= Duration::from_millis(100)
+            || w.when.elapsed() >= Duration::from_millis(300)
             || !w.motion.carries(bone)
         {
             continue;
@@ -2056,11 +2056,10 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 return;
             }
         }
-        // Movement may have advanced since the palette callback. Resolve the
-        // actor root now, keeping the solved pose in actor-local coordinates.
-        let body = read::<Matrix>(player + 0x40)
-            .filter(|b| basis(*b).is_some() && length(sub(world(b[3]), world(frame.body[3]))) < 1.5)
-            .unwrap_or(frame.body);
+        // Use `frame.body` (locked to the render/camera frame) instead of racing live
+        // `player + 0x40` against the simulation thread while moving, which could jump the
+        // weapon one movement step ahead of the hand on occasional frames under AFW/FG.
+        let body = frame.body;
         // Keep the weapon strictly glued to the skinned hand skeleton's wrist pose
         // (`&w.motion`) instead of jumping ahead to `frame.targets` before the hand mesh
         // has been re-skinned (which caused 10-30 mm weapon/hand separation during motion).
@@ -2086,7 +2085,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 };
                 let palm = add(
                     add(world(body[3]), world_dir(wrist.to)),
-                    world_dir(qrot(wrist.rotation, [0.100, 0.075, -0.020])),
+                    world_dir(qrot(wrist.rotation, [0.100, 0.062, -0.020])),
                 );
                 let sector = sub(world(new[3]), xyz(new[3]));
                 new[3][..3].copy_from_slice(&sub(palm, sector));
