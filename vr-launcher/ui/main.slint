@@ -148,6 +148,7 @@ export component MainWindow inherits Window {
     in-out property <int> adaptive-lod: 2;
     in-out property <int> afw-near: 0;
     in-out property <bool> afw-near-veh: false;
+    in-out property <int> hybrid-reflect: 0;
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
@@ -548,6 +549,16 @@ export component MainWindow inherits Window {
                             CheckBox {
                                 text: root.afw-near-veh ? "On (1.35 m Cockpit)" : "Off";
                                 checked <=> root.afw-near-veh;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Hybrid Mirror & Reflection Fix (Experimental)";
+                            subtitle: "Kestrel Hybrid only. Keeps mirrors, reflections, and highlights from jumping sideways in the projected eye.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Off", "On (Experimental)", "Debug (Magenta/Cyan)"];
+                                current-index <=> root.hybrid-reflect;
                             }
                         }
 

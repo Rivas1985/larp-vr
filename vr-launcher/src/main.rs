@@ -41,6 +41,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_adaptive_lod(cfg.adaptive_lod);
     ui.set_afw_near(cfg.afw_near);
     ui.set_afw_near_veh(cfg.afw_near_veh);
+    ui.set_hybrid_reflect(cfg.hybrid_reflect);
     ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
     ui.set_dlss_nr_style(cfg.dlss_nr_style);
     ui.set_rt_mode(cfg.rt_mode);
@@ -89,6 +90,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.adaptive_lod = ui.get_adaptive_lod();
     cfg.afw_near = ui.get_afw_near();
     cfg.afw_near_veh = ui.get_afw_near_veh();
+    cfg.hybrid_reflect = ui.get_hybrid_reflect();
     cfg.dlss_nr_mode = ui.get_dlss_nr_mode();
     cfg.dlss_nr_style = ui.get_dlss_nr_style();
     cfg.rt_mode = ui.get_rt_mode();

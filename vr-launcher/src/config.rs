@@ -27,6 +27,7 @@ pub struct LauncherConfig {
     pub adaptive_lod: i32,      // 0=Off, 1=Grass and clutter, 2=Grass, clutter + distance
     pub afw_near: i32,          // 0=Off, 1=0.50m, 2=0.75m, 3=1.00m, 4=1.25m, 5=1.50m
     pub afw_near_veh: bool,     // Vehicle-only 1.35m cockpit AFW bypass
+    pub hybrid_reflect: i32,    // 0=Off, 1=On, 2=Debug (Hybrid mirror & reflection fix)
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
     pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
@@ -75,6 +76,7 @@ impl Default for LauncherConfig {
             adaptive_lod: 2,
             afw_near: 0,
             afw_near_veh: false,
+            hybrid_reflect: 0,
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
@@ -382,6 +384,7 @@ impl LauncherConfig {
         cfg.adaptive_lod = get_i32(&vr, "adaptive_lod", cfg.adaptive_lod).clamp(0, 2);
         cfg.afw_near = get_i32(&vr, "afw_near", cfg.afw_near).clamp(0, 5);
         cfg.afw_near_veh = get_i32(&vr, "afw_near_veh", 0) != 0;
+        cfg.hybrid_reflect = get_i32(&vr, "hybrid_reflect", 0).clamp(0, 2);
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
         cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
@@ -519,6 +522,7 @@ impl LauncherConfig {
                 ("adaptive_lod", self.adaptive_lod.to_string()),
                 ("afw_near", self.afw_near.clamp(0, 5).to_string()),
                 ("afw_near_veh", i32::from(self.afw_near_veh).to_string()),
+                ("hybrid_reflect", self.hybrid_reflect.clamp(0, 2).to_string()),
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),
