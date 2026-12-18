@@ -359,7 +359,7 @@ fn fsr_version() -> String {
 /// DLSS-FG allowed by the VR Frame Gen mode, the FPS lock decides it: a real frame plus its
 /// generated ones fill the lock's refreshes exactly (1/2 -> 2x, 1/3 -> 3x).
 fn asked() -> u32 {
-    if crate::vr::active() && !crate::vr::stereo_true() && crate::vr::ofxr_allow_dlssfg() {
+    if crate::vr::active() && (!crate::vr::stereo_true() || crate::vr::screen_view()) && crate::vr::ofxr_allow_dlssfg() {
         match crate::vr::fps_lock_mode() {
             1 => return 1,
             2 => return 2,
@@ -2461,7 +2461,11 @@ pub(crate) fn present(
     let fg_on = target.1 > 0 || generated_each() > 0;
     // Single-image VR modes (Depth 3D, Mono) with the title's own DLSS-FG are paced the same way:
     // the real frame is released on the headset's frame, and its generated ones follow it.
-    let synced = if fg_on && crate::vr::stereo_true() { None } else { crate::vr::fps_lock_headset_frames() };
+    let synced = if fg_on && crate::vr::stereo_true() && !crate::vr::screen_view() {
+        None
+    } else {
+        crate::vr::fps_lock_headset_frames()
+    };
     if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
         let last = LAST_HEADSET_SEQ.load(Relaxed);
         let now_seq = crate::vr::headset_frame_seq();
@@ -3477,7 +3481,7 @@ fn pacer(host: &'static Host) {
                 // showing one twice and skipping the next (judder). A backlog skips the gate.
                 let slot = if at <= now
                     && crate::vr::active()
-                    && !crate::vr::stereo_true()
+                    && (!crate::vr::stereo_true() || crate::vr::screen_view())
                     && crate::vr::fps_lock_period().is_some()
                     && presenting.as_ref().is_some_and(|p| p.waiting.len() as u32 <= generated_each() + 1)
                     && let Some((seq, began, interval)) = crate::vr::last_headset_frame()

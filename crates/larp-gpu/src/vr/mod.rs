@@ -1520,7 +1520,19 @@ pub fn set_ofxr_mode(mode: u32) {
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
+    if screen_view() {
+        // Cutscenes and menus in a two-eye mode show one flat image, like Depth 3D: let the
+        // title's own DLSS-FG fill the refreshes per the VR Frame Gen choice.
+        return matches!(frame_gen_preference(OFXR_MODE.load(Ordering::Relaxed)), 0 | 1 | 2);
+    }
     matches!(ofxr_mode(), 0 | 1 | 2)
+}
+
+/// A two-eye mode (AER, Hybrid, Synced) is showing the flat screen: a cutscene, the title
+/// screen or a menu with head tracking off. Set by the worker every frame.
+static SCREEN_VIEW: AtomicBool = AtomicBool::new(false);
+pub fn screen_view() -> bool {
+    SCREEN_VIEW.load(Ordering::Relaxed)
 }
 /// Whether DLSS-FG should use pure per-eye RTX Optical Flow (OFA) with zeroed game MVs
 /// (`DLSSG.MvecScale = 0`, `CameraMotionIncluded = 0`) so cross-eye MVs never warp L/R eyes.
@@ -3576,6 +3588,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
+        SCREEN_VIEW.store(stereo_true() && !head_on, Ordering::Relaxed);
         let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
         let baseline = if aer_swap_eyes() { -ipd_m } else { ipd_m };
         // pin() ran only after the previous display fence retired. If these
