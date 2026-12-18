@@ -66,6 +66,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_upscaler_mode(cfg.upscaler_mode);
     ui.set_texture_detail(cfg.texture_detail);
     ui.set_texture_distance(cfg.texture_distance);
+    ui.set_object_detail_distance(cfg.object_detail_distance);
     ui.set_heat_haze(cfg.heat_haze);
     ui.set_frame_rate(cfg.frame_rate);
     ui.set_neural_rendering(cfg.neural_rendering);
@@ -115,6 +116,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.upscaler_mode = ui.get_upscaler_mode();
     cfg.texture_detail = ui.get_texture_detail();
     cfg.texture_distance = ui.get_texture_distance();
+    cfg.object_detail_distance = ui.get_object_detail_distance();
     cfg.heat_haze = ui.get_heat_haze();
     cfg.frame_rate = ui.get_frame_rate();
     cfg.neural_rendering = ui.get_neural_rendering();

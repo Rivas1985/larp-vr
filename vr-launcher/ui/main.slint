@@ -166,6 +166,7 @@ export component MainWindow inherits Window {
     in-out property <int> upscaler-mode: 4;
     in-out property <int> texture-detail: 0;
     in-out property <int> texture-distance: 0;
+    in-out property <int> object-detail-distance: 0;
     in-out property <int> heat-haze: 0;
     in-out property <int> frame-rate: 3;
     in-out property <int> neural-rendering: 0;
@@ -830,6 +831,25 @@ export component MainWindow inherits Window {
                                     "4.0x (Max VRAM)"
                                 ];
                                 current-index <=> root.texture-distance;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Object Detail Distance (object_detail_distance)";
+                            subtitle: "Distance scale for streaming high-detail meshes & props. Lower saves VRAM/CPU; 1.5x-4x uses extra VRAM.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Default (Game Native)",
+                                    "0.25x (Min VRAM)",
+                                    "0.5x (Low VRAM)",
+                                    "0.75x (Balanced VRAM)",
+                                    "1.0x (Standard)",
+                                    "1.5x (Farther)",
+                                    "2.0x (High VRAM)",
+                                    "4.0x (Max VRAM)"
+                                ];
+                                current-index <=> root.object-detail-distance;
                             }
                         }
 
