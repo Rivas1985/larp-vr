@@ -159,6 +159,7 @@ enum VrRow {
     HudFollow,
     CameraPrediction,
     AfwNear,
+    AfwNearVeh,
     HybridFill,
     TrackedHands,
     WristPitch,
@@ -227,6 +228,7 @@ const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::HudFollow,
     VrRow::CameraPrediction,
     VrRow::AfwNear,
+    VrRow::AfwNearVeh,
     VrRow::HybridFill,
     VrRow::RtHistoryFix,
     VrRow::RtReflHistory,
@@ -325,6 +327,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::PacingTrace => vec!["Off".into(), "On".into()],
         VrRow::HudFollow => vec!["Head (default)".into(), "Lazy".into(), "Room".into()],
         VrRow::AfwNear => ["Off", "0.50 m", "0.75 m", "1.00 m", "1.25 m", "1.50 m"].map(String::from).to_vec(),
+        VrRow::AfwNearVeh => vec!["Off".into(), "On (1.35 m)".into()],
         VrRow::CameraPrediction | VrRow::HybridFill => vec!["Off".into(), "On".into()],
         VrRow::WristPitch => (-18..=18).map(|i| match i {
             0 => "Auto (0 deg)".into(), _ => format!("{:+} deg", i*5)
@@ -441,6 +444,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::HudFollow => vr::hud_follow() as usize,
         VrRow::CameraPrediction => vr::camera_prediction() as usize,
         VrRow::AfwNear => vr::afw_near() as usize,
+        VrRow::AfwNearVeh => vr::afw_near_veh() as usize,
         VrRow::HybridFill => vr::hybrid_fill() as usize,
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
@@ -530,6 +534,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HudFollow => vr::set_hud_follow(idx as u32),
         VrRow::CameraPrediction => vr::set_camera_prediction(idx as u32),
         VrRow::AfwNear => vr::set_afw_near(idx as u32),
+        VrRow::AfwNearVeh => vr::set_afw_near_veh(idx as u32),
         VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
         VrRow::WristPitch => vr::set_wrist_pitch_deg(idx.min(36) as i32*5-90),
         VrRow::TrackedHands => {
@@ -644,6 +649,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
         VrRow::CameraPrediction => ("Camera Motion Prediction", "Experimental. Predict game camera movement for Hybrid and PureDark AFW with or without DLSS FG. Disable if you notice edge shimmer."),
         VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW with or without DLSS FG. Keep the real eye image inside this distance. Reduces hand trails but may add judder."),
+        VrRow::AfwNearVeh => ("Disable AFW in Vehicle", "PureDark AFW cockpit-only bypass (1.35 m) while driving. Keeps car interior and mirrors on the real eye without affecting on-foot."),
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
@@ -2529,7 +2535,8 @@ mod tests {
         vr_apply(s, VrRow::StereoMode, 5);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
         let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
-            VrRow::AfwNear, VrRow::HybridFill, VrRow::TrackedHands];
+            VrRow::AfwNear,
+    VrRow::AfwNearVeh, VrRow::HybridFill, VrRow::TrackedHands];
         for idx in [1, 0] {
             for option in extras {
                 vr_apply(s, option, idx);

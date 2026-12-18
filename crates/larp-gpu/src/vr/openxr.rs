@@ -802,8 +802,6 @@ pub struct EyeSwapchain {
     pub images: Vec<ID3D12Resource>,
 }
 
-pub const AMBIENT_EYE_SIZE: u32 = 64;
-
 /// Information for one OpenXR frame between `begin_frame` and `end_frame`.
 pub struct AcquiredFrame {
     pub predicted_display_time: XrTime,
@@ -813,7 +811,6 @@ pub struct AcquiredFrame {
     pub orientation_valid: bool,
     pub position_valid: bool,
     pub image_indices: [u32; 2],
-    pub ambient_indices: Option<[u32; 2]>,
 }
 
 /// Polled VR controller sticks, triggers, grips, face/menu buttons, and 6DoF hand poses.
@@ -906,7 +903,6 @@ pub struct OpenXrSession {
     fns: Functions,
     actions: Option<ControllerActions>,
     pub eyes: [EyeSwapchain; 2],
-    pub ambient_eyes: Option<[EyeSwapchain; 2]>,
     pub session_state: i32,
     pub session_running: bool,
     pub exit_requested: bool,
@@ -1321,72 +1317,6 @@ impl OpenXrSession {
             }
         };
 
-        let make_fixed_eye = |w: u32, h: u32| -> Result<EyeSwapchain, String> {
-            let info = XrSwapchainCreateInfo {
-                ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
-                next: ptr::null(),
-                createFlags: 0,
-                usageFlags: XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT
-                    | XR_SWAPCHAIN_USAGE_SAMPLED_BIT
-                    | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
-                format: chosen_format.0 as i64,
-                sampleCount: 1,
-                width: w,
-                height: h,
-                faceCount: 1,
-                arraySize: 1,
-                mipCount: 1,
-            };
-            let mut handle: XrSwapchain = XR_NULL_HANDLE;
-            let r = unsafe { (fns.create_swapchain)(session, &info, &mut handle) };
-            if !xr_succeeded(r) || handle == XR_NULL_HANDLE {
-                return Err(format!("xrCreateSwapchain(ambient {w}x{h}) failed: {r}"));
-            }
-            let mut img_count = 0u32;
-            let r = unsafe { (fns.enum_swapchain_images)(handle, 0, &mut img_count, ptr::null_mut()) };
-            if !xr_succeeded(r) || img_count == 0 {
-                unsafe { (fns.destroy_swapchain)(handle) };
-                return Err(format!("ambient enum failed: {r}"));
-            }
-            let mut raw_imgs = vec![
-                XrSwapchainImageD3D12KHR {
-                    ty: XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR,
-                    next: ptr::null_mut(),
-                    texture: ptr::null_mut(),
-                };
-                img_count as usize
-            ];
-            let r = unsafe { (fns.enum_swapchain_images)(handle, img_count, &mut img_count, raw_imgs.as_mut_ptr()) };
-            if !xr_succeeded(r) {
-                unsafe { (fns.destroy_swapchain)(handle) };
-                return Err(format!("ambient enum fill failed: {r}"));
-            }
-            let mut images = Vec::with_capacity(img_count as usize);
-            for img in &raw_imgs {
-                if img.texture.is_null() {
-                    unsafe { (fns.destroy_swapchain)(handle) };
-                    return Err("ambient swapchain returned null texture".into());
-                }
-                let res: ID3D12Resource = unsafe {
-                    ID3D12Resource::from_raw_borrowed(&img.texture)
-                        .ok_or_else(|| "invalid ambient ID3D12Resource".to_string())?
-                        .clone()
-                };
-                images.push(res);
-            }
-            Ok(EyeSwapchain { handle, width: w, height: h, format: chosen_format, uav_capable: false, images })
-        };
-        let ambient_eyes = match make_fixed_eye(AMBIENT_EYE_SIZE, AMBIENT_EYE_SIZE) {
-            Ok(al) => match make_fixed_eye(AMBIENT_EYE_SIZE, AMBIENT_EYE_SIZE) {
-                Ok(ar) => Some([al, ar]),
-                Err(_) => {
-                    unsafe { (fns.destroy_swapchain)(al.handle) };
-                    None
-                }
-            },
-            Err(_) => None,
-        };
-
         let actions = match init_controller_actions(&fns, instance, session, eye_gaze_ext) {
             Ok(a) => {
                 super::vr_log("vr: OpenXR controller actions attached (Touch / Index / WMR / Vive)");
@@ -1419,7 +1349,6 @@ impl OpenXrSession {
             fns,
             actions,
             eyes: [left, right],
-            ambient_eyes,
             session_state: XR_SESSION_STATE_UNKNOWN,
             session_running: false,
             exit_requested: false,
@@ -1606,33 +1535,6 @@ impl OpenXrSession {
             }
         }
 
-        let mut ambient_indices = None;
-        if let Some(ref amb) = self.ambient_eyes {
-            let mut ai = [0u32; 2];
-            let mut ok = true;
-            for e in 0..2 {
-                let acq = XrSwapchainImageAcquireInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, next: ptr::null() };
-                let r = unsafe { (self.fns.acquire_swapchain_image)(amb[e].handle, &acq, &mut ai[e]) };
-                if !xr_succeeded(r) {
-                    ok = false;
-                    break;
-                }
-                let wait = XrSwapchainImageWaitInfo {
-                    ty: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
-                    next: ptr::null(),
-                    timeout: XR_INFINITE_DURATION,
-                };
-                let r = unsafe { (self.fns.wait_swapchain_image)(amb[e].handle, &wait) };
-                if !xr_succeeded(r) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                ambient_indices = Some(ai);
-            }
-        }
-
         Ok(Some(AcquiredFrame {
             predicted_display_time: frame_state.predictedDisplayTime,
             predicted_display_period: frame_state.predictedDisplayPeriod,
@@ -1641,22 +1543,13 @@ impl OpenXrSession {
             orientation_valid,
             position_valid,
             image_indices: indices,
-            ambient_indices,
         }))
     }
 
-    /// Releases both eye swapchain images and submits the projection layer(s) to OpenXR.
+    /// Releases both eye swapchain images and submits the single opaque projection layer to OpenXR.
     /// `render_poses` are the head poses the stereo pair was warped from so OpenXR's
     /// native reprojection corrects only the residual rotation since rendering.
-    /// When `ambient_fovs` is `Some`, submits a 256x256 full-FOV ambient fill background
-    /// projection layer underneath the alpha-feathered full-clarity foreground game layer.
-    pub fn end_frame(
-        &mut self,
-        frame: &AcquiredFrame,
-        render_poses: [XrPosef; 2],
-        submit_fovs: [XrFovf; 2],
-        ambient_fovs: Option<[XrFovf; 2]>,
-    ) -> Result<(), String> {
+    pub fn end_frame(&mut self, frame: &AcquiredFrame, render_poses: [XrPosef; 2], submit_fovs: [XrFovf; 2]) -> Result<(), String> {
         for e in 0..2 {
             let rel = XrSwapchainImageReleaseInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, next: ptr::null() };
             let r = unsafe { (self.fns.release_swapchain_image)(self.eyes[e].handle, &rel) };
@@ -1664,42 +1557,6 @@ impl OpenXrSession {
                 return Err(format!("xrReleaseSwapchainImage(eye={e}) failed: {r}"));
             }
         }
-        if frame.ambient_indices.is_some()
-            && let Some(ref amb) = self.ambient_eyes
-        {
-            for e in 0..2 {
-                let rel = XrSwapchainImageReleaseInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, next: ptr::null() };
-                let _ = unsafe { (self.fns.release_swapchain_image)(amb[e].handle, &rel) };
-            }
-        }
-
-        let use_ambient = frame.ambient_indices.is_some() && ambient_fovs.is_some() && self.ambient_eyes.is_some();
-        let amb_views = if let (Some(amb), Some(afovs)) = (&self.ambient_eyes, ambient_fovs) {
-            Some([0usize, 1].map(|e| XrCompositionLayerProjectionView {
-                ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
-                next: ptr::null(),
-                pose: render_poses[e],
-                fov: afovs[e],
-                subImage: XrSwapchainSubImage {
-                    swapchain: amb[e].handle,
-                    imageRect: XrRect2Di {
-                        offset: XrOffset2Di { x: 0, y: 0 },
-                        extent: XrExtent2Di { width: amb[e].width as i32, height: amb[e].height as i32 },
-                    },
-                    imageArrayIndex: 0,
-                },
-            }))
-        } else {
-            None
-        };
-        let amb_layer = amb_views.as_ref().map(|v| XrCompositionLayerProjection {
-            ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
-            next: ptr::null(),
-            layerFlags: 0,
-            space: self.space,
-            viewCount: 2,
-            views: v.as_ptr(),
-        });
 
         let proj_views = [0usize, 1].map(|e| XrCompositionLayerProjectionView {
             ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
@@ -1719,32 +1576,19 @@ impl OpenXrSession {
         let proj_layer = XrCompositionLayerProjection {
             ty: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
             next: ptr::null(),
-            // Keep Layer 1 opaque (`layerFlags = 0`) so SteamVR / VD never has to alpha-blend
-            // 17M+ foreground pixels; OpenXR still shows Layer 0's 16-deg ambient fill outside
-            // Layer 1's exact game FOV rectangle!
             layerFlags: 0,
             space: self.space,
             viewCount: 2,
             views: proj_views.as_ptr(),
         };
-        let mut layer_ptrs: [*const XrCompositionLayerBaseHeader; 2] = [ptr::null(); 2];
-        let layer_count = if use_ambient
-            && let Some(ref al) = amb_layer
-        {
-            layer_ptrs[0] = ptr::from_ref(al).cast::<XrCompositionLayerBaseHeader>();
-            layer_ptrs[1] = ptr::from_ref(&proj_layer).cast::<XrCompositionLayerBaseHeader>();
-            2u32
-        } else {
-            layer_ptrs[0] = ptr::from_ref(&proj_layer).cast::<XrCompositionLayerBaseHeader>();
-            1u32
-        };
+        let layer_ptr = ptr::from_ref(&proj_layer).cast::<XrCompositionLayerBaseHeader>();
         let end_info = XrFrameEndInfo {
             ty: XR_TYPE_FRAME_END_INFO,
             next: ptr::null(),
             displayTime: frame.predicted_display_time,
             environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-            layerCount: layer_count,
-            layers: layer_ptrs.as_ptr(),
+            layerCount: 1,
+            layers: &layer_ptr,
         };
         let r = unsafe { (self.fns.end_frame)(self.session, &end_info) };
         if !xr_succeeded(r) {
@@ -2317,15 +2161,6 @@ impl Drop for OpenXrSession {
                 if e.handle != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_swapchain)(e.handle);
                     e.handle = XR_NULL_HANDLE;
-                }
-            }
-            if let Some(ref mut amb) = self.ambient_eyes {
-                for e in amb {
-                    e.images.clear();
-                    if e.handle != XR_NULL_HANDLE {
-                        let _ = (self.fns.destroy_swapchain)(e.handle);
-                        e.handle = XR_NULL_HANDLE;
-                    }
                 }
             }
             if let Some(a) = self.actions.take() {

@@ -121,7 +121,6 @@ struct Shared {
     pso_splat: ID3D12PipelineState,
     pso_warp: ID3D12PipelineState,
     pso_clear: ID3D12PipelineState,
-    pso_ambient: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -218,7 +217,6 @@ impl Shared {
         let pso_splat = make_pso(windows::core::s!("CS_Splat"), "CS_Splat")?;
         let pso_warp = make_pso(windows::core::s!("CS_Warp"), "CS_Warp")?;
         let pso_clear = make_pso(windows::core::s!("CS_Clear"), "CS_Clear")?;
-        let pso_ambient = make_pso(windows::core::s!("CS_Ambient"), "CS_Ambient")?;
 
         let (cpu, gpu, step) = unsafe {
             (
@@ -227,7 +225,7 @@ impl Shared {
                 device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        Ok(Self { root, pso_splat, pso_warp, pso_clear, pso_ambient, views, cpu, gpu, step, next: AtomicU32::new(0) })
+        Ok(Self { root, pso_splat, pso_warp, pso_clear, views, cpu, gpu, step, next: AtomicU32::new(0) })
     }
 
     fn alloc_table(&self) -> (usize, u64) {
@@ -276,8 +274,6 @@ pub(crate) struct StereoResources {
     /// Persistent UAV eye textures (resting in `COPY_SOURCE`). Reused on repeated OpenXR frames
     /// when no new game frame arrived, skipping redundant 72/90Hz `CS_Splat` + `CS_Warp` dispatches!
     cache_eyes: [ID3D12Resource; 2],
-    /// Tiny 256x256 UAV staging textures for the 16-deg background ambient OpenXR projection layer.
-    amb_eyes: [ID3D12Resource; 2],
     tag: u16,
     needs_clear: bool,
     last_splat_key: Option<(u64, u32, u32, u32, u32, u32, u32, u32, u32)>,
@@ -366,13 +362,13 @@ impl StereoResources {
             DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
             other => other,
         };
-        let make_eye_sized = |w: u32, h: u32| {
+        let make_eye = || {
             create_default_resource(
                 device,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: w as u64,
-                    Height: h,
+                    Width: eye_w as u64,
+                    Height: eye_h,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: uav_fmt,
@@ -383,9 +379,7 @@ impl StereoResources {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )
         };
-        let cache_eyes = [make_eye_sized(eye_w, eye_h)?, make_eye_sized(eye_w, eye_h)?];
-        let amb_sz = super::openxr::AMBIENT_EYE_SIZE;
-        let amb_eyes = [make_eye_sized(amb_sz, amb_sz)?, make_eye_sized(amb_sz, amb_sz)?];
+        let cache_eyes = [make_eye()?, make_eye()?];
 
         Ok(Self {
             eye_w,
@@ -397,7 +391,6 @@ impl StereoResources {
             land_elems,
             dummy_tex,
             cache_eyes,
-            amb_eyes,
             tag: 1,
             needs_clear: true,
             last_splat_key: None,
@@ -660,107 +653,6 @@ impl StereoResources {
         self.last_warp_key = Some(warp_key);
         Ok(false)
     }
-
-    /// Renders the lightweight 64x64 16-deg peripheral ambient fill background layer and copies
-    /// it into `xr_amb_eyes` (in `RENDER_TARGET` state from OpenXR acquire, restored on return).
-    /// On `cache_hit`, skips `CS_Ambient` and copies the cached ambient textures directly so
-    /// Layer 0 stays pose-locked with Layer 1 at zero compute cost.
-    pub fn record_ambient(
-        &self,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList,
-        src_color: &ID3D12Resource,
-        src_color_r: Option<&ID3D12Resource>,
-        xr_amb_eyes: [&ID3D12Resource; 2],
-        constants: StereoConstants,
-        cache_hit: bool,
-    ) -> Result<(), String> {
-        let [al, ar] = &self.amb_eyes;
-        if cache_hit {
-            unsafe {
-                list.ResourceBarrier(&[
-                    transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-                    transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(xr_amb_eyes[0], al);
-                list.CopyResource(xr_amb_eyes[1], ar);
-                list.ResourceBarrier(&[
-                    transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                    transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                ]);
-            }
-            return Ok(());
-        }
-        let sh = shared(device)?;
-        let (cpu_base, gpu_base) = sh.alloc_table();
-        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i as usize * sh.step as usize };
-
-        let src_desc = unsafe { src_color.GetDesc() };
-        let src_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: color_srv_format(src_desc.Format),
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        };
-        unsafe { device.CreateShaderResourceView(src_color, Some(&src_srv), slot(0)) };
-
-        let src_r_res = src_color_r.unwrap_or(src_color);
-        let src_r_desc = unsafe { src_r_res.GetDesc() };
-        let src_r_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: color_srv_format(src_r_desc.Format),
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        };
-        unsafe { device.CreateShaderResourceView(src_r_res, Some(&src_r_srv), slot(4)) };
-
-        for (i, eye_res) in [al, ar].iter().enumerate() {
-            let desc = unsafe { eye_res.GetDesc() };
-            let uav_fmt = match desc.Format {
-                DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
-                other => other,
-            };
-            let eye_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: uav_fmt,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
-            };
-            unsafe { device.CreateUnorderedAccessView(*eye_res, None, Some(&eye_uav_desc), slot(SRVS + 2 + i as u32)) };
-        }
-
-        let sz = super::openxr::AMBIENT_EYE_SIZE;
-        unsafe {
-            list.SetDescriptorHeaps(&[Some(sh.views.clone())]);
-            list.SetComputeRootSignature(&sh.root);
-            list.SetComputeRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(&constants).cast(), 0);
-            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base });
-            list.ResourceBarrier(&[
-                transition(al, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(ar, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
-            list.SetPipelineState(&sh.pso_ambient);
-            list.Dispatch((2 * sz).div_ceil(8), sz.div_ceil(8), 1);
-            list.ResourceBarrier(&[
-                transition(al, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(ar, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            list.CopyResource(xr_amb_eyes[0], al);
-            list.CopyResource(xr_amb_eyes[1], ar);
-            list.ResourceBarrier(&[
-                transition(xr_amb_eyes[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                transition(xr_amb_eyes[1], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
-            ]);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -773,7 +665,6 @@ mod tests {
             (windows::core::s!("CS_Splat"), "CS_Splat"),
             (windows::core::s!("CS_Warp"), "CS_Warp"),
             (windows::core::s!("CS_Clear"), "CS_Clear"),
-            (windows::core::s!("CS_Ambient"), "CS_Ambient"),
         ] {
             let bc = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("vrstereo.hlsl {name} failed to compile: {e}"));
