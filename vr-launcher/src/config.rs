@@ -75,7 +75,7 @@ impl Default for LauncherConfig {
             vrs_mode: 0,
             adaptive_lod: 2,
             afw_near: 0,
-            afw_near_veh: false,
+            afw_near_veh: true,
             hybrid_reflect: 0,
             dlss_nr_mode: 0,
             dlss_nr_style: 2,

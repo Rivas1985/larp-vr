@@ -1623,14 +1623,14 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.105, 0.37, 1.325]);
+                    close(xyz(draw()[3]), [0.08, 0.37, 1.325]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.105, 0.37, 1.475]);
+            close(xyz(draw()[3]), [0.08, 0.37, 1.475]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
@@ -1646,7 +1646,7 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.285, 0.37, 1.325]);
+            close(xyz(immediate[3]), [0.26, 0.37, 1.325]);
             close(xyz(immediate[0]), [0., 1., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
@@ -1658,7 +1658,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.105, 0.37, 1.325]);
+            close(xyz(result[3]), [0.08, 0.37, 1.325]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -2086,7 +2086,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 };
                 let palm = add(
                     add(world(body[3]), world_dir(wrist.to)),
-                    world_dir(qrot(wrist.rotation, [0.100, 0.075, 0.005])),
+                    world_dir(qrot(wrist.rotation, [0.100, 0.075, -0.020])),
                 );
                 let sector = sub(world(new[3]), xyz(new[3]));
                 new[3][..3].copy_from_slice(&sub(palm, sector));
