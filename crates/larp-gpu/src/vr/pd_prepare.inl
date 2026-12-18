@@ -27,6 +27,7 @@ cbuffer Mapping : register(b0) {
     float cutoff;
     uint2 priorSize;
     float oldX, oldY;
+    float3 _pad;
     float4 prevRight, prevUp, prevBack;
     float2 extent;
     float shift, nearZ;
@@ -294,7 +295,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         table.DescriptorTable = {2, ranges};
         D3D12_ROOT_PARAMETER params[2] = {table, {}};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants = {0, 0, 30};
+        params[1].Constants = {0, 0, 33};
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -380,11 +381,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             float cutoff;
             UINT oldW, oldH;
             float oldX, oldY;
+            float pad[3];
             float refl[17];
-        } mapping{rw, rh, jx, jy, sx, sy, dx, dy, cutoff, oldW, oldH, oldX, oldY, {}};
+        } mapping{rw, rh, jx, jy, sx, sy, dx, dy, cutoff, oldW, oldH, oldX, oldY, {}, {}};
+        static_assert(sizeof(mapping) == 33 * sizeof(UINT));
         if (reflParams)
             memcpy(mapping.refl, reflParams, sizeof(mapping.refl));
-        list->SetComputeRoot32BitConstants(1, 30, &mapping, 0);
+        list->SetComputeRoot32BitConstants(1, 33, &mapping, 0);
         list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         for (auto &b : barriers)
             std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
