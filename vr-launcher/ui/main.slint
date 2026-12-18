@@ -159,6 +159,7 @@ export component MainWindow inherits Window {
     in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
+    in-out property <int> texture-detail: 0;
     in-out property <int> frame-rate: 3;
     in-out property <int> neural-rendering: 0;
     in-out property <int> neural-rendering-scale: 0;
@@ -735,6 +736,20 @@ export component MainWindow inherits Window {
                                 width: 250px;
                                 model: ["Off", "Small Pill", "Full"];
                                 current-index <=> root.perf-overlay;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Texture Detail (VRAM Saver)";
+                            subtitle: "Steps streamed textures down 1-2 mip levels (~3-4 GB VRAM saved per step) without changing your console preset.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Full (Default)",
+                                    "1 Level Down (Saves VRAM)",
+                                    "2 Levels Down (Max VRAM)"
+                                ];
+                                current-index <=> root.texture-detail;
                             }
                         }
 

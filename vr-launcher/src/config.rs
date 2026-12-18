@@ -36,6 +36,7 @@ pub struct LauncherConfig {
     pub flat_resolution: String,
     pub upscaler: i32,      // 0=default, 1=dlss, 2=fsr, 3=off
     pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
+    pub texture_detail: i32,         // 0=default (full), 1=1 level down, 2=2 levels down
     pub frame_rate: i32,             // 0=default, 1=30, 2=40, 3=60
     pub neural_rendering: i32,       // 0=default, 1=off, 2=on
     pub neural_rendering_scale: i32, // 0=default, 1=100%, 2=75%, 3=50%, 4=25%
@@ -75,6 +76,7 @@ impl Default for LauncherConfig {
             flat_resolution: "2560x1440".to_string(),
             upscaler: 1,
             upscaler_mode: 4,
+            texture_detail: 0,
             frame_rate: 3,
             neural_rendering: 0,
             neural_rendering_scale: 0,
@@ -246,6 +248,7 @@ const UPSCALER_MODES: [&str; 7] = [
 const FRAME_RATES: [&str; 4] = ["default", "30", "40", "60"];
 const NEURAL_RENDERING: [&str; 3] = ["default", "off", "on"];
 const NEURAL_RENDERING_SCALES: [&str; 5] = ["default", "100%", "75%", "50%", "25%"];
+const TEXTURE_DETAILS: [&str; 3] = ["default", "1 level down", "2 levels down"];
 
 /// VR-tuned adaptation of the PS5 Pro quality preset (from larp-more-better).
 /// Keeps crisp textures, surface detail, water, hair, and shadows while skipping
@@ -261,11 +264,11 @@ const PS5_PRO_VR_PRESET: &[(&str, &str)] = &[
     ("texture_quality", "high"),
     ("ped_max_texture_quality", "high"),
     ("ped_prop_max_texture_quality", "high"),
-    ("vehicle_max_texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
     ("vehicle_hd_count", "2"),
     ("weapon_max_texture_quality", "high"),
     ("decoration_resolution_shift", "0"),
-    ("texture_streaming_quality", "low"),
+    ("texture_streaming_quality", "medium"),
     ("timecycle_quality", "medium"),
     // World & surface detail
     ("lighting_quality", "high"),
@@ -387,6 +390,15 @@ impl LauncherConfig {
             if let Some(idx) = UPSCALER_MODES.iter().position(|x| x.eq_ignore_ascii_case(um)) {
                 cfg.upscaler_mode = idx as i32;
             }
+        }
+        if let Some(td) = pic.get("texture_detail") {
+            cfg.texture_detail = if td.eq_ignore_ascii_case("1 level down") || td.trim() == "1" {
+                1
+            } else if td.eq_ignore_ascii_case("2 levels down") || td.trim() == "2" {
+                2
+            } else {
+                0
+            };
         }
         if let Some(fr) = pic.get("frame_rate") {
             if let Some(idx) = FRAME_RATES.iter().position(|x| x.eq_ignore_ascii_case(fr)) {
@@ -519,6 +531,11 @@ impl LauncherConfig {
             .copied()
             .unwrap_or("default")
             .to_string();
+        let tex_detail = TEXTURE_DETAILS
+            .get(self.texture_detail as usize)
+            .copied()
+            .unwrap_or("default")
+            .to_string();
 
         let env_path = app_dir.join("launcher_env.ini");
         let prev_legacy = parse_ini_map(&env_path)
@@ -531,6 +548,7 @@ impl LauncherConfig {
             ("resolution", res),
             ("upscaler", upscaler),
             ("upscaler_mode", upscaler_mode),
+            ("texture_detail", tex_detail),
             ("frame_rate", frame_rate),
             ("neural_rendering", nr),
             ("neural_rendering_scale", nr_scale),
