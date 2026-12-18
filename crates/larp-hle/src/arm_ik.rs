@@ -1623,14 +1623,14 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.07, 0.39, 1.235]);
+                    close(xyz(draw()[3]), [0.082, 0.39, 1.3]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.07, 0.39, 1.385]);
+            close(xyz(draw()[3]), [0.082, 0.39, 1.45]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
@@ -1646,7 +1646,7 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.47, 0.395, 1.29]);
+            close(xyz(immediate[3]), [0.47, 0.46, 1.302]);
             close(xyz(immediate[0]), [1., 0., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
@@ -1658,7 +1658,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.07, 0.39, 1.235]);
+            close(xyz(result[3]), [0.082, 0.39, 1.3]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -2081,13 +2081,13 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             if side == 1 && own >= 0 {
                 // Controller-local +Y is up, +Z is right. Apply once after socket placement,
                 // outside the cached animation offset, so roll follows the hand and the grip
-                // sits squarely in the palm instead of floating to the right.
+                // sits squarely in the palm.
                 let Some(axes) = basis(body) else { return };
                 let up = qrot(wrist.rotation, [0., 1., 0.]);
                 let right = qrot(wrist.rotation, [0., 0., 1.]);
                 for i in 0..3 {
                     for j in 0..3 {
-                        new[3][j] -= (0.015 * up[i] + 0.030 * right[i]) * axes[i][j];
+                        new[3][j] += (0.050 * up[i] - 0.018 * right[i]) * axes[i][j];
                     }
                 }
             }
