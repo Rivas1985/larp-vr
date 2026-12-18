@@ -116,7 +116,19 @@ void main(uint3 id : SV_DispatchThreadID) {
                 z=max(z,max(priorDepth.Load(int3(pq,0)),depth.Load(int3(dq,0))));
             }
             if(z>=cutoff) {
-                result[id.xy]=float4(prior.Load(int3(p,0)).rgb,1);
+                // Rotation-only reprojection keeps bypassed vehicle cockpit / near hands
+                // aligned with live head turns while letting DLSS-FG interpolate smoothly.
+                float2 uv = (float2(p) + 0.5) / float2(w, h);
+                float2 old = uv;
+                if (extent.x > 0) {
+                    float3 v = float3((uv * 2 - 1) * float2(extent.x, -extent.y), -1);
+                    float3 dir = float3(dot(prevRight.xyz, v), dot(prevUp.xyz, v), dot(prevBack.xyz, v));
+                    if (-dir.z >= 0.5) {
+                        float2 proj = 0.5 + float2(0.5, -0.5) / extent * dir.xy / (-dir.z);
+                        if (all(proj >= 0) && all(proj <= 1)) old = proj;
+                    }
+                }
+                result[id.xy]=float4(prior.SampleLevel(linearClamp, old, 0).rgb,1);
                 return;
             }
         }
