@@ -1623,20 +1623,20 @@ mod tests {
                 if n == 1 {
                     assert_eq!(draw(), prop);
                 } else {
-                    close(xyz(draw()[3]), [0.082, 0.39, 1.3]);
+                    close(xyz(draw()[3]), [0.055, 0.37, 1.325]);
                 }
             }
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] += 0.15;
             }
-            close(xyz(draw()[3]), [0.082, 0.39, 1.45]);
+            close(xyz(draw()[3]), [0.055, 0.37, 1.475]);
             {
                 let mut wrists = WRISTS.lock().unwrap();
                 wrists[1].as_mut().unwrap().motion.to[2] -= 0.15;
             }
-            // Advance the camera and grip before the next skinning pass.
-            // A stale palette must not delay the held model even one draw.
+            // Actor root translation updates immediately while weapon stays glued
+            // to the skinned hand's wrist pose (no out-of-band drift from the hand mesh).
             let mut moved = frame;
             moved.when += Duration::from_millis(32);
             moved.body[3][0] = 0.18;
@@ -1646,8 +1646,8 @@ mod tests {
             });
             *ACTOR.lock().unwrap() = Some(moved);
             let immediate = draw();
-            close(xyz(immediate[3]), [0.47, 0.46, 1.302]);
-            close(xyz(immediate[0]), [1., 0., 0.]);
+            close(xyz(immediate[3]), [0.235, 0.37, 1.325]);
+            close(xyz(immediate[0]), [0., 1., 0.]);
             assert_eq!(immediate, draw()); // no accumulated root translation
             *ACTOR.lock().unwrap() = Some(frame);
             record[0x148 / 4] = 0xffff0021;
@@ -1658,7 +1658,7 @@ mod tests {
             record[0x148 / 4] = 33;
             std::hint::black_box(&record);
             let result = draw();
-            close(xyz(result[3]), [0.082, 0.39, 1.3]);
+            close(xyz(result[3]), [0.055, 0.37, 1.325]);
             close(xyz(result[0]), [0., 1., 0.]);
             close(xyz(result[1]), [0., 0., 1.]);
             crate::firstperson::set(false);
@@ -2061,16 +2061,10 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let body = read::<Matrix>(player + 0x40)
             .filter(|b| basis(*b).is_some() && length(sub(world(b[3]), world(frame.body[3]))) < 1.5)
             .unwrap_or(frame.body);
-        // Keep the weapon strictly synchronized with the hand skeleton's frame (`frame.targets`
-        // / `w.motion`) instead of jumping ahead to an out-of-band OpenXR grip sample that the
-        // hand mesh hasn't been skinned with yet.
-        let goal = if frame.when > w.when {
-            frame.targets[side]
-        } else {
-            None
-        };
-        let refreshed = goal.and_then(|target| w.motion.refreshed(target));
-        let wrist = refreshed.as_ref().unwrap_or(&w.motion);
+        // Keep the weapon strictly glued to the skinned hand skeleton's wrist pose
+        // (`&w.motion`) instead of jumping ahead to `frame.targets` before the hand mesh
+        // has been re-skinned (which caused 10-30 mm weapon/hand separation during motion).
+        let wrist = &w.motion;
         let new = if own >= 0 {
             Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows)
         } else {
@@ -2079,17 +2073,23 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         drop(bindings);
         if let Some(mut new) = new {
             if side == 1 && own >= 0 {
-                // Controller-local +Y is up, +Z is right. Apply once after socket placement,
-                // outside the cached animation offset, so roll follows the hand and the grip
-                // sits squarely in the palm.
+                // Anchor right-hand weapons to a fixed canonical palm socket in wrist-local
+                // coordinates (+X = ahead, +Y = up, +Z = right) so the grip sits in the exact
+                // same millimeter spot in the hand regardless of what walk/aim/draw animation
+                // was active when the weapon latched.
                 let Some(axes) = basis(body) else { return };
-                let up = qrot(wrist.rotation, [0., 1., 0.]);
-                let right = qrot(wrist.rotation, [0., 0., 1.]);
-                for i in 0..3 {
-                    for j in 0..3 {
-                        new[3][j] += (0.050 * up[i] - 0.018 * right[i]) * axes[i][j];
-                    }
-                }
+                let world_dir = |v: V| {
+                    add(
+                        add(scale(axes[0], v[0]), scale(axes[1], v[1])),
+                        scale(axes[2], v[2]),
+                    )
+                };
+                let palm = add(
+                    add(world(body[3]), world_dir(wrist.to)),
+                    world_dir(qrot(wrist.rotation, [0.100, 0.075, -0.045])),
+                );
+                let sector = sub(world(new[3]), xyz(new[3]));
+                new[3][..3].copy_from_slice(&sub(palm, sector));
             }
             unsafe {
                 out.write_unaligned(new);
@@ -2102,10 +2102,8 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             }
             if PROP_COUNT.fetch_add(1, Relaxed) % 600 == 0 {
                 vr::log_msg(&format!(
-                    "vr: skeletal IK prop follows hand={side} bone={bone} source={source} palette_ms={} updated={} shift_mm={:.1}",
+                    "vr: skeletal IK prop follows hand={side} bone={bone} source={source} palette_ms={}",
                     w.when.elapsed().as_millis(),
-                    refreshed.is_some(),
-                    length(sub(wrist.to, w.motion.to)) * 1000.
                 ));
             }
         } else {
