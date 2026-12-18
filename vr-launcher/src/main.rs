@@ -28,6 +28,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
         .into(),
     );
 
+    ui.set_display_mode(cfg.display_mode);
     ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_fps_lock(cfg.fps_lock);
     ui.set_vfov(cfg.vfov);
@@ -73,6 +74,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
 
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
+    cfg.display_mode = ui.get_display_mode();
     cfg.stereo_mode = ui.get_stereo_mode();
     cfg.fps_lock = ui.get_fps_lock();
     cfg.vfov = ui.get_vfov();

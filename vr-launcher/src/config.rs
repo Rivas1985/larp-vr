@@ -14,6 +14,7 @@ pub struct LauncherConfig {
     pub installed_version: String,
 
     // vr_settings.ini
+    pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
     pub stereo_mode: i32,       // 0..=7
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3
     pub vfov: i32,              // 70..=110
@@ -59,6 +60,7 @@ impl Default for LauncherConfig {
             install_dir: detect_install_dir(),
             game_dir: String::new(),
             installed_version: String::new(),
+            display_mode: 0,
             stereo_mode: 5,
             fps_lock: 1,
             vfov: 80,
@@ -356,6 +358,7 @@ impl LauncherConfig {
         let get_f32 = |m: &HashMap<String, String>, k: &str, d: f32| {
             m.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
         };
+        cfg.display_mode = get_i32(&vr, "display_mode", cfg.display_mode).clamp(0, 4);
         cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
         cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 2);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
@@ -490,6 +493,7 @@ impl LauncherConfig {
             &vr_path,
             None,
             &[
+                ("display_mode", self.display_mode.clamp(0, 4).to_string()),
                 ("stereo_mode", self.stereo_mode.to_string()),
                 ("fps_lock", self.fps_lock.to_string()),
                 ("vfov", self.vfov.to_string()),

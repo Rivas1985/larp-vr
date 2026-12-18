@@ -135,6 +135,7 @@ export component MainWindow inherits Window {
     in-out property <string> update-progress-text: "";
 
     // VR Settings
+    in-out property <int> display-mode: 0;
     in-out property <int> stereo-mode: 5;
     in-out property <int> fps-lock: 1;
     in-out property <int> vfov: 80;
@@ -438,6 +439,22 @@ export component MainWindow inherits Window {
                                     "Kestrel Hybrid + DLSS FG"
                                 ];
                                 current-index <=> root.stereo-mode;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "VR Display Mode";
+                            subtitle: "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small / Medium / Large / IMAX).";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "VR (Head Tracked)",
+                                    "3D Screen (Small)",
+                                    "3D Screen (Medium)",
+                                    "3D Screen (Large)",
+                                    "3D Screen (IMAX)"
+                                ];
+                                current-index <=> root.display-mode;
                             }
                         }
 
