@@ -603,8 +603,30 @@ fn note_headset_frame(now: std::time::Instant) {
     }
     WAIT_LAST_MS.store(elapsed_ms(), Ordering::Relaxed);
     let (lock, cv) = &WAIT_SEQ;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *seq += 1;
+    *LAST_HEADSET_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some((*seq, now));
+    drop(seq);
     cv.notify_all();
+}
+
+static LAST_HEADSET_FRAME: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// The last headset frame (its number and when `xrWaitFrame` returned) and the measured interval,
+/// while the worker is live. Lets the title's frame-generation pacer put one picture in each
+/// headset frame, half a refresh before the worker picks it up.
+pub(crate) fn last_headset_frame() -> Option<(u64, std::time::Instant, std::time::Duration)> {
+    if !active() || elapsed_ms().saturating_sub(WAIT_LAST_MS.load(Ordering::Relaxed)) > 250 {
+        return None;
+    }
+    let interval = WAIT_INTERVAL_NS.load(Ordering::Relaxed);
+    if !(3_000_000..=60_000_000).contains(&interval) {
+        return None;
+    }
+    LAST_HEADSET_FRAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(seq, at)| (seq, at, std::time::Duration::from_nanos(interval)))
 }
 
 /// Headset-synced FPS lock (no pre-AFW frame generation): how many headset frames each title

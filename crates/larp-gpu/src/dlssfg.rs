@@ -3427,6 +3427,9 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 }
 
 /// The thread that shows the pictures that wait, each at its time.
+/// The headset frame the pacer last put a picture in (VR single-image modes).
+static VR_SHOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
     // Elevate FG pacer to THREAD_PRIORITY_HIGHEST (+2) so half-frame fence
@@ -3468,11 +3471,39 @@ fn pacer(host: &'static Host) {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
-                if at > now {
+                // VR single-image modes under the FPS lock: one picture per headset frame, shown
+                // half a refresh after `xrWaitFrame` so the worker always takes it on the next
+                // frame. A timer alone lands pictures on either side of the worker's pick,
+                // showing one twice and skipping the next (judder). A backlog skips the gate.
+                let slot = if at <= now
+                    && crate::vr::active()
+                    && !crate::vr::stereo_true()
+                    && crate::vr::fps_lock_period().is_some()
+                    && presenting.as_ref().is_some_and(|p| p.waiting.len() as u32 <= generated_each() + 1)
+                    && let Some((seq, began, interval)) = crate::vr::last_headset_frame()
+                {
+                    let mid = began + interval / 2;
+                    if seq <= VR_SHOWN_SEQ.load(Relaxed) {
+                        Some(Err(mid + interval))
+                    } else if now < mid {
+                        Some(Err(mid))
+                    } else {
+                        Some(Ok(seq))
+                    }
+                } else {
+                    None
+                };
+                if let Some(Err(wake)) = slot {
+                    let wait = wake.saturating_duration_since(now).max(Duration::from_micros(200));
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                } else if at > now {
                     let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
                     tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
                     guard
                 } else {
+                    if let Some(Ok(seq)) = slot {
+                        VR_SHOWN_SEQ.store(seq, Relaxed);
+                    }
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown, eye_opt)) = p.waiting.pop_front()
                     {
