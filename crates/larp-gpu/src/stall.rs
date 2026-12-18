@@ -52,11 +52,13 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// Submitting lists to the card's driver (from LMB v0.6.3 / Tequila v0.4.0).
+    CardSubmit,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -69,6 +71,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::CardSubmit,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -177,6 +180,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::CardSubmit => at!("submit: lists to the card's driver"),
     })
 }
 
@@ -202,7 +206,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
-    s.since.store(coarse(), Relaxed);
+    s.since.store(noted_since(Doing::from(before.0), before.2, what, coarse()), Relaxed);
     s.what.store(what as u32, Relaxed);
     Noted { before: Some(before), zone }
 }
@@ -241,20 +245,24 @@ pub(crate) fn took(which: usize) {
 }
 
 /// The seconds without a new frame after which the stall is said
-/// (`LARP_STALL_S`, 20 by default; 0: never).
+/// (`LARP_STALL_S`, 20 by default; 0: never; the lease runs either way).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
+    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
+}
+
+fn parse_stall_s(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
-        return;
-    }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
+        // The submission stall lease runs even with the report off (`LARP_STALL_S=0`).
+        let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
+        let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -267,6 +275,9 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                if let Some((seen, steps)) = TOLD.take() {
+                    tell(seen, steps);
+                }
                 let now = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
@@ -275,7 +286,7 @@ pub(crate) fn start() {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                if after_s() > 0 && ((said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s())) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if said == 1 {
@@ -403,5 +414,396 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+// Submission stall lease, ported from LMB v0.6.3 / recompdev/tequila v0.4.0 (GPL-3.0-or-later).
+//
+// While the submitting thread is stuck preparing a submission or waiting for
+// the card to run one (a WDDM paging stall: the driver making room in the
+// card's memory) and the card's memory is under pressure or its driver call
+// has run for two seconds, the stall is leased a second at a time, up to two
+// minutes without a frame. [`feeds_title_watchdog`] says whether the lease is
+// open now; past the target under memory pressure, spare card memory is
+// trimmed once per stall.
+
+const FEED_AFTER_MS: u64 = 2_000;
+const TRIM_AFTER_MS: u64 = 5_000;
+const FEED_CAP_MS: u64 = 120_000;
+const FEED_LEASE_MS: u64 = 1_000;
+const SAMPLE_EVERY_MS: u64 = 500;
+const SAMPLE_FRESH_MS: u64 = 2_000;
+const QUERY_STUCK_MS: u64 = 2_000;
+
+static FEED_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a submission stall's lease is open now: the title's watchdog
+/// feeder may count it as a wait (`pipeline::make`'s feeder ORs it in).
+pub(crate) fn feeds_title_watchdog() -> bool {
+    leased(FEED_UNTIL.load(Relaxed), now_ms())
+}
+
+fn leased(until: u64, now: u64) -> bool {
+    now < until
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pressure {
+    #[default]
+    None,
+    PastTarget,
+    QueryStuck,
+}
+
+impl Pressure {
+    fn from_word(word: u64) -> Pressure {
+        [Pressure::None, Pressure::PastTarget, Pressure::QueryStuck].get(word as usize).copied().unwrap_or_default()
+    }
+}
+
+struct Sample {
+    started: AtomicU64,
+    done: AtomicU64,
+    past: AtomicU64,
+}
+
+impl Sample {
+    const fn new() -> Sample {
+        Sample { started: AtomicU64::new(0), done: AtomicU64::new(0), past: AtomicU64::new(0) }
+    }
+
+    fn begin(&self, now: u64) {
+        self.started.store(now, Relaxed);
+    }
+
+    fn end(&self, past: Option<bool>, now: u64) {
+        self.past.store(past.map_or(0, |p| 1 + u64::from(p)), Relaxed);
+        self.done.store(now, std::sync::atomic::Ordering::Release);
+    }
+
+    fn pressure(&self, now: u64) -> Pressure {
+        let done = self.done.load(std::sync::atomic::Ordering::Acquire);
+        let started = self.started.load(Relaxed);
+        if started > done && now.saturating_sub(started) >= QUERY_STUCK_MS {
+            return Pressure::QueryStuck;
+        }
+        if done != 0 && self.past.load(Relaxed) == 2 && now.saturating_sub(done) <= SAMPLE_FRESH_MS {
+            Pressure::PastTarget
+        } else {
+            Pressure::None
+        }
+    }
+}
+
+static SAMPLE: Sample = Sample::new();
+
+fn sample_card() {
+    loop {
+        SAMPLE.begin(now_ms());
+        let past = past_target_now();
+        SAMPLE.end(past, now_ms());
+        std::thread::sleep(std::time::Duration::from_millis(SAMPLE_EVERY_MS));
+    }
+}
+
+fn past_target_now() -> Option<bool> {
+    crate::host::made_host()?.video_memory_groups().map(|[own, _]| {
+        let (system, used) = (own[0], own[1]);
+        system > 0 && used > crate::cardmem::Figures { budget: system, system, used }.target()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Seen {
+    now_ms: u64,
+    frame_moved: bool,
+    frameless_ms: u64,
+    phase: u64,
+    phase_ms: u64,
+    pressure: Pressure,
+    card_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Steps {
+    feed_until: u64,
+    trim: bool,
+    began: bool,
+    capped: bool,
+    ended: bool,
+}
+
+#[derive(Default)]
+struct SubmissionStall {
+    fed: bool,
+    trimmed: bool,
+    capped: bool,
+}
+
+impl SubmissionStall {
+    fn see(&mut self, seen: Seen) -> Steps {
+        let mut steps = Steps::default();
+        if seen.frame_moved {
+            steps.ended = self.fed;
+            *self = Self::default();
+            return steps;
+        }
+        if !matches!(seen.phase, 1 | 2) || seen.phase_ms < FEED_AFTER_MS {
+            return steps;
+        }
+        if seen.phase == 1 && seen.phase_ms >= TRIM_AFTER_MS && seen.pressure == Pressure::PastTarget && !self.trimmed {
+            self.trimmed = true;
+            steps.trim = true;
+        }
+        if seen.frameless_ms >= FEED_CAP_MS {
+            steps.capped = self.fed && !self.capped;
+            self.capped = true;
+            return steps;
+        }
+        if seen.pressure != Pressure::None || seen.card_ms >= FEED_AFTER_MS {
+            steps.began = !self.fed;
+            self.fed = true;
+            steps.feed_until = seen.now_ms + FEED_LEASE_MS.min(FEED_CAP_MS - seen.frameless_ms);
+        }
+        steps
+    }
+}
+
+fn noted_since(before: Doing, before_since: u64, what: Doing, now: u64) -> u64 {
+    if waits_on_card(before) && waits_on_card(what) { before_since } else { now }
+}
+
+fn waits_on_card(doing: Doing) -> bool {
+    matches!(doing, Doing::CardWait | Doing::CardSubmit)
+}
+
+fn slot_notes() -> impl Iterator<Item = (Doing, u64)> {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().map(|s| (Doing::from(s.what.load(Relaxed)), s.since.load(Relaxed)))
+}
+
+fn card_ms(now: u64, notes: impl Iterator<Item = (Doing, u64)>) -> u64 {
+    notes.filter(|&(doing, _)| waits_on_card(doing)).map(|(_, since)| now.saturating_sub(since)).max().unwrap_or(0)
+}
+
+const BEGAN: u64 = 1;
+const TRIM: u64 = 2;
+const CAPPED: u64 = 4;
+const ENDED: u64 = 8;
+
+struct Told {
+    events: AtomicU64,
+    seen: [AtomicU64; 5],
+}
+
+impl Told {
+    const fn new() -> Told {
+        Told { events: AtomicU64::new(0), seen: [const { AtomicU64::new(0) }; 5] }
+    }
+
+    fn publish(&self, seen: Seen, steps: Steps) {
+        let events = [(steps.began, BEGAN), (steps.trim, TRIM), (steps.capped, CAPPED), (steps.ended, ENDED)]
+            .iter()
+            .filter(|&&(on, _)| on)
+            .fold(0, |all, &(_, bit)| all | bit);
+        if events == 0 {
+            return;
+        }
+        let values = [seen.phase, seen.phase_ms, seen.frameless_ms, seen.card_ms, seen.pressure as u64];
+        for (word, value) in self.seen.iter().zip(values) {
+            word.store(value, Relaxed);
+        }
+        self.events.fetch_or(events, std::sync::atomic::Ordering::Release);
+    }
+
+    fn take(&self) -> Option<(Seen, Steps)> {
+        let events = self.events.swap(0, std::sync::atomic::Ordering::Acquire);
+        if events == 0 {
+            return None;
+        }
+        let [phase, phase_ms, frameless_ms, card_ms, pressure] = self.seen.each_ref().map(|w| w.load(Relaxed));
+        let seen = Seen { phase, phase_ms, frameless_ms, card_ms, pressure: Pressure::from_word(pressure), ..Seen::default() };
+        let steps = Steps {
+            began: events & BEGAN != 0,
+            trim: events & TRIM != 0,
+            capped: events & CAPPED != 0,
+            ended: events & ENDED != 0,
+            ..Steps::default()
+        };
+        Some((seen, steps))
+    }
+}
+
+static TOLD: Told = Told::new();
+
+struct Lease<'a> {
+    stall: SubmissionStall,
+    frame: u64,
+    since: u64,
+    until: &'a AtomicU64,
+    told: &'a Told,
+}
+
+impl<'a> Lease<'a> {
+    fn new(frame: u64, now: u64, until: &'a AtomicU64, told: &'a Told) -> Lease<'a> {
+        Lease { stall: SubmissionStall::default(), frame, since: now, until, told }
+    }
+
+    fn tick(&mut self, now: u64, frame: u64, submitting: (u64, u64), pressure: Pressure, card_ms: u64) -> Steps {
+        let frame_moved = frame != self.frame;
+        let (phase, phase_ms) = submitting;
+        let seen = Seen { now_ms: now, frame_moved, frameless_ms: now.saturating_sub(self.since), phase, phase_ms, pressure, card_ms };
+        if frame_moved {
+            (self.frame, self.since) = (frame, now);
+        }
+        let steps = self.stall.see(seen);
+        self.until.store(steps.feed_until, Relaxed);
+        self.told.publish(seen, steps);
+        steps
+    }
+}
+
+fn keep_lease() {
+    let mut lease = Lease::new(crate::frame::current(), now_ms(), &FEED_UNTIL, &TOLD);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = now_ms();
+        COARSE.store(now, Relaxed);
+        lease.tick(
+            now,
+            crate::frame::current(),
+            crate::host::submitting_phase(),
+            SAMPLE.pressure(now),
+            card_ms(now, slot_notes()),
+        );
+    }
+}
+
+fn tell(seen: Seen, steps: Steps) {
+    let phase = if seen.phase == 1 { "preparing a submission" } else { "waiting for the card to run a submission" };
+    let why = match seen.pressure {
+        Pressure::PastTarget => "the card's memory past larp's target under the system's budget".to_owned(),
+        Pressure::QueryStuck => "the system's video memory query stuck for 2 s or more".to_owned(),
+        Pressure::None => format!("the card's driver busy for {} ms", seen.card_ms),
+    };
+    if steps.began {
+        tracing::warn!(
+            "stall: the submitting thread has been {phase} for {} ms with {why}; opening the title watchdog's lease \
+             for up to {} s without a frame",
+            seen.phase_ms,
+            FEED_CAP_MS / 1000
+        );
+    }
+    if steps.trim {
+        let what = match crate::cardmem::trim_spill_now() {
+            crate::cardmem::SpillTrim::Started => "trimming spare card memory now",
+            crate::cardmem::SpillTrim::StillRunning => "a trim asked before is still running",
+            crate::cardmem::SpillTrim::NoThread => "no thread could be made to trim on",
+        };
+        tracing::warn!(
+            "stall: the submitting thread has been {phase} for {} ms with the card's memory past larp's target under \
+             the system's budget; {what}",
+            seen.phase_ms
+        );
+    }
+    if steps.capped {
+        tracing::warn!(
+            "stall: no frame for {} s; the title watchdog's lease is closed for this stall, which ends the run \
+             unless frames resume",
+            seen.frameless_ms / 1000
+        );
+    }
+    if steps.ended {
+        tracing::info!("stall: frames resumed after {} ms without one; the lease is closed", seen.frameless_ms);
+    }
+}
+
+#[cfg(test)]
+mod submission_stall_tests {
+    use super::*;
+
+    fn stalled(now_ms: u64, frameless_ms: u64, phase: u64, phase_ms: u64, pressure: bool, card_ms: u64) -> Seen {
+        let pressure = if pressure { Pressure::PastTarget } else { Pressure::None };
+        Seen { now_ms, frame_moved: false, frameless_ms, phase, phase_ms, pressure, card_ms }
+    }
+
+    #[test]
+    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
+        assert_eq!(parse_stall_s(None), 20);
+        assert_eq!(parse_stall_s(Some("30")), 30);
+        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
+        assert_eq!(parse_stall_s(Some("0 ")), 0);
+        assert_eq!(parse_stall_s(Some("soon")), 20);
+        assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
+
+    #[test]
+    fn nothing_is_fed_between_submissions_or_before_two_seconds_or_without_pressure_or_the_card() {
+        let mut stall = SubmissionStall::default();
+        assert_eq!(stall.see(stalled(10_000, 10_000, 0, 10_000, true, 10_000)), Steps::default());
+        assert_eq!(stall.see(stalled(10_000, 10_000, 3, 10_000, true, 10_000)), Steps::default());
+        assert_eq!(stall.see(stalled(10_000, 10_000, 1, 1_999, true, 10_000)), Steps::default());
+        assert_eq!(stall.see(stalled(10_000, 10_000, 1, 4_000, false, 1_999)), Steps::default());
+        assert!(!stall.fed);
+    }
+
+    #[test]
+    fn a_driver_paging_stall_is_fed_on_a_one_second_lease_and_said_once() {
+        let mut stall = SubmissionStall::default();
+        let first = stall.see(stalled(50_000, 3_000, 2, 2_500, false, 2_500));
+        assert_eq!(first, Steps { feed_until: 51_000, began: true, ..Steps::default() });
+        let later = stall.see(stalled(70_000, 23_000, 2, 22_500, false, 22_500));
+        assert_eq!(later, Steps { feed_until: 71_000, ..Steps::default() });
+        let pressured = stall.see(stalled(90_000, 43_000, 1, 3_000, true, 0));
+        assert_eq!(pressured.feed_until, 91_000);
+        assert!(!pressured.began);
+    }
+
+    #[test]
+    fn a_trim_is_asked_once_per_stall_after_five_seconds_preparing_under_pressure() {
+        let mut stall = SubmissionStall::default();
+        assert!(!stall.see(stalled(10_000, 10_000, 1, 4_999, true, 0)).trim);
+        assert!(!stall.see(stalled(10_000, 10_000, 1, 6_000, false, 6_000)).trim);
+        assert!(!stall.see(stalled(10_000, 10_000, 2, 6_000, true, 6_000)).trim);
+        let trimmed = stall.see(stalled(10_000, 10_000, 1, 5_000, true, 0));
+        assert!(trimmed.trim);
+        assert!(!stall.see(stalled(11_000, 11_000, 1, 6_000, true, 0)).trim);
+        stall.see(Seen { frame_moved: true, ..Seen::default() });
+        assert!(stall.see(stalled(20_000, 6_000, 1, 6_000, true, 0)).trim);
+    }
+
+    #[test]
+    fn the_feed_stops_at_120_seconds_without_a_frame_and_says_so_once() {
+        let mut stall = SubmissionStall::default();
+        assert_eq!(stall.see(stalled(100_000, 30_000, 2, 30_000, true, 30_000)).feed_until, 101_000);
+        assert_eq!(stall.see(stalled(189_600, 119_600, 2, 119_600, true, 119_600)).feed_until, 190_000);
+        let capped = stall.see(stalled(190_000, 120_000, 2, 120_000, true, 120_000));
+        assert_eq!(capped, Steps { capped: true, ..Steps::default() });
+        let after = stall.see(stalled(250_000, 180_000, 2, 180_000, true, 180_000));
+        assert_eq!(after, Steps::default());
+        assert!(stall.capped);
+    }
+
+    #[test]
+    fn a_wait_for_the_card_inside_a_driver_call_keeps_the_call_s_start() {
+        assert_eq!(noted_since(Doing::CardSubmit, 4_000, Doing::CardWait, 9_000), 4_000);
+        assert_eq!(noted_since(Doing::CardWait, 4_000, Doing::CardSubmit, 9_000), 4_000);
+        assert_eq!(noted_since(Doing::GuardsLock, 4_000, Doing::CardWait, 9_000), 9_000);
+        assert_eq!(noted_since(Doing::CardSubmit, 4_000, Doing::PipelineWait, 9_000), 9_000);
+    }
+
+    #[test]
+    fn the_memory_sample_presses_only_when_fresh_and_past_the_target_or_its_query_is_stuck() {
+        let sample = Sample::new();
+        assert_eq!(sample.pressure(60_000), Pressure::None);
+        sample.begin(10_000);
+        sample.end(Some(true), 10_010);
+        assert_eq!(sample.pressure(12_010), Pressure::PastTarget);
+        assert_eq!(sample.pressure(12_011), Pressure::None);
+        sample.begin(20_000);
+        assert_eq!(sample.pressure(21_999), Pressure::None);
+        assert_eq!(sample.pressure(22_000), Pressure::QueryStuck);
+        sample.end(Some(true), 22_100);
+        assert_eq!(sample.pressure(22_200), Pressure::PastTarget);
     }
 }

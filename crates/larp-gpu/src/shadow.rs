@@ -537,11 +537,25 @@ fn mark_card_dirty(
 /// range marked after this is either taken by the sweep or sets the hint
 /// again for the next one.
 fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
-    if !any_dirty.load(Ordering::Acquire) && active_sent.load(Ordering::Acquire) == 0 {
+    if !card_sweep_pending(any_dirty, active_sent) {
         return false;
     }
     any_dirty.swap(false, Ordering::AcqRel);
     true
+}
+
+/// [`card_sweep_due`]'s test alone, the hint left as it is: false means a
+/// sweep now finds nothing and changes nothing. A range marked after the
+/// test is the next sweep's, as one marked just after a sweep would be.
+fn card_sweep_pending(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
+    any_dirty.load(Ordering::Acquire) || active_sent.load(Ordering::Acquire) != 0
+}
+
+/// Whether [`card_dirty`] may find anything now, read without taking the
+/// hint: lets a submission with nothing else for the card skip the work
+/// it does only ahead of such a sweep ([`crate::host`]'s `card_before`).
+pub(crate) fn card_dirty_pending() -> bool {
+    card_sweep_pending(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
 }
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {

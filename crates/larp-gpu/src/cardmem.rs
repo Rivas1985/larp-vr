@@ -472,6 +472,7 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    check_wddm_spill_guard(card);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -901,6 +902,148 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+// WDDM spill guard + off-thread spare cache trimmer, adapted from
+// recompdev/tequila v0.4.0 / larp-more-better v0.6.3 (GPL-3.0-or-later).
+//
+// Applies to 7..=17 GiB dedicated GPUs (8/10/12/16 GB cards): when VRAM use
+// stays past the system's budget for SPILL_SUSTAINED_LOOKS consecutive frames,
+// trims spare layer caches on a dedicated worker thread (`larp-spill-trim`) so
+// no frame or submission waits for D3D12 heap releases, with a cooldown between
+// trims. Also called once per WDDM paging stall by `crate::stall`.
+
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+#[derive(Debug, Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPILL_TRIMS: AtomicU64 = AtomicU64::new(0);
+
+fn check_wddm_spill_guard(card: Option<Figures>) {
+    let Some(figures) = card else { return };
+    let dedicated = crate::host::made_host().map_or(0, |h| h.adapter_memory());
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "card memory: past the system's budget for {} frames, WDDM moves allocations to system RAM; \
+             trimming spare layer caches off-thread",
+            action.sustained
+        );
+    }
+    if action.trim && trim_spill_now() == SpillTrim::Started {
+        SPILL_TRIMS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Gives back what the layer holds only as spare caches (never the title's own
+/// memory or streamed textures) without taking the `MIPS` lock.
+fn trim_spill_caches() {
+    crate::heaps::trim_idle_card_spare();
+    crate::detile_gpu::trim_idle();
+    crate::ownedslab::sweep();
+    crate::rt::trim_live_tables();
+    crate::poolheap::trim_layouts();
+}
+
+struct SpillTrimRunning;
+
+impl Drop for SpillTrimRunning {
+    fn drop(&mut self) {
+        SPILL_TRIM_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What [`trim_spill_now`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrim {
+    Started,
+    StillRunning,
+    NoThread,
+}
+
+/// Starts the spare-cache spill trim on its own thread (`larp-spill-trim`),
+/// unless one is still running. Never waits for it.
+pub(crate) fn trim_spill_now() -> SpillTrim {
+    trim_spill_with(trim_spill_caches)
+}
+
+fn trim_spill_with(trim: fn()) -> SpillTrim {
+    if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return SpillTrim::StillRunning;
+    }
+    let running = SpillTrimRunning;
+    let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(move || {
+        let _running = running;
+        let started = std::time::Instant::now();
+        trim();
+        tracing::info!("card memory: the spill trim took {} ms", started.elapsed().as_millis());
+    });
+    match spawned {
+        Ok(_) => SpillTrim::Started,
+        Err(e) => {
+            tracing::warn!(error = %e, "card memory: no thread for the spill trim");
+            SpillTrim::NoThread
+        }
+    }
 }
 
 #[cfg(test)]

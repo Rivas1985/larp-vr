@@ -1388,6 +1388,7 @@ fn feeder() {
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || WARMING_CACHE.load(Ordering::Relaxed)
+                        || crate::stall::feeds_title_watchdog()
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title

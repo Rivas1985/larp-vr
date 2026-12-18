@@ -304,10 +304,11 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), Some(6));
-        assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
+        // < 16T (4C/8T, 6C/12T, 14T) -> built-in 5 workers (None); 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), None);
+        assert_eq!(default_workers(8, 12), None);
+        assert_eq!(default_workers(8, 14), None);
+        assert_eq!(default_workers(8, 15), None);
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -318,8 +319,8 @@ mod tests {
         assert_eq!(resolve_workers(Some("5"), 8, 16), None);
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
-        assert_eq!(resolve_workers(None, 8, 12), Some(6));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), None);
+        assert_eq!(resolve_workers(None, 8, 12), None);
     }
 
     #[test]
@@ -4613,19 +4614,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
-///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
-fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
+/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset
+/// (adapted from larp-more-better v0.6.3 / recompdev/tequila v0.4.0):
+/// - `< 16` logical processors (4C/8T, 6C/12T): keep the title's built-in `5`
+///   workers (`None`) to avoid oversubscribing 6-core CPUs and avoid partial
+///   6-worker RT BLAS drops.
+/// - `>= 16` logical processors (8C/16T, 6P+8E 20T, 12C/16C+): use `most` (`8`).
+fn default_workers(most: usize, logical_processors: usize) -> Option<usize> {
+    if most <= BUILT || logical_processors < 16 {
         return None;
     }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    Some(most)
 }
 
 /// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].

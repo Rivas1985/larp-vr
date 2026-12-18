@@ -1390,7 +1390,16 @@ static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
-    SUBMITTING[0].store(phase, Ordering::Relaxed);
+    SUBMITTING[0].store(phase, Ordering::Release);
+}
+
+/// The submitting thread's phase (0 between submissions, 1 preparing one,
+/// 2 waiting for the card to run one, 3 copying back) and how long it has
+/// been in it, in ms: for the submission stall lease (`crate::stall`).
+/// Ported from LMB v0.6.3 / Tequila v0.4.0 (GPL-3.0-or-later).
+pub(crate) fn submitting_phase() -> (u64, u64) {
+    let phase = SUBMITTING[0].load(Ordering::Acquire);
+    (phase, now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) / 1000)
 }
 
 /// What the submitting thread is doing now and for how long (the stall
@@ -2145,6 +2154,12 @@ fn vkd3d_reports_faults() -> Option<String> {
 // Retain the first initialization failure. Optional consumers may decline
 // GPU work, but the title cannot run its mandatory texture readbacks.
 static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
+
+/// The host once made, `None` before or where making it failed (the stall
+/// lease's card memory sample and spill guard).
+pub(crate) fn made_host() -> Option<&'static Host> {
+    HOST.get().and_then(|r| r.as_ref().ok())
+}
 
 #[cfg(test)]
 pub(crate) fn hardware_host_attempted() -> bool {
@@ -11093,7 +11108,12 @@ impl Host {
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self.flights(crate::queues::COMPUTE, 0, card_flights).flatten();
+        //
+        // Wanted only for sends below: with no copies, no declared writes
+        // and no card range marked or sent unmerged, there are none, and
+        // the sweep is not made either (Tequila v0.4.0 `card_dirty_pending`).
+        let due = !declared.is_empty() || !copies.is_empty() || crate::shadow::card_dirty_pending();
+        let air = due.then(|| self.flights(crate::queues::COMPUTE, 0, card_flights).flatten()).flatten();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -11104,7 +11124,7 @@ impl Host {
             }
             None => 0,
         };
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let mut dirty = if due { crate::shadow::card_dirty(sent_as) } else { Vec::new() };
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }
@@ -11701,7 +11721,12 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                crate::residency::execute(graphics, &lists);
+                {
+                    // A WDDM paging stall shows here: the driver making room
+                    // in the card's memory (the stall lease, `crate::stall`).
+                    let _note = crate::stall::doing(crate::stall::Doing::CardSubmit, lists.len() as u64);
+                    crate::residency::execute(graphics, &lists);
+                }
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
