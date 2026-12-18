@@ -4483,10 +4483,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
                 // The plugin masks its reconstructed endpoint, but DLSS can
                 // interpolate trails back onto that endpoint's foreground.
-                // Only apply the raw-eye overlay in vrstereo for on-foot hand bypass
-                // (`afw_near != 0`), NOT for the 1.35 m vehicle cockpit bypass (which
-                // uses head-pose camera reprojection in `pd_prepare.inl` instead).
-                let distance = if afw_near() != 0 { pd::bypass_distance() } else { 0.0 };
+                let distance = pd::bypass_distance();
                 let real_eyes = if pd_active && distance > 0.0 {
                     color_r.as_ref().map(|r| [&color, r])
                 } else { None };
