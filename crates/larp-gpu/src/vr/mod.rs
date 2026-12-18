@@ -3923,7 +3923,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         let q_r = stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q));
                         let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
                         atw_render_q = q_fresh;
-                        if post_selected { midpoint_q = Some(q_nlerp(q_stale, q_fresh, 0.5)); }
+                        if post_selected { midpoint_q = Some((q_stale, q_fresh)); }
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
                             let q_no_roll = |q: XrQuaternionf| {
                                 let (_, _, r) = quat_to_ypr(q);
@@ -4295,6 +4295,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let mut hybrid_active = false;
             let mut pd_active = false;
             let mut midpoint = false;
+            // Position of a generated pair between the two real pairs (1/2 at 2x; 1/3, 2/3 at 3x).
+            let mut midpoint_t = 0.5f32;
             let rec = (|| -> Result<bool, String> {
                 unsafe {
                     allocator.Reset().map_err(|e| format!("alloc reset: {e}"))?;
@@ -4319,6 +4321,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                             if asw_stale==0 { left=&hybrid_output.0; } else { right=Some(&hybrid_output.0); }
                             if let Some(pair)=&hybrid_output.1 {
                                 left=&pair[0];right=Some(&pair[1]);midpoint=true;
+                                midpoint_t=post.fraction();
                             }
                             c.asw_stale_eye=2;
                             c.flags |= 1<<16; // distinguish cached Hybrid and AFW images
@@ -4439,14 +4442,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let pinned = if projection == AFW_FG_STEREO && pd_active { selected_ids } else { None };
                 continuity.observe(pinned, frame.predicted_display_time);
                 stereo_holds += u32::from(held_stereo);
-                if post_selected { submitted_pair = Some((copy_val, midpoint)); }
+                // Each in-between pair of a 3x set counts as its own image.
+                let midpoint_k = if midpoint { (midpoint_t * 8.0).round() as u64 } else { 0 };
+                if post_selected { submitted_pair = Some((copy_val * 16 + midpoint_k, midpoint)); }
                 midpoint_time = midpoint.then_some(frame.predicted_display_time);
                 if post_selected && !midpoint && previous_midpoint.is_none() && copy_val == pace_last_copy {
                     repeated_real += 1;
                 }
                 if midpoint {
                     post_frames += 1;
-                    atw_render_q = midpoint_q.unwrap_or(atw_render_q);
+                    atw_render_q = midpoint_q.map_or(atw_render_q, |(a, b)| q_nlerp(a, b, midpoint_t));
                 }
                 gpu_inputs.extend(depth_snap.iter().cloned());
                 gpu_inputs.extend(afw_old.iter().cloned());

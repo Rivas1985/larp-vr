@@ -355,8 +355,17 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for. In VR's single-image modes (Depth 3D Parallel/Converged, Mono) with
+/// DLSS-FG allowed by the VR Frame Gen mode, the FPS lock decides it: a real frame plus its
+/// generated ones fill the lock's refreshes exactly (1/2 -> 2x, 1/3 -> 3x).
 fn asked() -> u32 {
+    if crate::vr::active() && !crate::vr::stereo_true() && crate::vr::ofxr_allow_dlssfg() {
+        match crate::vr::fps_lock_mode() {
+            1 => return 1,
+            2 => return 2,
+            _ => {}
+        }
+    }
     ASKED.load(Relaxed)
 }
 
@@ -478,6 +487,27 @@ pub fn prepare() -> Vec<String> {
     lines
 }
 
+/// The most frames NGX DLSS-G generates to one frame (`DLSSG.MultiFrameCountMax`), probed
+/// directly: the VR paths call NGX without Streamline.
+pub(crate) fn ngx_most_generated() -> Result<u32, String> {
+    let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
+    let _held = crate::dlss::lock();
+    let mut caps = std::ptr::null_mut();
+    // SAFETY: NGX capability probe under `crate::dlss::lock()`.
+    let result = unsafe { (ngx.get_capability)(&mut caps) };
+    if !crate::dlss::succeeded(result) || caps.is_null() {
+        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+    }
+    let map = crate::dlss::Map { params: caps, layout: ngx.layout };
+    let avail = map.get_i32(c"FrameGeneration.Available");
+    let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
+    unsafe { (ngx.destroy)(caps) };
+    if avail != Some(1) {
+        return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
+    }
+    Ok(most)
+}
+
 /// The most frames DLSS generates to one of the title's, or why it is not
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
@@ -486,22 +516,7 @@ fn available_dlss() -> Result<u32, String> {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
     if crate::vr::active() {
-        let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
-        let _held = crate::dlss::lock();
-        let mut caps = std::ptr::null_mut();
-        // SAFETY: NGX capability probe under `crate::dlss::lock()`.
-        let result = unsafe { (ngx.get_capability)(&mut caps) };
-        if !crate::dlss::succeeded(result) || caps.is_null() {
-            return Err(format!("NGX gave no capability parameters ({result:#x})"));
-        }
-        let map = crate::dlss::Map { params: caps, layout: ngx.layout };
-        let avail = map.get_i32(c"FrameGeneration.Available");
-        let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
-        unsafe { (ngx.destroy)(caps) };
-        if avail != Some(1) {
-            return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
-        }
-        return Ok(most);
+        return ngx_most_generated();
     }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
@@ -2444,7 +2459,9 @@ pub(crate) fn present(
     // Adapted from Rivas1985/larp-vr v0.9.12test.
     static LAST_HEADSET_SEQ: AtomicU64 = AtomicU64::new(0);
     let fg_on = target.1 > 0 || generated_each() > 0;
-    let synced = if fg_on { None } else { crate::vr::fps_lock_headset_frames() };
+    // Single-image VR modes (Depth 3D, Mono) with the title's own DLSS-FG are paced the same way:
+    // the real frame is released on the headset's frame, and its generated ones follow it.
+    let synced = if fg_on && crate::vr::stereo_true() { None } else { crate::vr::fps_lock_headset_frames() };
     if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
         let last = LAST_HEADSET_SEQ.load(Relaxed);
         let now_seq = crate::vr::headset_frame_seq();
