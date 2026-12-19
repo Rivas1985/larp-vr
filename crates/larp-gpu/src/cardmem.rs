@@ -215,13 +215,30 @@ fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
     card.filter(|f| f.budget != 0)
 }
 
+/// Extra VRAM headroom reserved beneath DXGI's reported budget when VR is
+/// active so SteamVR/VD compositor spikes and AFW/DLSS-FG buffers don't tip
+/// 12–16 GB cards over the WDDM paging cliff before the elastic streaming pool
+/// can react. Skipped on very small budgets (`<= 4 GiB`).
+fn vr_headroom_bytes(system: u64, vr_active: bool, afw_or_fg: bool) -> u64 {
+    if !vr_active || system <= 4 << 30 {
+        return 0;
+    }
+    let want = if afw_or_fg { 1024 << 20 } else { 640 << 20 };
+    want.min(system / 6)
+}
+
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let vr_active = crate::vr::active();
+    let afw_or_fg = vr_active && (crate::vr::afw_fg_selected() || crate::vr::afw_enabled());
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let vr_cap = system.saturating_sub(vr_headroom_bytes(system, vr_active, afw_or_fg));
+        Figures {
+            budget: if asked == 0 { vr_cap } else { vr_cap.min(asked) },
+            system,
+            used,
+        }
     })
 }
 
@@ -1337,5 +1354,14 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn vr_headroom_reserves_extra_margin_without_affecting_flatscreen_or_tiny_budgets() {
+        assert_eq!(vr_headroom_bytes(12 * GIB, false, true), 0);
+        assert_eq!(vr_headroom_bytes(4 * GIB, true, true), 0);
+        assert_eq!(vr_headroom_bytes(12 * GIB, true, false), 640 << 20);
+        assert_eq!(vr_headroom_bytes(12 * GIB, true, true), 1024 << 20);
+        assert_eq!(vr_headroom_bytes(5 * GIB, true, true), (5 * GIB) / 6);
     }
 }
