@@ -10,8 +10,8 @@ use slint::ComponentHandle;
 
 use crate::config::{LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
 use crate::updater::{
-    ReleaseInfo, download_and_install, fetch_latest_kerosene_tag, fetch_latest_release,
-    install_kerosene, is_update_available, remove_kerosene,
+    ReleaseInfo, cleanup_old_launcher, download_and_install, fetch_latest_kerosene_tag,
+    fetch_latest_release, install_kerosene, is_update_available, remove_kerosene,
 };
 
 slint::include_modules!();
@@ -217,6 +217,7 @@ fn restrict_launcher_dll_search() {
 
 fn main() -> Result<(), slint::PlatformError> {
     restrict_launcher_dll_search();
+    cleanup_old_launcher();
     let ui = MainWindow::new()?;
     let cfg = Arc::new(Mutex::new(LauncherConfig::load()));
     let latest_release: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
@@ -312,7 +313,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let Some(ui) = ui_weak2.upgrade() else { return };
                     ui.set_busy_updating(false);
                     match res {
-                        Ok(()) => {
+                        Ok(launcher_updated) => {
                             let mut c = cfg2.lock().unwrap();
                             c.installed_version = rel.tag.clone();
                             ui.set_installed_version(rel.tag.clone().into());
@@ -320,10 +321,33 @@ fn main() -> Result<(), slint::PlatformError> {
                             ui.set_has_puredark(c.has_puredark_afw());
                             ui.set_update_available(false);
                             ui.set_status_error(false);
-                            ui.set_status_text(
-                                format!("Successfully installed {} (shader cache preserved).", rel.tag)
+                            if launcher_updated {
+                                ui.set_status_text(
+                                    format!("Updated to {}! Restarting launcher...", rel.tag)
+                                        .into(),
+                                );
+                                if let Ok(exe) = std::env::current_exe() {
+                                    if std::process::Command::new(&exe).spawn().is_ok() {
+                                        let _ = slint::quit_event_loop();
+                                    } else {
+                                        ui.set_status_text(
+                                            format!(
+                                                "Updated to {}! Please restart the launcher.",
+                                                rel.tag
+                                            )
+                                            .into(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                ui.set_status_text(
+                                    format!(
+                                        "Successfully installed {} (shader cache preserved).",
+                                        rel.tag
+                                    )
                                     .into(),
-                            );
+                                );
+                            }
                         }
                         Err(e) => {
                             ui.set_status_error(true);

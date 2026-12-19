@@ -78,13 +78,76 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo> {
     })
 }
 
+fn append_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    std::path::PathBuf::from(s)
+}
+
+/// Removes leftover `<exe>.old` and `<exe>.new` files created by a previous self-update.
+pub fn cleanup_old_launcher() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = fs::remove_file(append_suffix(&exe, ".old"));
+    let _ = fs::remove_file(append_suffix(&exe, ".new"));
+}
+
+fn files_identical(a: &Path, b: &Path) -> Result<bool> {
+    let ma = fs::metadata(a)?;
+    let mb = fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = vec![0u8; 64 * 1024];
+    let mut bb = vec![0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Replaces the running launcher binary using Windows' rename-in-place pattern.
+/// Returns `Ok(true)` if the binary changed and was replaced.
+fn apply_self_update(current_exe: &Path, staged_new: &Path) -> Result<bool> {
+    if !staged_new.is_file() {
+        return Ok(false);
+    }
+    if files_identical(current_exe, staged_new).unwrap_or(false) {
+        let _ = fs::remove_file(staged_new);
+        return Ok(false);
+    }
+    let backup = append_suffix(current_exe, ".old");
+    let _ = fs::remove_file(&backup);
+    fs::rename(current_exe, &backup)
+        .with_context(|| format!("Failed to move running launcher to {}", backup.display()))?;
+    if let Err(e) = fs::rename(staged_new, current_exe) {
+        // Roll back so the user is never left without the launcher executable.
+        let _ = fs::rename(&backup, current_exe);
+        return Err(e).with_context(|| {
+            format!("Failed to install updated launcher to {}", current_exe.display())
+        });
+    }
+    Ok(true)
+}
+
 /// Downloads the standalone release zip and extracts it into `install_dir`,
-/// preserving `game_path.txt`, `PDAFWPlugin.dll`, and `%LOCALAPPDATA%\larp\cache`.
+/// preserving `game_path.txt`, `PDAFWPlugin.dll`, `xinput1_4.dll`, and `%LOCALAPPDATA%\larp\cache`.
+/// If the release contains a newer launcher executable, it is swapped in via rename-in-place
+/// and `Ok(true)` is returned so the caller can restart into the new binary.
 pub fn download_and_install<F>(
     release: &ReleaseInfo,
     install_dir: &Path,
     mut on_progress: F,
-) -> Result<()>
+) -> Result<bool>
 where
     F: FnMut(f32, String),
 {
@@ -136,26 +199,40 @@ where
     let mut archive = zip::ZipArchive::new(file).context("Invalid zip archive")?;
     let total_entries = archive.len().max(1);
 
-    // Never overwrite the currently running launcher binary or user's PDAFWPlugin.dll / game_path.txt
-    let current_exe_name = std::env::current_exe()
-        .ok()
+    // Stage any updated copy of the currently running launcher binary alongside it
+    // (same volume so rename-in-place is atomic on Windows), while preserving user files.
+    let current_exe = std::env::current_exe().ok();
+    let current_exe_name = current_exe
+        .as_ref()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+    let mut staged_launcher: Option<std::path::PathBuf> = None;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
+        let mut is_self_exe = false;
         if let Some(fname) = rel_path.file_name().and_then(|n| n.to_str()) {
             let lower = fname.to_ascii_lowercase();
             if lower == "game_path.txt" || lower == "pdafwplugin.dll" || lower == "xinput1_4.dll" {
                 continue;
             }
-            if current_exe_name.as_deref() == Some(lower.as_str()) {
-                continue;
+            if !entry.is_dir() && current_exe_name.as_deref() == Some(lower.as_str()) {
+                is_self_exe = true;
             }
         }
-        let dest = install_dir.join(&rel_path);
+        let dest = if is_self_exe {
+            if let Some(exe) = current_exe.as_ref() {
+                let staged = append_suffix(exe, ".new");
+                staged_launcher = Some(staged.clone());
+                staged
+            } else {
+                continue;
+            }
+        } else {
+            install_dir.join(&rel_path)
+        };
         if entry.is_dir() {
             fs::create_dir_all(&dest)?;
         } else {
@@ -181,14 +258,28 @@ where
 
     let _ = fs::remove_file(&tmp_zip);
     if !install_dir.join("larp.exe").is_file() {
+        if let Some(staged) = staged_launcher.as_ref() {
+            let _ = fs::remove_file(staged);
+        }
         bail!("Archive extracted, but larp.exe was not found in {}", install_dir.display());
     }
     fs::write(
         install_dir.join("larp-vr-version.txt"),
         format!("{}\r\n", release.tag),
     )?;
-    on_progress(1.0, format!("Updated to {}!", release.tag));
-    Ok(())
+    let mut launcher_updated = false;
+    if let (Some(exe), Some(staged)) = (current_exe.as_ref(), staged_launcher.as_ref()) {
+        launcher_updated = apply_self_update(exe, staged)?;
+    }
+    on_progress(
+        1.0,
+        if launcher_updated {
+            format!("Updated to {}! Restarting launcher...", release.tag)
+        } else {
+            format!("Updated to {}!", release.tag)
+        },
+    );
+    Ok(launcher_updated)
 }
 
 pub fn fetch_latest_kerosene_tag() -> Result<String> {
