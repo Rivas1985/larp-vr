@@ -94,6 +94,10 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_ANISOTROPY", "16");
     }
 
+    if cfg.skip_intro {
+        cmd.arg("--").arg("-skipToIIS");
+    }
+
     cmd.spawn()
         .with_context(|| format!("Failed to start {}", larp_exe.display()))?;
     Ok(())

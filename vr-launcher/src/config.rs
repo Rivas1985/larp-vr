@@ -56,6 +56,7 @@ pub struct LauncherConfig {
     pub mip_bias: i32,     // 0=auto-soft, 1=auto, 2=-1.0, 3=-1.5, 4=-2.0, 5=off
     pub ram_trim: i32,     // 0=auto, 1=always, 2=off
     pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
+    pub skip_intro: bool,  // -- -skipToIIS
 }
 
 impl Default for LauncherConfig {
@@ -102,6 +103,7 @@ impl Default for LauncherConfig {
             mip_bias: 0,
             ram_trim: 0,
             pose_export: false,
+            skip_intro: true,
         }
     }
 }
@@ -483,6 +485,7 @@ impl LauncherConfig {
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
         cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
+        cfg.skip_intro = get_i32(&env, "skip_intro", 1) != 0;
 
         cfg
     }
@@ -646,6 +649,7 @@ impl LauncherConfig {
                 ("mip_bias", self.mip_bias.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),
                 ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
+                ("skip_intro", if self.skip_intro { "1" } else { "0" }.to_string()),
             ],
         )?;
 

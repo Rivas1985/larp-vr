@@ -55,6 +55,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_roomstep(cfg.roomstep);
     ui.set_veh_tilt_pct(cfg.veh_tilt_pct);
     ui.set_pose_export(cfg.pose_export);
+    ui.set_skip_intro(cfg.skip_intro);
 
     let vr_res_idx = config::VR_RESOLUTIONS
         .iter()
@@ -105,6 +106,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.roomstep = ui.get_roomstep();
     cfg.veh_tilt_pct = ui.get_veh_tilt_pct();
     cfg.pose_export = ui.get_pose_export();
+    cfg.skip_intro = ui.get_skip_intro();
 
     cfg.vr_resolution = config::VR_RESOLUTIONS
         .get(ui.get_vr_resolution_idx() as usize)
