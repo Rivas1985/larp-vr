@@ -427,6 +427,29 @@ struct XrCompositionLayerProjection {
     views: *const XrCompositionLayerProjectionView,
 }
 
+const XR_TYPE_COMPOSITION_LAYER_QUAD: i32 = 36;
+const XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: XrFlags64 = 2;
+const XR_EYE_VISIBILITY_BOTH: i32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct XrExtent2Df {
+    width: f32,
+    height: f32,
+}
+
+#[repr(C)]
+struct XrCompositionLayerQuad {
+    ty: i32,
+    next: *const c_void,
+    layerFlags: XrFlags64,
+    space: XrSpace,
+    eyeVisibility: i32,
+    subImage: XrSwapchainSubImage,
+    pose: XrPosef,
+    size: XrExtent2Df,
+}
+
 #[repr(C)]
 struct XrFrameEndInfo {
     ty: i32,
@@ -903,6 +926,10 @@ pub struct OpenXrSession {
     fns: Functions,
     actions: Option<ControllerActions>,
     pub eyes: [EyeSwapchain; 2],
+    /// Optional lazily-allocated BGRA8 swapchain used to display ViceHook/Kerosene in VR.
+    quad: Option<EyeSwapchain>,
+    quad_visible: bool,
+    quad_aspect: f32,
     pub session_state: i32,
     pub session_running: bool,
     pub exit_requested: bool,
@@ -1349,6 +1376,9 @@ impl OpenXrSession {
             fns,
             actions,
             eyes: [left, right],
+            quad: None,
+            quad_visible: false,
+            quad_aspect: 16.0 / 9.0,
             session_state: XR_SESSION_STATE_UNKNOWN,
             session_running: false,
             exit_requested: false,
@@ -1546,6 +1576,130 @@ impl OpenXrSession {
         }))
     }
 
+    /// Ensures a lazily-allocated `B8G8R8A8_UNORM` quad swapchain matches `w x h`,
+    /// acquires & waits for the next writable image, and returns it.
+    pub fn acquire_quad_image(&mut self, w: u32, h: u32) -> Result<ID3D12Resource, String> {
+        let needs_create = match self.quad.as_ref() {
+            Some(q) => q.width != w || q.height != h,
+            None => true,
+        };
+        if needs_create {
+            if let Some(mut old) = self.quad.take() {
+                old.images.clear();
+                if old.handle != XR_NULL_HANDLE {
+                    unsafe {
+                        let _ = (self.fns.destroy_swapchain)(old.handle);
+                    }
+                }
+            }
+            let fmt = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+            let info = XrSwapchainCreateInfo {
+                ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
+                next: ptr::null(),
+                createFlags: 0,
+                usageFlags: XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT
+                    | XR_SWAPCHAIN_USAGE_SAMPLED_BIT
+                    | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                format: fmt.0 as i64,
+                sampleCount: 1,
+                width: w,
+                height: h,
+                faceCount: 1,
+                arraySize: 1,
+                mipCount: 1,
+            };
+            let mut handle: XrSwapchain = XR_NULL_HANDLE;
+            let r = unsafe { (self.fns.create_swapchain)(self.session, &info, &mut handle) };
+            if !xr_succeeded(r) || handle == XR_NULL_HANDLE {
+                return Err(format!("xrCreateSwapchain(quad {w}x{h}) failed: {r}"));
+            }
+            let mut img_count = 0u32;
+            let r = unsafe { (self.fns.enum_swapchain_images)(handle, 0, &mut img_count, ptr::null_mut()) };
+            if !xr_succeeded(r) || img_count == 0 {
+                unsafe { (self.fns.destroy_swapchain)(handle) };
+                return Err(format!("xrEnumerateSwapchainImages(quad) failed: {r}"));
+            }
+            let mut raw_imgs = vec![
+                XrSwapchainImageD3D12KHR {
+                    ty: XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR,
+                    next: ptr::null_mut(),
+                    texture: ptr::null_mut(),
+                };
+                img_count as usize
+            ];
+            let r = unsafe {
+                (self.fns.enum_swapchain_images)(
+                    handle,
+                    img_count,
+                    &mut img_count,
+                    raw_imgs.as_mut_ptr().cast(),
+                )
+            };
+            if !xr_succeeded(r) {
+                unsafe { (self.fns.destroy_swapchain)(handle) };
+                return Err(format!("xrEnumerateSwapchainImages(quad fill) failed: {r}"));
+            }
+            let mut images = Vec::with_capacity(img_count as usize);
+            for img in &raw_imgs {
+                if img.texture.is_null() {
+                    unsafe { (self.fns.destroy_swapchain)(handle) };
+                    return Err("OpenXR returned null quad swapchain image".into());
+                }
+                let res: ID3D12Resource = unsafe {
+                    ID3D12Resource::from_raw_borrowed(&img.texture)
+                        .ok_or_else(|| "invalid quad ID3D12Resource pointer".to_string())?
+                        .clone()
+                };
+                images.push(res);
+            }
+            super::vr_log(&format!("vr: OpenXR Kerosene quad swapchain created: {w}x{h}, fmt={}, images={}", fmt.0, images.len()));
+            self.quad = Some(EyeSwapchain {
+                handle,
+                width: w,
+                height: h,
+                format: fmt,
+                uav_capable: false,
+                images,
+            });
+        }
+        let q = self.quad.as_ref().ok_or("quad swapchain missing")?;
+        let mut idx = 0u32;
+        let acq = XrSwapchainImageAcquireInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, next: ptr::null() };
+        let r = unsafe { (self.fns.acquire_swapchain_image)(q.handle, &acq, &mut idx) };
+        if !xr_succeeded(r) {
+            return Err(format!("xrAcquireSwapchainImage(quad) failed: {r}"));
+        }
+        let wait = XrSwapchainImageWaitInfo {
+            ty: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
+            next: ptr::null(),
+            timeout: 100_000_000,
+        };
+        let r = unsafe { (self.fns.wait_swapchain_image)(q.handle, &wait) };
+        if !xr_succeeded(r) {
+            let rel = XrSwapchainImageReleaseInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, next: ptr::null() };
+            let _ = unsafe { (self.fns.release_swapchain_image)(q.handle, &rel) };
+            return Err(format!("xrWaitSwapchainImage(quad) failed: {r}"));
+        }
+        q.images
+            .get(idx as usize)
+            .cloned()
+            .ok_or_else(|| format!("quad image index {idx} out of range"))
+    }
+
+    pub fn release_quad_image(&mut self) {
+        if let Some(ref q) = self.quad {
+            let rel = XrSwapchainImageReleaseInfo { ty: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, next: ptr::null() };
+            let _ = unsafe { (self.fns.release_swapchain_image)(q.handle, &rel) };
+        }
+    }
+
+    pub fn set_quad_visible(&mut self, visible: bool, aspect: f32) {
+        self.quad_visible = visible;
+        if aspect.is_finite() && aspect > 0.2 && aspect < 5.0 {
+            self.quad_aspect = aspect;
+        }
+    }
+
     /// Releases both eye swapchain images and submits the single opaque projection layer to OpenXR.
     /// `render_poses` are the head poses the stereo pair was warped from so OpenXR's
     /// native reprojection corrects only the residual rotation since rendering.
@@ -1581,14 +1735,47 @@ impl OpenXrSession {
             viewCount: 2,
             views: proj_views.as_ptr(),
         };
-        let layer_ptr = ptr::from_ref(&proj_layer).cast::<XrCompositionLayerBaseHeader>();
+        let proj_ptr = ptr::from_ref(&proj_layer).cast::<XrCompositionLayerBaseHeader>();
+        let quad_layer = self.quad.as_ref().map(|q| {
+            let w = 1.45f32;
+            let h = (w / self.quad_aspect.max(0.5)).clamp(0.4, 1.45);
+            XrCompositionLayerQuad {
+                ty: XR_TYPE_COMPOSITION_LAYER_QUAD,
+                next: ptr::null(),
+                layerFlags: XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                space: self.view_space,
+                eyeVisibility: XR_EYE_VISIBILITY_BOTH,
+                subImage: XrSwapchainSubImage {
+                    swapchain: q.handle,
+                    imageRect: XrRect2Di {
+                        offset: XrOffset2Di { x: 0, y: 0 },
+                        extent: XrExtent2Di { width: q.width as i32, height: q.height as i32 },
+                    },
+                    imageArrayIndex: 0,
+                },
+                pose: XrPosef {
+                    orientation: XrQuaternionf::IDENTITY,
+                    position: XrVector3f { x: 0.0, y: 0.0, z: -1.35 },
+                },
+                size: XrExtent2Df { width: w, height: h },
+            }
+        });
+        let mut layer_ptrs: [*const XrCompositionLayerBaseHeader; 2] = [proj_ptr, ptr::null()];
+        let mut layer_count = 1u32;
+        if self.quad_visible
+            && self.view_space != XR_NULL_HANDLE
+            && let Some(ref ql) = quad_layer
+        {
+            layer_ptrs[1] = ptr::from_ref(ql).cast::<XrCompositionLayerBaseHeader>();
+            layer_count = 2;
+        }
         let end_info = XrFrameEndInfo {
             ty: XR_TYPE_FRAME_END_INFO,
             next: ptr::null(),
             displayTime: frame.predicted_display_time,
             environmentBlendMode: XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
-            layerCount: 1,
-            layers: &layer_ptr,
+            layerCount: layer_count,
+            layers: layer_ptrs.as_ptr(),
         };
         let r = unsafe { (self.fns.end_frame)(self.session, &end_info) };
         if !xr_succeeded(r) {
@@ -2156,6 +2343,12 @@ fn init_controller_actions(
 impl Drop for OpenXrSession {
     fn drop(&mut self) {
         unsafe {
+            if let Some(mut q) = self.quad.take() {
+                q.images.clear();
+                if q.handle != XR_NULL_HANDLE {
+                    let _ = (self.fns.destroy_swapchain)(q.handle);
+                }
+            }
             for e in &mut self.eyes {
                 e.images.clear();
                 if e.handle != XR_NULL_HANDLE {

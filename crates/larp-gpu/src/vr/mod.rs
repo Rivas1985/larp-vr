@@ -12,6 +12,7 @@
 //! at the headset's native refresh rate.
 
 pub mod openxr;
+mod kerosene_overlay;
 mod stereo;
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
@@ -3030,6 +3031,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut aim_shift_cur: f32 = 0.0;
     let mut aim_shift_ms: u64 = 0;
     let mut warp_cache_hits: u64 = 0;
+    let mut kerosene = kerosene_overlay::KeroseneOverlayState::default();
 
     loop {
         if xr.exit_requested {
@@ -4369,6 +4371,25 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 afw_baseline: baseline,
             };
 
+            let kerosene_upload = if kerosene.poll() {
+                let (kw, kh) = kerosene.dims();
+                match xr.acquire_quad_image(kw, kh) {
+                    Ok(q_tex) => Some(q_tex),
+                    Err(e) => {
+                        vr_log(&format!("vr: Kerosene quad acquire failed: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if kerosene.visible() {
+                let (kw, kh) = kerosene.dims();
+                xr.set_quad_visible(true, kw as f32 / kh.max(1) as f32);
+            } else {
+                xr.set_quad_visible(false, 1.0);
+            }
+
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
             let xr_eye_r = &xr.eyes[1].images[frame.image_indices[1] as usize];
             let depth_seq = depth_snap.as_ref().map_or(0, |d| d.seq);
@@ -4510,9 +4531,18 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if midpoint { 0 } else { copy_val },
                     depth_seq,
                 )?;
+                if let Some(ref q_tex) = kerosene_upload
+                    && let Err(e) = kerosene.upload_to(&device, &list, q_tex)
+                {
+                    vr_log(&format!("vr: Kerosene overlay upload failed: {e}"));
+                }
                 unsafe { list.Close().map_err(|e| format!("list close: {e}"))? };
                 Ok(hit)
             })();
+
+            if kerosene_upload.is_some() {
+                xr.release_quad_image();
+            }
 
             match rec {
                 Err(e) => {

@@ -3027,8 +3027,9 @@ mod host {
         );
         buttons |= pointed.buttons;
         // VR shortcut for Kerosene mod menu (RB + D-Pad Left on XInput):
-        // Kerosene reads XInput directly, which VR motion controllers bypass,
-        // so pulse VK_F4 on the rising edge of Right Grip + D-Pad Left.
+        // Kerosene polls VK_F4 on its script thread (~15-30 Hz) and reads XInput
+        // directly (bypassed by OpenXR controllers), so hold VK_F4 for 100 ms on
+        // the rising edge of Right Grip + D-Pad Left so it is reliably detected.
         {
             static KEROSENE_CHORD: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -3036,14 +3037,16 @@ mod host {
             if chord {
                 buttons &= !LEFT;
                 if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    larp_gpu::vr::log_msg("vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4)");
                     #[cfg(windows)]
-                    unsafe {
+                    let _ = std::thread::Builder::new().name("vr-kerosene-f4".into()).spawn(|| unsafe {
                         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                             KEYEVENTF_KEYUP, VK_F4, keybd_event,
                         };
                         keybd_event(VK_F4 as u8, 0, 0, 0);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
                         keybd_event(VK_F4 as u8, 0, KEYEVENTF_KEYUP, 0);
-                    }
+                    });
                 }
             } else {
                 KEROSENE_CHORD.store(false, std::sync::atomic::Ordering::Release);
