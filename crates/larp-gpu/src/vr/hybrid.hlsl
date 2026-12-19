@@ -20,8 +20,11 @@ RWTexture2D<float> currentZ:register(u2);
 RWTexture2D<float> otherZ:register(u3);
 SamplerState linearClamp:register(s0);
 // `jittered` carries two values: the motion-vector jitter flag and the cockpit cutoff.
-float jitFlag() { return fmod(jittered,2.0); }
-float nearCutoff() { return floor(jittered*0.5)*1e-5; }
+// A negative value, -(packed + 0.5), also asks ClearMap for camera motion vectors.
+bool cameraVectors() { return jittered<0; }
+float packedFlags() { return jittered<0 ? -jittered-0.5 : jittered; }
+float jitFlag() { return fmod(packedFlags(),2.0); }
+float nearCutoff() { return floor(packedFlags()*0.5)*1e-5; }
 float invZ(float d) {
     return saturate(inverted>0 ? d : 1-d*(1-nearZ/farZ));
 }
@@ -29,7 +32,24 @@ float invZ(float d) {
 void ClearMap(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=width || tid.y>=height)return;
     winner[tid.xy]=0;
-    if(withFG>0) outputColor[tid.xy]=0; // full resolution zero velocity for DLSS optical flow
+    // ClearMap writes the DLSS-G velocity texture through this slot: zero (optical flow only),
+    // or the head/camera motion of each pixel back to this eye's previous frame, in output
+    // pixels, from the newest view's depth. Far scenery (trees against the sky) has almost no
+    // disparity, so one field serves both eyes there.
+    float2 mv=0;
+    [branch] if(withFG>0 && cameraVectors() && hasCamera>0) {
+        float2 uv=(float2(tid.xy)+0.5)/float2(width,height);
+        int2 at=clamp(int2(uv*activeSize-jitter),0,int2(activeSize)-1);
+        float z=invZ(depth.Load(int3(at,0)));
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(z/nearZ);
+        if(-moved.z>0.05) {
+            float2 old=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
+            mv=(old-uv)*float2(width,height);
+        }
+    }
+    if(withFG>0) outputColor[tid.xy]=float4(mv,0,0);
 }
 [numthreads(8,8,1)]
 void Project(uint3 tid:SV_DispatchThreadID) {

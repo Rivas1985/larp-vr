@@ -51,6 +51,9 @@ pub(crate) struct Pair<'a> {
     pub current: usize,
     pub baseline: f32,
     pub seq: u64,
+    /// `motion` holds camera-reprojected vectors in output pixels (Kestrel Hybrid option);
+    /// otherwise it is zero and DLSS-G interpolates on optical flow alone.
+    pub vectors: bool,
 }
 
 #[derive(Default)]
@@ -177,7 +180,7 @@ impl Interpolator {
             }),
             render: size,
             vectors_size: size,
-            vectors_scale: [0.0; 2],
+            vectors_scale: if pair.vectors { [1.0; 2] } else { [0.0; 2] },
             jitter: [0.0; 2],
             reset: false,
             planes: [pair.camera.near, pair.camera.far],
@@ -280,7 +283,7 @@ impl Interpolator {
                     n,
                     k,
                     previous.is_none(),
-                    true,
+                    !pair.vectors,
                 );
                 if res.is_err() {
                     break;
@@ -390,6 +393,7 @@ mod tests {
                         current: seq as usize % 2,
                         baseline,
                         seq,
+                        vectors: false,
                     },
                 );
                 list.Close().unwrap();

@@ -125,6 +125,18 @@ impl Hybrid {
             post.is_some(),
         );
         let t = &state.textures;
+        // Same camera-history test as `params[22]` below.
+        let mv_on = crate::vr::hybrid_fg_mv() != 0
+            && post.is_some()
+            && match (d.cam_mtx, old.cam_mtx) {
+                (Some(a), Some(b)) => {
+                    let base = if current == 0 { c.afw_baseline } else { -c.afw_baseline };
+                    let diff: [f32; 3] = std::array::from_fn(|i| a[3][i] + base * a[0][i] - b[3][i]);
+                    let dot = |x: &[f32], y: &[f32]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+                    old.seq != d.seq && dot(&diff, &diff) < 4. && dot(&a[2], &b[2]) > 0.90
+                }
+                _ => false,
+            };
         if state.cached != Some(key) {
             let mut params = [0f32; 32];
             params[0] = f32::from_bits(w);
@@ -175,6 +187,11 @@ impl Hybrid {
                         _ => 3.,
                     };
                 }
+            }
+            // Camera-reprojected motion vectors for DLSS-G (option, needs camera history):
+            // flagged by a negative `jittered` slot, -(packed + 0.5).
+            if mv_on {
+                params[31] = -(params[31] + 0.5);
             }
             // Each dispatch table is immutable until the worker fence retires.
             unsafe {
@@ -259,6 +276,7 @@ impl Hybrid {
                     current,
                     baseline: c.afw_baseline,
                     seq: d.seq,
+                    vectors: mv_on,
                     camera: crate::dlssfg::Camera {
                         matrix,
                         near: d.near,

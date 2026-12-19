@@ -187,5 +187,6 @@ pub(super) fn interpolate(
             fov_degrees: d.fov_rad.to_degrees(), aspect: c.src_w as f32 / c.src_h as f32,
         },
         current, baseline: c.afw_baseline, seq: d.seq,
+        vectors: false,
     })
 }

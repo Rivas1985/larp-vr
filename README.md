@@ -12,6 +12,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 ## LarpCity VR 0.9.27 (beta, on larp-vr v0.9.26)
 
 - **Kestrel Hybrid: car mirrors and cockpit no longer jump sideways.** With **Disable AFW in Vehicle** On (the default), anything in the car closer than 1.35 m (dashboard, pillars, rear-view and side mirrors) now comes from that eye's own last real view, turned with the head, the same bypass PureDark AFW uses. Projecting the other eye moved a mirror's reflection by the mirror's own disparity, so it alternated left and right every frame.
+- **Experimental: F10 > VR Advanced > Hybrid FG motion vectors.** Kestrel Hybrid + DLSS FG fed DLSS-G zero motion vectors, so it interpolated on optical flow alone, which leaves halos and flicker on trees and thin objects against the sky. **On (Camera Vectors)** gives it each pixel's motion from the head/camera movement and depth. Off by default until tested.
 - **Cutscenes and menus get DLSS FG in AFW/Hybrid + DLSS FG on cards with 20 GB or more.** v0.9.26 skipped it there to save the VRAM of a third DLSS-G feature, which 16 GB cards need. On 20 GB+ cards it fits, and cutscenes no longer run at a half or third of the refresh with repeated frames.
 
 ## New in v0.9.8
