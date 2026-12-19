@@ -64,6 +64,23 @@ void Project(uint3 tid:SV_DispatchThreadID) {
     float2 sampleAt=clamp(uv*activeSize-jitter,0.5,activeSize-0.5);
     float filtered=invZ(depth.SampleLevel(linearClamp,sampleAt/float2(dw,dh),0));
     if(abs(filtered-z)<max(0.00001,0.025*z)) z=filtered;
+    else {
+        // A silhouette crosses this pixel's 2x2 depth texels. The depth buffer is coarser than
+        // the upscaled color, so the nearest texel often belongs to the other side: the edge of
+        // a baluster, branch or wire then moved with the background (or the reverse) and split
+        // off as a flickering fringe. Give the pixel the depth of the texel whose color it
+        // resembles most, so edge pixels move with the surface they show.
+        float3 c=latest.Load(int3(tid.xy,0)).rgb;
+        int2 b=int2(floor(sampleAt-0.5));
+        float bestErr=1e9;
+        [unroll] for(int k=0;k<4;k++) {
+            int2 t=clamp(b+int2(k&1,k>>1),0,int2(activeSize)-1);
+            float2 tuv=(float2(t)+0.5+jitter)/activeSize;
+            float3 d3=latest.SampleLevel(linearClamp,tuv,0).rgb-c;
+            float e=dot(d3,d3);
+            if(e<bestErr) { bestErr=e; z=invZ(depth.Load(int3(t,0))); }
+        }
+    }
     if(withFG>0) currentZ[tid.xy]=z;
     float dest=tid.x+shift*z;
     int x=int(floor(dest+0.5));
