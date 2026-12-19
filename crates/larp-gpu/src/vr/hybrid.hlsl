@@ -404,6 +404,26 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
             return;
         }
     }
+    // Far scenery (trees, palms, wires and poles against the sky) moves less than a few pixels
+    // between the eyes. The depth buffer is coarser than the upscaled color, so a 1-px wire or a
+    // leaf edge mixes its own depth with the sky's: point-splatting then shifted neighbouring
+    // pixels of one wire by different whole pixels, breaking it into dashes and leaving a
+    // flickering fringe around foliage. Where the nearest depth around this pixel shifts by under
+    // 2.5 px, sample the newest view backwards with that one shift: thin detail moves together.
+    {
+        float zMax=0;
+        [unroll] for(int oy=-2;oy<=2;oy+=2) {
+            [unroll] for(int ox=-3;ox<=3;ox+=3) {
+                zMax=max(zMax,readSrcZ(int2(tid.xy)+int2(ox,oy)));
+            }
+        }
+        float d=shift*zMax;
+        [branch] if(abs(d)<2.5) {
+            outputColor[tid.xy]=latest.SampleLevel(linearClamp,float2((float(tid.x)+0.5-d)/size.x,uv.y),0);
+            if(withFG>0) otherZ[tid.xy]=zMax;
+            return;
+        }
+    }
     uint key=winner[tid.xy];
     if(key!=0) {
         float z=((key>>14)-1u)/262142.0;
