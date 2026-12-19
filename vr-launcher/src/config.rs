@@ -659,4 +659,9 @@ impl LauncherConfig {
     pub fn has_puredark_afw(&self) -> bool {
         self.install_dir.join("PDAFWPlugin.dll").is_file()
     }
+
+    pub fn has_kerosene(&self) -> bool {
+        self.install_dir.join("xinput1_4.dll").is_file()
+            && self.install_dir.join("mods").join("Kerosene.asi").is_file()
+    }
 }

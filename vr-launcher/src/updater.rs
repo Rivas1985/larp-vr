@@ -7,6 +7,8 @@ use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/egaliTechnology/larp-vr/releases/latest";
+const KEROSENE_RELEASE_API: &str =
+    "https://api.github.com/repos/ACDevkit/Kerosene/releases/latest";
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -146,7 +148,7 @@ where
         };
         if let Some(fname) = rel_path.file_name().and_then(|n| n.to_str()) {
             let lower = fname.to_ascii_lowercase();
-            if lower == "game_path.txt" || lower == "pdafwplugin.dll" {
+            if lower == "game_path.txt" || lower == "pdafwplugin.dll" || lower == "xinput1_4.dll" {
                 continue;
             }
             if current_exe_name.as_deref() == Some(lower.as_str()) {
@@ -186,5 +188,157 @@ where
         format!("{}\r\n", release.tag),
     )?;
     on_progress(1.0, format!("Updated to {}!", release.tag));
+    Ok(())
+}
+
+/// Downloads and installs the optional Kerosene mod menu (kerosene.gg / ViceHook)
+/// for `larp` into `install_dir`: places `xinput1_4.dll` beside `larp.exe` and
+/// `ViceHook.dll`, `Kerosene.asi`, and `Kerosene/` inside `install_dir\mods\`.
+pub fn install_kerosene<F>(install_dir: &Path, mut on_progress: F) -> Result<String>
+where
+    F: FnMut(f32, String),
+{
+    fs::create_dir_all(install_dir)
+        .with_context(|| format!("create install dir {}", install_dir.display()))?;
+
+    on_progress(0.05, "Checking latest Kerosene release...".to_string());
+    let mut resp = ureq::get(KEROSENE_RELEASE_API)
+        .header("User-Agent", "larp-vr-launcher/0.1")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("Failed to reach Kerosene GitHub Releases API")?;
+
+    let gh: GhRelease = resp
+        .body_mut()
+        .read_json()
+        .context("Failed to parse Kerosene release JSON")?;
+
+    let asset = gh
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with("-larp.zip"))
+        .context("No larp-compatible zip asset found on latest Kerosene release")?;
+
+    let tmp_zip = install_dir.join(".kerosene-install.tmp.zip");
+    on_progress(0.12, format!("Downloading {}...", asset.name));
+
+    let dl = ureq::get(&asset.browser_download_url)
+        .header("User-Agent", "larp-vr-launcher/0.1")
+        .call()
+        .context("Failed to download Kerosene archive")?;
+
+    let total = dl
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(asset.size);
+
+    let mut reader = dl.into_body().into_reader();
+    let mut out = File::create(&tmp_zip).context("Create temporary Kerosene zip")?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).context("Read Kerosene download stream")?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).context("Write temporary Kerosene zip")?;
+        done += n as u64;
+        if total > 0 {
+            let frac = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            on_progress(
+                0.12 + frac * 0.58,
+                format!(
+                    "Downloading {} ({:.1} / {:.1} MB)...",
+                    asset.name,
+                    done as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                ),
+            );
+        }
+    }
+    drop(out);
+
+    on_progress(0.72, format!("Extracting Kerosene {}...", gh.tag_name));
+    let file = File::open(&tmp_zip).context("Open downloaded Kerosene zip")?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid Kerosene zip archive")?;
+    let total_entries = archive.len().max(1);
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let norm = rel_path.to_string_lossy().replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+
+        // Kerosene's larp zip ships `bin/xinput1_4.dll` for bin\larp.exe layouts;
+        // LARP-VR keeps larp.exe at the root of install_dir, so place the loader beside it.
+        let dest = if lower == "bin/xinput1_4.dll" {
+            install_dir.join("xinput1_4.dll")
+        } else if lower.starts_with("mods/") {
+            install_dir.join(&rel_path)
+        } else {
+            continue;
+        };
+
+        if entry.is_dir() {
+            fs::create_dir_all(&dest)?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut dst_file = File::create(&dest).with_context(|| {
+                format!(
+                    "Could not write {} (is larp.exe still running?)",
+                    dest.display()
+                )
+            })?;
+            std::io::copy(&mut entry, &mut dst_file)?;
+        }
+        if i % 8 == 0 || i + 1 == total_entries {
+            let frac = (i + 1) as f32 / total_entries as f32;
+            on_progress(
+                0.72 + frac * 0.26,
+                format!("Extracting Kerosene ({}/{})...", i + 1, total_entries),
+            );
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_zip);
+    if !install_dir.join("xinput1_4.dll").is_file()
+        || !install_dir.join("mods").join("Kerosene.asi").is_file()
+    {
+        bail!("Kerosene extraction completed, but expected loader/plugin files were missing.");
+    }
+    on_progress(1.0, format!("Installed Kerosene {}!", gh.tag_name));
+    Ok(gh.tag_name)
+}
+
+/// Removes Kerosene & ViceHook from `install_dir` (preserves unrelated user addons if any).
+pub fn remove_kerosene(install_dir: &Path) -> Result<()> {
+    let loader = install_dir.join("xinput1_4.dll");
+    if loader.is_file() {
+        fs::remove_file(&loader).context("Could not remove xinput1_4.dll (is larp.exe running?)")?;
+    }
+    let mods = install_dir.join("mods");
+    for name in ["ViceHook.dll", "Kerosene.asi", "ViceHook.log", "ViceHookLoader.log"] {
+        let p = mods.join(name);
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    let kdir = mods.join("Kerosene");
+    if kdir.is_dir() {
+        let _ = fs::remove_dir_all(kdir);
+    }
+    if mods.is_dir()
+        && fs::read_dir(&mods)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&mods);
+    }
     Ok(())
 }

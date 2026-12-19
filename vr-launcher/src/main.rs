@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use slint::ComponentHandle;
 
 use crate::config::{LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
-use crate::updater::{ReleaseInfo, download_and_install, fetch_latest_release, is_update_available};
+use crate::updater::{
+    ReleaseInfo, download_and_install, fetch_latest_release, install_kerosene,
+    is_update_available, remove_kerosene,
+};
 
 slint::include_modules!();
 
@@ -19,6 +22,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_game_dir_ok(game_dir_valid(&cfg.game_dir));
     ui.set_has_larp_exe(cfg.has_larp_exe());
     ui.set_has_puredark(cfg.has_puredark_afw());
+    ui.set_has_kerosene(cfg.has_kerosene());
     ui.set_installed_version(
         if cfg.installed_version.is_empty() {
             "Not installed".to_string()
@@ -306,6 +310,69 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_status_text(format!("{e}").into());
                 }
             }
+        });
+    }
+
+    // Install / Remove optional Kerosene mod menu (kerosene.gg / ViceHook)
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        ui.on_install_kerosene(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let (install_dir, installed) = {
+                let c = cfg.lock().unwrap();
+                (c.install_dir.clone(), c.has_kerosene())
+            };
+            if installed {
+                match remove_kerosene(&install_dir) {
+                    Ok(()) => {
+                        ui.set_has_kerosene(false);
+                        ui.set_status_error(false);
+                        ui.set_status_text("Removed Kerosene & ViceHook from install folder.".into());
+                    }
+                    Err(e) => {
+                        ui.set_status_error(true);
+                        ui.set_status_text(format!("Failed to remove Kerosene: {e:#}").into());
+                    }
+                }
+                return;
+            }
+            ui.set_busy_updating(true);
+            ui.set_update_progress(0.05);
+            ui.set_update_progress_text("Preparing Kerosene install...".into());
+            ui.set_status_error(false);
+            ui.set_status_text("Downloading Kerosene mod menu (kerosene.gg)...".into());
+
+            let ui_weak_bg = ui_weak.clone();
+            std::thread::spawn(move || {
+                let res = install_kerosene(&install_dir, |frac, msg| {
+                    let ui_p = ui_weak_bg.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_p.upgrade() {
+                            ui.set_update_progress(frac);
+                            ui.set_update_progress_text(msg.into());
+                        }
+                    });
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak_bg.upgrade() else { return };
+                    ui.set_busy_updating(false);
+                    match res {
+                        Ok(tag) => {
+                            ui.set_has_kerosene(true);
+                            ui.set_status_error(false);
+                            ui.set_status_text(
+                                format!("Installed Kerosene {tag}! Press F4 in-game to open.")
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_status_error(true);
+                            ui.set_status_text(format!("Kerosene install failed: {e:#}").into());
+                        }
+                    }
+                });
+            });
         });
     }
 

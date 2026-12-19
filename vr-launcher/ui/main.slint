@@ -126,6 +126,7 @@ export component MainWindow inherits Window {
     in-out property <bool> game-dir-ok: false;
     in-out property <bool> has-larp-exe: false;
     in-out property <bool> has-puredark: false;
+    in-out property <bool> has-kerosene: false;
     in-out property <string> installed-version: "Checking...";
     in-out property <string> latest-version: "Checking...";
     in-out property <string> release-notes: "Checking GitHub for the latest release...";
@@ -180,6 +181,7 @@ export component MainWindow inherits Window {
     callback check-updates();
     callback install-update();
     callback install-puredark();
+    callback install-kerosene();
     callback save-settings();
     callback launch-vr();
     callback launch-flat();
@@ -338,10 +340,10 @@ export component MainWindow inherits Window {
                             }
 
                             HorizontalLayout {
-                                spacing: 8px;
+                                spacing: 6px;
                                 ActionButton {
-                                    width: 120px;
-                                    label: root.has-puredark ? "PureDark AFW ✓" : "Install AFW";
+                                    width: 108px;
+                                    label: root.has-puredark ? "AFW ✓" : "Install AFW";
                                     fill: root.has-puredark ? Theme.green-fill : Theme.panel-alt;
                                     border: root.has-puredark ? Theme.green-border : Theme.stroke;
                                     label-color: root.has-puredark ? Theme.green : Theme.text;
@@ -349,13 +351,22 @@ export component MainWindow inherits Window {
                                     clicked => { root.install-puredark(); }
                                 }
                                 ActionButton {
-                                    width: 118px;
+                                    width: 104px;
+                                    label: root.has-kerosene ? "Kerosene ✓" : "Kerosene";
+                                    fill: root.has-kerosene ? Theme.green-fill : Theme.panel-alt;
+                                    border: root.has-kerosene ? Theme.green-border : Theme.stroke;
+                                    label-color: root.has-kerosene ? Theme.green : Theme.text;
+                                    enabled: !root.busy-updating && root.has-larp-exe;
+                                    clicked => { root.install-kerosene(); }
+                                }
+                                ActionButton {
+                                    width: 108px;
                                     label: "Check Updates";
                                     enabled: !root.busy-updating;
                                     clicked => { root.check-updates(); }
                                 }
                                 ActionButton {
-                                    width: 144px;
+                                    width: 134px;
                                     label: !root.has-larp-exe ? "Install Latest"
                                         : root.update-available ? ("Update to " + root.latest-version)
                                         : "Reinstall " + root.latest-version;

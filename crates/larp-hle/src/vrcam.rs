@@ -86,6 +86,112 @@ fn rot_z(v: [f32; 4], cos_y: f32, sin_y: f32) -> [f32; 4] {
     ]
 }
 
+#[inline]
+fn norm3(v: [f32; 4]) -> Option<[f32; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-5 && len.is_finite() {
+        Some([v[0] / len, v[1] / len, v[2] / len])
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Computes the VR camera basis inside a vehicle/aircraft, inheriting BOTH
+/// pitch and roll scaled by `tilt_scale` (`LARP_VR_VEH_TILT`, default `1.0`).
+/// Applies OpenXR head `(yaw, pitch)` in the cockpit's local frame so looking
+/// left/right/up/down stays aligned with the banked cabin and never suffers
+/// gimbal lock during steep climbs, dives, or inverted flight.
+fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32) -> Option<[[f32; 4]; 3]> {
+    let r_g = norm3(f[0])?;
+    let f_g = norm3(f[1])?;
+    let u_g = norm3(f[2])?;
+    let scale = tilt_scale.clamp(0.0, 1.0);
+
+    let (r0, f0, u0) = if scale >= 0.999 {
+        (r_g, f_g, u_g)
+    } else {
+        let hlen = (f_g[0] * f_g[0] + f_g[1] * f_g[1]).sqrt();
+        if hlen <= 1e-4 {
+            (r_g, f_g, u_g)
+        } else {
+            let hfwd = [f_g[0] / hlen, f_g[1] / hlen, 0.0];
+            let hright = [hfwd[1], -hfwd[0], 0.0];
+            let hup = [0.0, 0.0, 1.0];
+            if scale <= 0.001 {
+                (hright, hfwd, hup)
+            } else {
+                let game_pitch = f_g[2].clamp(-1.0, 1.0).asin();
+                let (sp0, cp0) = game_pitch.sin_cos();
+                let u_lvl = [
+                    hup[0] * cp0 - hfwd[0] * sp0,
+                    hup[1] * cp0 - hfwd[1] * sp0,
+                    hup[2] * cp0 - hfwd[2] * sp0,
+                ];
+                let game_roll = dot3(u_g, hright).atan2(dot3(u_g, u_lvl));
+                let pitch = (game_pitch * scale).clamp(-1.45, 1.45);
+                let roll = game_roll * scale;
+                let (sp, cp) = pitch.sin_cos();
+                let (sr, cr) = roll.sin_cos();
+                let f_p = [
+                    hfwd[0] * cp + hup[0] * sp,
+                    hfwd[1] * cp + hup[1] * sp,
+                    hfwd[2] * cp + hup[2] * sp,
+                ];
+                let u_p = [
+                    hup[0] * cp - hfwd[0] * sp,
+                    hup[1] * cp - hfwd[1] * sp,
+                    hup[2] * cp - hfwd[2] * sp,
+                ];
+                let r_s = [
+                    hright[0] * cr - u_p[0] * sr,
+                    hright[1] * cr - u_p[1] * sr,
+                    hright[2] * cr - u_p[2] * sr,
+                ];
+                let u_s = [
+                    u_p[0] * cr + hright[0] * sr,
+                    u_p[1] * cr + hright[1] * sr,
+                    u_p[2] * cr + hright[2] * sr,
+                ];
+                (r_s, f_p, u_s)
+            }
+        }
+    };
+
+    // Apply OpenXR head yaw around cabin up `u0`, then head pitch around yawed cabin right `r1`.
+    let (sy, cy) = hd_yaw.sin_cos();
+    let r1 = [
+        r0[0] * cy + f0[0] * sy,
+        r0[1] * cy + f0[1] * sy,
+        r0[2] * cy + f0[2] * sy,
+    ];
+    let f1 = [
+        f0[0] * cy - r0[0] * sy,
+        f0[1] * cy - r0[1] * sy,
+        f0[2] * cy - r0[2] * sy,
+    ];
+    let (sp, cp) = hd_pitch.clamp(-1.45, 1.45).sin_cos();
+    let f2 = [
+        f1[0] * cp + u0[0] * sp,
+        f1[1] * cp + u0[1] * sp,
+        f1[2] * cp + u0[2] * sp,
+    ];
+    let u2 = [
+        u0[0] * cp - f1[0] * sp,
+        u0[1] * cp - f1[1] * sp,
+        u0[2] * cp - f1[2] * sp,
+    ];
+    Some([
+        [r1[0], r1[1], r1[2], f[0][3]],
+        [f2[0], f2[1], f2[2], f[1][3]],
+        [u2[0], u2[1], u2[2], f[2][3]],
+    ])
+}
+
 unsafe extern "C" fn propagate_cam_frame_hook(
     frame: *mut [[f32; 4]; 4],
     cam: *mut u8,
@@ -137,6 +243,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             (cur_hd, cur_off)
         };
         let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
+            if in_vehicle {
+                return vehicle_basis(f, hd.yaw, hd.pitch, veh_tilt());
+            }
             let fx = f[1][0];
             let fy = f[1][1];
             let hlen = (fx * fx + fy * fy).sqrt();
@@ -147,8 +256,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             let hright = [hfwd[1], -hfwd[0], 0.0, f[0][3]];
             let hup = [0.0, 0.0, 1.0, f[2][3]];
             let game_pitch = f[1][2].clamp(-1.0, 1.0).asin();
-            let pitch_scale = if in_vehicle { veh_tilt() } else { 1.0 };
-            let pitch = (game_pitch * pitch_scale + hd.pitch).clamp(-1.45, 1.45);
+            let pitch = (game_pitch + hd.pitch).clamp(-1.45, 1.45);
             let (sp, cp) = pitch.sin_cos();
             let fwd1 = [
                 hfwd[0] * cp + hup[0] * sp,
@@ -499,6 +607,69 @@ pub unsafe fn install(base: usize) {
                 "vr: 6DoF PropagateFromCamFrame hook skipped ({e})"
             ));
             tracing::warn!(error = %e, "vr: 6DoF PropagateFromCamFrame hook skipped");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn banked_frame(pitch_deg: f32, roll_deg: f32) -> [[f32; 4]; 4] {
+        // Level base facing +X: right=(0,-1,0), fwd=(1,0,0), up=(0,0,1).
+        let (sp, cp) = pitch_deg.to_radians().sin_cos();
+        let (sr, cr) = roll_deg.to_radians().sin_cos();
+        let r0 = [0.0, -1.0, 0.0];
+        let f_p = [cp, 0.0, sp];
+        let u_p = [-sp, 0.0, cp];
+        let r = [r0[0] * cr - u_p[0] * sr, r0[1] * cr - u_p[1] * sr, r0[2] * cr - u_p[2] * sr];
+        let u = [u_p[0] * cr + r0[0] * sr, u_p[1] * cr + r0[1] * sr, u_p[2] * cr + r0[2] * sr];
+        [
+            [r[0], r[1], r[2], 0.0],
+            [f_p[0], f_p[1], f_p[2], 0.0],
+            [u[0], u[1], u[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    fn approx_eq(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "expected {b}, got {a}");
+    }
+
+    #[test]
+    fn vehicle_basis_inherits_aircraft_pitch_and_roll() {
+        let f = banked_frame(20.0, 35.0);
+        let b = vehicle_basis(&f, 0.0, 0.0, 1.0).unwrap();
+        for row in 0..3 {
+            for col in 0..3 {
+                approx_eq(b[row][col], f[row][col]);
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_basis_scales_pitch_and_roll_together() {
+        let f = banked_frame(20.0, 40.0);
+        let half = banked_frame(10.0, 20.0);
+        let b = vehicle_basis(&f, 0.0, 0.0, 0.5).unwrap();
+        for row in 0..3 {
+            for col in 0..3 {
+                approx_eq(b[row][col], half[row][col]);
+            }
+        }
+        let flat = vehicle_basis(&f, 0.0, 0.0, 0.0).unwrap();
+        approx_eq(flat[2][2], 1.0);
+        approx_eq(flat[1][2], 0.0);
+    }
+
+    #[test]
+    fn vehicle_basis_turns_head_in_banked_cabin_frame() {
+        let f = banked_frame(0.0, 45.0);
+        let b = vehicle_basis(&f, std::f32::consts::FRAC_PI_2, 0.0, 1.0).unwrap();
+        // Turning head +90 deg left looks along -right of the banked cabin, keeping cabin up identical.
+        for col in 0..3 {
+            approx_eq(b[1][col], -f[0][col]);
+            approx_eq(b[2][col], f[2][col]);
         }
     }
 }
