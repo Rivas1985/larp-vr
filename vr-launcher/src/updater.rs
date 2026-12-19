@@ -191,6 +191,21 @@ where
     Ok(())
 }
 
+pub fn fetch_latest_kerosene_tag() -> Result<String> {
+    let mut resp = ureq::get(KEROSENE_RELEASE_API)
+        .header("User-Agent", "larp-vr-launcher/0.1")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("Failed to reach Kerosene GitHub Releases API")?;
+
+    let gh: GhRelease = resp
+        .body_mut()
+        .read_json()
+        .context("Failed to parse Kerosene release JSON")?;
+
+    Ok(gh.tag_name)
+}
+
 /// Downloads and installs the optional Kerosene mod menu (kerosene.gg / ViceHook)
 /// for `larp` into `install_dir`: places `xinput1_4.dll` beside `larp.exe` and
 /// `ViceHook.dll`, `Kerosene.asi`, and `Kerosene/` inside `install_dir\mods\`.
@@ -312,6 +327,9 @@ where
     {
         bail!("Kerosene extraction completed, but expected loader/plugin files were missing.");
     }
+    let kdir = install_dir.join("mods").join("Kerosene");
+    let _ = fs::create_dir_all(&kdir);
+    let _ = fs::write(kdir.join("kerosene-version.txt"), format!("{}\r\n", gh.tag_name));
     on_progress(1.0, format!("Installed Kerosene {}!", gh.tag_name));
     Ok(gh.tag_name)
 }

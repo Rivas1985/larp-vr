@@ -127,6 +127,8 @@ export component MainWindow inherits Window {
     in-out property <bool> has-larp-exe: false;
     in-out property <bool> has-puredark: false;
     in-out property <bool> has-kerosene: false;
+    in-out property <bool> kerosene-update-available: false;
+    in-out property <string> kerosene-latest-version: "";
     in-out property <string> installed-version: "Checking...";
     in-out property <string> latest-version: "Checking...";
     in-out property <string> release-notes: "Checking GitHub for the latest release...";
@@ -352,11 +354,17 @@ export component MainWindow inherits Window {
                                     clicked => { root.install-puredark(); }
                                 }
                                 ActionButton {
-                                    width: 104px;
-                                    label: root.has-kerosene ? "Kerosene ✓" : "Kerosene";
-                                    fill: root.has-kerosene ? Theme.green-fill : Theme.panel-alt;
-                                    border: root.has-kerosene ? Theme.green-border : Theme.stroke;
-                                    label-color: root.has-kerosene ? Theme.green : Theme.text;
+                                    width: root.kerosene-update-available ? 124px : 104px;
+                                    label: !root.has-kerosene ? "Kerosene"
+                                        : root.kerosene-update-available ? "Update Kerosene"
+                                        : "Kerosene ✓";
+                                    fill: root.kerosene-update-available ? Theme.amber
+                                        : root.has-kerosene ? Theme.green-fill : Theme.panel-alt;
+                                    hover-fill: root.kerosene-update-available ? Theme.amber-hover : Theme.hover;
+                                    border: root.kerosene-update-available ? Theme.amber
+                                        : root.has-kerosene ? Theme.green-border : Theme.stroke;
+                                    label-color: root.kerosene-update-available ? Theme.text-on-fill
+                                        : root.has-kerosene ? Theme.green : Theme.text;
                                     enabled: !root.busy-updating && root.has-larp-exe;
                                     clicked => { root.install-kerosene(); }
                                 }

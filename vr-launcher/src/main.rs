@@ -10,8 +10,8 @@ use slint::ComponentHandle;
 
 use crate::config::{LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
 use crate::updater::{
-    ReleaseInfo, download_and_install, fetch_latest_release, install_kerosene,
-    is_update_available, remove_kerosene,
+    ReleaseInfo, download_and_install, fetch_latest_kerosene_tag, fetch_latest_release,
+    install_kerosene, is_update_available, remove_kerosene,
 };
 
 slint::include_modules!();
@@ -136,16 +136,31 @@ fn trigger_update_check(
     ui_weak: slint::Weak<MainWindow>,
     latest_store: Arc<Mutex<Option<ReleaseInfo>>>,
     installed_ver: String,
+    has_kerosene: bool,
+    kerosene_ver: String,
 ) {
     if let Some(ui) = ui_weak.upgrade() {
         ui.set_latest_version("Checking...".into());
         ui.set_status_error(false);
-        ui.set_status_text("Checking GitHub for the latest LARP-VR release...".into());
+        ui.set_status_text("Checking GitHub for the latest LARP-VR & Kerosene releases...".into());
     }
     std::thread::spawn(move || {
         let res = fetch_latest_release();
+        let k_tag = if has_kerosene {
+            fetch_latest_kerosene_tag().ok()
+        } else {
+            None
+        };
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
+            let k_avail = match (&k_tag, has_kerosene) {
+                (Some(latest), true) => is_update_available(&kerosene_ver, latest),
+                _ => false,
+            };
+            if let Some(latest) = k_tag.as_ref() {
+                ui.set_kerosene_latest_version(latest.clone().into());
+            }
+            ui.set_kerosene_update_available(k_avail);
             match res {
                 Ok(info) => {
                     let avail = is_update_available(&installed_ver, &info.tag);
@@ -160,14 +175,17 @@ fn trigger_update_check(
                     ui.set_release_notes(header.into());
                     ui.set_update_available(avail);
                     ui.set_status_error(false);
-                    ui.set_status_text(
-                        if avail {
-                            format!("New release {} available on GitHub!", info.tag)
-                        } else {
-                            format!("Up to date ({})", info.tag)
+                    let status = match (avail, k_avail, k_tag.as_deref()) {
+                        (true, true, Some(kt)) => {
+                            format!("Updates available: LARP-VR {} & Kerosene {kt}!", info.tag)
                         }
-                        .into(),
-                    );
+                        (true, _, _) => format!("New release {} available on GitHub!", info.tag),
+                        (false, true, Some(kt)) => {
+                            format!("LARP-VR up to date ({}) — Kerosene {kt} update available!", info.tag)
+                        }
+                        _ => format!("Up to date ({})", info.tag),
+                    };
+                    ui.set_status_text(status.into());
                     *latest_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
                 }
                 Err(e) => {
@@ -194,8 +212,11 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Automatic GitHub release check on startup
     {
-        let installed = cfg.lock().unwrap().installed_version.clone();
-        trigger_update_check(ui.as_weak(), latest_release.clone(), installed);
+        let (installed, has_k, k_ver) = {
+            let c = cfg.lock().unwrap();
+            (c.installed_version.clone(), c.has_kerosene(), c.kerosene_version())
+        };
+        trigger_update_check(ui.as_weak(), latest_release.clone(), installed, has_k, k_ver);
     }
 
     // Browse game folder
@@ -233,8 +254,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let cfg = cfg.clone();
         let latest = latest_release.clone();
         ui.on_check_updates(move || {
-            let installed = cfg.lock().unwrap().installed_version.clone();
-            trigger_update_check(ui_weak.clone(), latest.clone(), installed);
+            let (installed, has_k, k_ver) = {
+                let c = cfg.lock().unwrap();
+                (c.installed_version.clone(), c.has_kerosene(), c.kerosene_version())
+            };
+            trigger_update_check(ui_weak.clone(), latest.clone(), installed, has_k, k_ver);
         });
     }
 
@@ -325,10 +349,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 let c = cfg.lock().unwrap();
                 (c.install_dir.clone(), c.has_kerosene())
             };
-            if installed {
+            let k_update = ui.get_kerosene_update_available();
+            if installed && !k_update {
                 match remove_kerosene(&install_dir) {
                     Ok(()) => {
                         ui.set_has_kerosene(false);
+                        ui.set_kerosene_update_available(false);
                         ui.set_status_error(false);
                         ui.set_status_text("Removed Kerosene & ViceHook from install folder.".into());
                     }
@@ -362,6 +388,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     match res {
                         Ok(tag) => {
                             ui.set_has_kerosene(true);
+                            ui.set_kerosene_update_available(false);
+                            ui.set_kerosene_latest_version(tag.clone().into());
                             ui.set_status_error(false);
                             ui.set_status_text(
                                 format!("Installed Kerosene {tag}! Press F4 in-game to open.")

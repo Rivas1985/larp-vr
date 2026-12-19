@@ -668,4 +668,16 @@ impl LauncherConfig {
         self.install_dir.join("xinput1_4.dll").is_file()
             && self.install_dir.join("mods").join("Kerosene.asi").is_file()
     }
+
+    pub fn kerosene_version(&self) -> String {
+        let p = self
+            .install_dir
+            .join("mods")
+            .join("Kerosene")
+            .join("kerosene-version.txt");
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
 }
