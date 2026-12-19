@@ -3028,47 +3028,24 @@ mod host {
         buttons |= pointed.buttons;
         // VR shortcut for Kerosene mod menu (RB + D-Pad Left on XInput):
         // Kerosene reads GetAsyncKeyState / XInput directly (bypassed by OpenXR
-        // controllers), so send VK_F4 via SendInput with a hardware scan code
-        // held for 120 ms, with a 450 ms cooldown to prevent stick bounce.
+        // controllers), so send VK_F4 via keybd_event with a hardware scan code
+        // held for 120 ms, with a 500 ms cooldown to prevent stick bounce.
+        // Note: `kerosene_menu_open()` is driven directly by the captured overlay
+        // height in `kerosene_overlay.rs`, so it never desyncs with F4 or toasts.
         {
             static KEROSENE_CHORD: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             static LAST_TOGGLE: std::sync::Mutex<Option<std::time::Instant>> =
                 std::sync::Mutex::new(None);
-            static LAST_KB_F4: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-
-            #[cfg(windows)]
-            {
-                let kb_f4 = unsafe {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4 as i32,
-                    ) < 0
-                };
-                if kb_f4 && !LAST_KB_F4.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(450)) {
-                        *last = Some(std::time::Instant::now());
-                        let next_open = !larp_gpu::vr::kerosene_menu_open();
-                        larp_gpu::vr::set_kerosene_menu_open(next_open);
-                    }
-                } else if !kb_f4 {
-                    LAST_KB_F4.store(false, std::sync::atomic::Ordering::Release);
-                }
-            }
 
             let chord = vr.right_grip && !vr.left_grip && (buttons & LEFT) != 0;
             if chord {
                 buttons &= !LEFT;
                 if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(450)) {
+                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
                         *last = Some(std::time::Instant::now());
-                        let next_open = !larp_gpu::vr::kerosene_menu_open();
-                        larp_gpu::vr::set_kerosene_menu_open(next_open);
-                        larp_gpu::vr::log_msg(&format!(
-                            "vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4, nav={next_open})"
-                        ));
+                        larp_gpu::vr::log_msg("vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4)");
                         #[cfg(windows)]
                         let _ = std::thread::Builder::new().name("vr-kerosene-f4".into()).spawn(|| unsafe {
                             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{

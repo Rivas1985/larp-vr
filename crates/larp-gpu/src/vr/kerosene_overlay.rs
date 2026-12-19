@@ -287,25 +287,39 @@ impl KeroseneOverlayState {
         }
 
         let src = unsafe { std::slice::from_raw_parts(self.dib_bits, len) };
-        // Fast check: detect whether anything is drawn on the overlay.
+        // Fast check: detect whether anything is drawn on the overlay, AND
+        // measure its vertical span so we know if the full menu is open (vs a
+        // short toast notification like "Kerosene ready").
         let mut any_alpha = false;
         let mut any_rgb = false;
-        let step = 32usize;
-        let mut i = 0usize;
-        while i + 3 < len {
-            if src[i + 3] > 2 {
-                any_alpha = true;
-                break;
+        let mut min_y: u32 = u32::MAX;
+        let mut max_y: u32 = 0;
+        let row_bytes = (w as usize) * 4;
+        let y_step = (h / 96).max(1) as usize;
+        let x_step = (w / 64).max(1) as usize;
+        let mut y = 0usize;
+        while y < h as usize {
+            let row = y * row_bytes;
+            let mut x = 0usize;
+            while x < w as usize {
+                let i = row + x * 4;
+                if src[i + 3] > 2 {
+                    any_alpha = true;
+                    min_y = min_y.min(y as u32);
+                    max_y = max_y.max(y as u32);
+                } else if (src[i] | src[i + 1] | src[i + 2]) > 4 {
+                    any_rgb = true;
+                    min_y = min_y.min(y as u32);
+                    max_y = max_y.max(y as u32);
+                }
+                x += x_step;
             }
-            if (src[i] | src[i + 1] | src[i + 2]) > 4 {
-                any_rgb = true;
-            }
-            i += step;
+            y += y_step;
         }
         if !any_alpha && !any_rgb {
             self.visible = false;
             let empty_t = *self.empty_since.get_or_insert(now);
-            if now.duration_since(empty_t) >= Duration::from_millis(450)
+            if now.duration_since(empty_t) >= Duration::from_millis(350)
                 && super::kerosene_menu_open()
             {
                 super::set_kerosene_menu_open(false);
@@ -316,6 +330,15 @@ impl KeroseneOverlayState {
             return false;
         }
         self.empty_since = None;
+        let span_h = max_y.saturating_sub(min_y);
+        let menu_likely_open = span_h * 100 >= h * 30;
+        if menu_likely_open != super::kerosene_menu_open() {
+            super::set_kerosene_menu_open(menu_likely_open);
+            super::vr_log(&format!(
+                "vr: Kerosene menu nav={} (overlay span={span_h}/{h} px)",
+                menu_likely_open
+            ));
+        }
 
         self.bgra.resize(len, 0);
         self.bgra.copy_from_slice(src);
