@@ -1576,9 +1576,9 @@ impl OpenXrSession {
         }))
     }
 
-    /// Ensures a lazily-allocated `B8G8R8A8_UNORM` quad swapchain matches `w x h`,
-    /// acquires & waits for the next writable image, and returns it.
-    pub fn acquire_quad_image(&mut self, w: u32, h: u32) -> Result<ID3D12Resource, String> {
+    /// Ensures a lazily-allocated quad swapchain matches `w x h`, acquires &
+    /// waits for the next writable image, and returns `(resource, format)`.
+    pub fn acquire_quad_image(&mut self, w: u32, h: u32) -> Result<(ID3D12Resource, DXGI_FORMAT), String> {
         let needs_create = match self.quad.as_ref() {
             Some(q) => q.width != w || q.height != h,
             None => true,
@@ -1592,26 +1592,65 @@ impl OpenXrSession {
                     }
                 }
             }
-            let fmt = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-            let info = XrSwapchainCreateInfo {
-                ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
-                next: ptr::null(),
-                createFlags: 0,
-                usageFlags: XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT
+            let mut fmt_count = 0u32;
+            let _ = unsafe { (self.fns.enum_swapchain_formats)(self.session, 0, &mut fmt_count, ptr::null_mut()) };
+            let mut fmts = vec![0i64; fmt_count as usize];
+            if fmt_count > 0 {
+                let _ = unsafe {
+                    (self.fns.enum_swapchain_formats)(self.session, fmt_count, &mut fmt_count, fmts.as_mut_ptr())
+                };
+            }
+            // Prefer BGRA sRGB/UNORM (direct Direct2D match), fall back to RGBA sRGB/UNORM.
+            let candidates = [
+                DXGI_FORMAT(91), // B8G8R8A8_UNORM_SRGB
+                DXGI_FORMAT(87), // B8G8R8A8_UNORM
+                DXGI_FORMAT(29), // R8G8B8A8_UNORM_SRGB
+                DXGI_FORMAT(28), // R8G8B8A8_UNORM
+            ];
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|c| fmts.contains(&(c.0 as i64)))
+                .unwrap_or(self.eyes[0].format);
+            let usage_candidates = [
+                XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT
                     | XR_SWAPCHAIN_USAGE_SAMPLED_BIT
                     | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
-                format: fmt.0 as i64,
-                sampleCount: 1,
-                width: w,
-                height: h,
-                faceCount: 1,
-                arraySize: 1,
-                mipCount: 1,
-            };
+            ];
             let mut handle: XrSwapchain = XR_NULL_HANDLE;
-            let r = unsafe { (self.fns.create_swapchain)(self.session, &info, &mut handle) };
-            if !xr_succeeded(r) || handle == XR_NULL_HANDLE {
-                return Err(format!("xrCreateSwapchain(quad {w}x{h}) failed: {r}"));
+            let mut fmt = chosen;
+            let mut last_err = 0i32;
+            'outer: for &cand in &candidates {
+                if !fmts.is_empty() && !fmts.contains(&(cand.0 as i64)) && cand != self.eyes[0].format {
+                    continue;
+                }
+                for &usage in &usage_candidates {
+                    let info = XrSwapchainCreateInfo {
+                        ty: XR_TYPE_SWAPCHAIN_CREATE_INFO,
+                        next: ptr::null(),
+                        createFlags: 0,
+                        usageFlags: usage,
+                        format: cand.0 as i64,
+                        sampleCount: 1,
+                        width: w,
+                        height: h,
+                        faceCount: 1,
+                        arraySize: 1,
+                        mipCount: 1,
+                    };
+                    let mut sc: XrSwapchain = XR_NULL_HANDLE;
+                    let r = unsafe { (self.fns.create_swapchain)(self.session, &info, &mut sc) };
+                    if xr_succeeded(r) && sc != XR_NULL_HANDLE {
+                        handle = sc;
+                        fmt = cand;
+                        break 'outer;
+                    }
+                    last_err = r;
+                }
+            }
+            if handle == XR_NULL_HANDLE {
+                return Err(format!("xrCreateSwapchain(quad {w}x{h}, avail={fmts:?}) failed: {last_err}"));
             }
             let mut img_count = 0u32;
             let r = unsafe { (self.fns.enum_swapchain_images)(handle, 0, &mut img_count, ptr::null_mut()) };
@@ -1680,10 +1719,12 @@ impl OpenXrSession {
             let _ = unsafe { (self.fns.release_swapchain_image)(q.handle, &rel) };
             return Err(format!("xrWaitSwapchainImage(quad) failed: {r}"));
         }
-        q.images
+        let res = q
+            .images
             .get(idx as usize)
             .cloned()
-            .ok_or_else(|| format!("quad image index {idx} out of range"))
+            .ok_or_else(|| format!("quad image index {idx} out of range"))?;
+        Ok((res, q.format))
     }
 
     pub fn release_quad_image(&mut self) {

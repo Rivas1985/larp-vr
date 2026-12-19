@@ -335,6 +335,7 @@ impl KeroseneOverlayState {
         dev: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         dst_tex: &ID3D12Resource,
+        dst_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     ) -> Result<(), String> {
         let w = self.width;
         let h = self.height;
@@ -386,19 +387,29 @@ impl KeroseneOverlayState {
             buf.Map(0, None, Some(&mut mapped))
                 .map_err(|e| format!("kerosene upload Map: {e}"))?;
         }
+        let swap_rb = dst_fmt.0 == 28 || dst_fmt.0 == 29;
         let dst = mapped.cast::<u8>();
         for row in 0..(h as usize) {
+            let src_row = &self.bgra[row * src_pitch..(row + 1) * src_pitch];
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.bgra.as_ptr().add(row * src_pitch),
-                    dst.add(row * row_pitch),
-                    src_pitch,
-                );
+                let d_row = dst.add(row * row_pitch);
+                if swap_rb {
+                    for (i, px) in src_row.chunks_exact(4).enumerate() {
+                        let o = d_row.add(i * 4);
+                        *o = px[2];
+                        *o.add(1) = px[1];
+                        *o.add(2) = px[0];
+                        *o.add(3) = px[3];
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(src_row.as_ptr(), d_row, src_pitch);
+                }
             }
         }
         unsafe { buf.Unmap(0, None) };
 
         let _ = D3D12_BARRIER_ACCESS_COMMON;
+        let _ = DXGI_FORMAT_B8G8R8A8_UNORM;
         let to_copy = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -430,7 +441,7 @@ impl KeroseneOverlayState {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Format: dst_fmt,
                         Width: w,
                         Height: h,
                         Depth: 1,

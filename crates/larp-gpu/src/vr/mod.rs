@@ -4374,9 +4374,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let kerosene_upload = if kerosene.poll() {
                 let (kw, kh) = kerosene.dims();
                 match xr.acquire_quad_image(kw, kh) {
-                    Ok(q_tex) => Some(q_tex),
+                    Ok((q_tex, q_fmt)) => Some((q_tex, q_fmt)),
                     Err(e) => {
-                        vr_log(&format!("vr: Kerosene quad acquire failed: {e}"));
+                        static LOGGED_QUAD_ERR: AtomicBool = AtomicBool::new(false);
+                        if !LOGGED_QUAD_ERR.swap(true, Ordering::Relaxed) {
+                            vr_log(&format!("vr: Kerosene quad acquire failed: {e}"));
+                        }
                         None
                     }
                 }
@@ -4531,8 +4534,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if midpoint { 0 } else { copy_val },
                     depth_seq,
                 )?;
-                if let Some(ref q_tex) = kerosene_upload
-                    && let Err(e) = kerosene.upload_to(&device, &list, q_tex)
+                if let Some((ref q_tex, q_fmt)) = kerosene_upload
+                    && let Err(e) = kerosene.upload_to(&device, &list, q_tex, q_fmt)
                 {
                     vr_log(&format!("vr: Kerosene overlay upload failed: {e}"));
                 }
