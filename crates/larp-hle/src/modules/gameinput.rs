@@ -3037,7 +3037,11 @@ mod host {
             if chord {
                 buttons &= !LEFT;
                 if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    larp_gpu::vr::log_msg("vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4)");
+                    let next_open = !larp_gpu::vr::kerosene_menu_open();
+                    larp_gpu::vr::set_kerosene_menu_open(next_open);
+                    larp_gpu::vr::log_msg(&format!(
+                        "vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4, nav={next_open})"
+                    ));
                     #[cfg(windows)]
                     let _ = std::thread::Builder::new().name("vr-kerosene-f4".into()).spawn(|| unsafe {
                         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -3050,6 +3054,81 @@ mod host {
                 }
             } else {
                 KEROSENE_CHORD.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        // While Kerosene's VR menu is open, route VR Left Stick / D-Pad / A / B
+        // to Kerosene's keyboard navigation keys (Arrow keys, Enter, Backspace)
+        // and suppress them from moving the character behind the menu.
+        if larp_gpu::vr::kerosene_menu_open() {
+            #[cfg(windows)]
+            {
+                use std::sync::Mutex;
+                use std::time::{Duration, Instant};
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    KEYEVENTF_KEYUP, VK_BACK, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+                    keybd_event,
+                };
+                #[derive(Default)]
+                struct NavRepeat {
+                    prev_dir: u16,
+                    next_dir: Option<Instant>,
+                    prev_a: bool,
+                    prev_b: bool,
+                }
+                static NAV: Mutex<NavRepeat> = Mutex::new(NavRepeat {
+                    prev_dir: 0,
+                    next_dir: None,
+                    prev_a: false,
+                    prev_b: false,
+                });
+                let pulse_key = |vk: u16| {
+                    let _ = std::thread::Builder::new()
+                        .name("vr-knav".into())
+                        .spawn(move || unsafe {
+                            keybd_event(vk as u8, 0, 0, 0);
+                            std::thread::sleep(Duration::from_millis(45));
+                            keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+                        });
+                };
+                let dir_vk: u16 = if (buttons & UP) != 0 || left_y > 0.55 {
+                    VK_UP
+                } else if (buttons & DOWN) != 0 || left_y < -0.55 {
+                    VK_DOWN
+                } else if (buttons & LEFT) != 0 || left_x < -0.55 {
+                    VK_LEFT
+                } else if (buttons & RIGHT) != 0 || left_x > 0.55 {
+                    VK_RIGHT
+                } else {
+                    0
+                };
+                let now = Instant::now();
+                let mut st = NAV.lock().unwrap_or_else(|e| e.into_inner());
+                if dir_vk != 0 {
+                    if st.prev_dir != dir_vk {
+                        pulse_key(dir_vk);
+                        st.prev_dir = dir_vk;
+                        st.next_dir = Some(now + Duration::from_millis(260));
+                    } else if st.next_dir.is_some_and(|t| now >= t) {
+                        pulse_key(dir_vk);
+                        st.next_dir = Some(now + Duration::from_millis(100));
+                    }
+                } else {
+                    st.prev_dir = 0;
+                    st.next_dir = None;
+                }
+                let a_now = (buttons & A) != 0;
+                if a_now && !st.prev_a {
+                    pulse_key(VK_RETURN);
+                }
+                st.prev_a = a_now;
+                let b_now = (buttons & B) != 0;
+                if b_now && !st.prev_b {
+                    pulse_key(VK_BACK);
+                }
+                st.prev_b = b_now;
+                buttons &= !(A | B | UP | DOWN | LEFT | RIGHT);
+                left_x = 0.0;
+                left_y = 0.0;
             }
         }
         let boxing_guard = fist_mode && vr.left_trigger >= 0.15 && vr.right_trigger >= 0.15;

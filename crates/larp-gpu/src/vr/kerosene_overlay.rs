@@ -130,6 +130,7 @@ pub struct KeroseneOverlayState {
     upload_cap: u64,
     logged_capture_ok: bool,
     logged_empty: bool,
+    empty_since: Option<Instant>,
     // Keep DIB reusable to avoid churn during capture.
     dib_w: u32,
     dib_h: u32,
@@ -153,6 +154,7 @@ impl Default for KeroseneOverlayState {
             upload_cap: 0,
             logged_capture_ok: false,
             logged_empty: false,
+            empty_since: None,
             dib_w: 0,
             dib_h: 0,
             dib_bmp: HBITMAP::default(),
@@ -302,11 +304,18 @@ impl KeroseneOverlayState {
         }
         if !any_alpha && !any_rgb {
             self.visible = false;
+            let empty_t = *self.empty_since.get_or_insert(now);
+            if now.duration_since(empty_t) >= Duration::from_millis(450)
+                && super::kerosene_menu_open()
+            {
+                super::set_kerosene_menu_open(false);
+            }
             if !self.logged_empty {
                 self.logged_empty = true;
             }
             return false;
         }
+        self.empty_since = None;
 
         self.bgra.resize(len, 0);
         self.bgra.copy_from_slice(src);

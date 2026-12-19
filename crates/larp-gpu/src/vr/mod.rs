@@ -452,6 +452,15 @@ static HAND_MARKERS: AtomicBool = AtomicBool::new(false);
 /// Menu & Cutscene Screen). Fixed, so entering a menu never shows the screen at the 95 deg
 /// gameplay FOV first. `0` = follow the title's FOV (`0.70 * tan(fov / 2)`, the old behaviour).
 static MENU_SCREEN_DEG: AtomicU32 = AtomicU32::new(55);
+static KEROSENE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn kerosene_menu_open() -> bool {
+    KEROSENE_MENU_OPEN.load(Ordering::Relaxed)
+}
+
+pub fn set_kerosene_menu_open(open: bool) {
+    KEROSENE_MENU_OPEN.store(open, Ordering::Relaxed);
+}
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
