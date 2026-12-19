@@ -138,6 +138,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             float bestZ=2;
             int2 bestQ=p;
             int bestSide=1;
+            int bestStep=512;
             bool found=false;
             // Stereo disocclusions are horizontal. Find the exact boundary on each side,
             // step 2-6 px inward to clear anti-aliased/DLSS fringe, and pick the farther
@@ -162,9 +163,36 @@ void main(uint3 id : SV_DispatchThreadID) {
                             }
                         }
                     }
-                    if(sideZ<bestZ) {bestZ=sideZ;bestQ=sideQ;bestSide=side;found=true;}
+                    if(sideZ<bestZ) {bestZ=sideZ;bestQ=sideQ;bestSide=side;bestStep=step;found=true;}
                     break;
                 }
+            }
+            // Vertical fallback for thin/diagonal vehicle & close-object edges (A-pillars,
+            // windshield trim, steering wheel rims): if the horizontal search had to reach far
+            // or found nothing, prefer a nearby background donor directly above or below.
+            if(!found || bestStep>32) {
+                static const int VSTEPS[8] = {1,2,4,8,16,32,48,64};
+                float vBestZ=found ? bestZ : 2;
+                int2 vBestQ=bestQ;
+                int vBestStep=512;
+                bool vFound=false;
+                [unroll] for(int vside=-1;vside<=1;vside+=2) {
+                    [loop] for(int vi=0;vi<8;vi++) {
+                        int vs=VSTEPS[vi];
+                        int2 vq=p+int2(0,vside*vs);
+                        if(vq.y<0 || vq.y>=int(h)) break;
+                        float4 vd=motion.Load(int3(vq,0));
+                        if(vd.a<0.95) continue;
+                        float vz=depth.Load(int3(vq,0));
+                        if(!found || (vs*3<bestStep && vz<=vBestZ*1.03+1e-6)) {
+                            if(!vFound || vz<vBestZ || (abs(vz-vBestZ)<=max(1e-6,vBestZ*0.02) && vs<vBestStep)) {
+                                vBestZ=vz; vBestQ=vq; vBestStep=vs; vFound=true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if(vFound) { bestZ=vBestZ; bestQ=vBestQ; found=true; }
             }
             float3 fill=color.Load(int3(p,0)).rgb;
             if(found) {
@@ -202,13 +230,14 @@ void main(uint3 id : SV_DispatchThreadID) {
                 [branch] if(priorSize.x>0 && priorSize.y>0) {
                     float2 uv=(float2(p)+0.5)/float2(w,h);
                     float2 old=uv;
+                    float zScale=1.0;
                     if(extent.x>0 && nearZ>0) {
                         float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
                         float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
                         float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(bestZ/nearZ);
                         if(-moved.z>=0.75 && -moved.z<=1.25) {
                             float2 proj=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
-                            if(all(proj>0) && all(proj<1)) old=proj;
+                            if(all(proj>0) && all(proj<1)) { old=proj; zScale=-moved.z; }
                         }
                     }
                     float2 pat=old*float2(priorSize)-float2(oldX,oldY);
@@ -218,7 +247,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                         int2 pq=clamp(pq0+RING16[k],0,int2(priorSize)-1);
                         pMaxZ=max(pMaxZ,priorDepth.Load(int3(pq,0)));
                     }
-                    if(pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90) {
+                    float pZ=pMaxZ*zScale;
+                    if(pZ<=bestZ*1.02+1e-5 && pZ>=bestZ*0.90) {
                         fill=prior.SampleLevel(linearClamp,old,0).rgb;
                     }
                 }
