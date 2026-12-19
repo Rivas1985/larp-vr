@@ -144,7 +144,7 @@ impl Hybrid {
             }
             // Vehicle cockpit bypass (same distance as PureDark AFW's): packed into the
             // `jittered` slot as jitter flag + 2 * round(cutoff * 1e5); the root constants are full.
-            let bypass = super::pd::bypass_distance();
+            let bypass = crate::vr::pd::bypass_distance();
             let cutoff = if bypass > 0. && d.depth_inverted && old.render == d.render { d.near / bypass } else { 0. };
             params[31] += 2. * (cutoff * 1e5).round();
             params[4] = d.far;
