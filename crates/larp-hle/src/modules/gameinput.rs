@@ -3026,6 +3026,29 @@ mod host {
             right_y,
         );
         buttons |= pointed.buttons;
+        // VR shortcut for Kerosene mod menu (RB + D-Pad Left on XInput):
+        // Kerosene reads XInput directly, which VR motion controllers bypass,
+        // so pulse VK_F4 on the rising edge of Right Grip + D-Pad Left.
+        {
+            static KEROSENE_CHORD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let chord = vr.right_grip && !vr.left_grip && (buttons & LEFT) != 0;
+            if chord {
+                buttons &= !LEFT;
+                if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                            KEYEVENTF_KEYUP, VK_F4, keybd_event,
+                        };
+                        keybd_event(VK_F4 as u8, 0, 0, 0);
+                        keybd_event(VK_F4 as u8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                }
+            } else {
+                KEROSENE_CHORD.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         let boxing_guard = fist_mode && vr.left_trigger >= 0.15 && vr.right_trigger >= 0.15;
         Some(PadState {
             buttons,

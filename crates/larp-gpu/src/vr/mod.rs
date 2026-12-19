@@ -4622,8 +4622,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         vr_log(&format!("vr: Hybrid guides seq={} stale={} mv={} scale={:?} jittered={} near={:.5} far={:.1} inverted={} depth_fov={:.2} lateral_mm={delta:?}",
                             d.seq,asw_stale,d.motion.is_some(),d.motion_scale,d.vectors_jittered,d.near,d.far,d.depth_inverted,d.fov_rad.to_degrees()));
                     }
+                    let vram_str = crate::cardmem::figures().map_or_else(
+                        || "n/a".to_string(),
+                        |f| format!("{}/{}MB(sys={},tgt={})", f.used >> 20, f.budget >> 20, f.system >> 20, f.target() >> 20),
+                    );
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, hybrid={hybrid_active}, prediction={prediction_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, display={display_id}, tangents=[{tw:.4},{th:.4}])",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, afw={}, pd_afw={pd_active}, hybrid={hybrid_active}, prediction={prediction_active}, post_fg_selected={post_selected}, midpoints={post_frames}, post_fps={shown:.1}, fg={fg_each} [gen={fg_gen}/real={fg_real}], vram={vram_str}, cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, display={display_id}, tangents=[{tw:.4},{th:.4}])",
                         vfov.to_degrees(),
                         head_on,
                         stereo_mode(),
