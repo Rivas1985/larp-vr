@@ -3794,7 +3794,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     mailbox.active_aer_slots[1].store(fr.slot as u32, Ordering::Release);
                     let stale_eye: u32 = if fl.fence_val < fr.fence_val { 0 } else { 1 };
                     let (stale, fresh) = if stale_eye == 0 { (fl, fr) } else { (fr, fl) };
-                    if (chain || afw_enabled()) && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 80
+                    if (chain || afw_enabled()) && fresh.pose_ms.saturating_sub(stale.pose_ms) <= 250
                         && let (Some(old), Some(new)) = (&stale.depth, &fresh.depth)
                         && afw_pair(old, new, hybrid)
                     {

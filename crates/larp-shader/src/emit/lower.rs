@@ -7356,15 +7356,17 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active
-    /// (default ON; disable with `LARP_PINGPONG_EXCHANGE=0`).
+    /// (default OFF per VODKA v0.8.0 #2835: fixes doubled/smeared reflections
+    /// on NVIDIA Wave32 and speeds up CS_IrradianceCache_Shade; enable with
+    /// `LARP_PINGPONG_EXCHANGE=1`).
     fn ping_pong_exchange_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| match std::env::var("LARP_PINGPONG_EXCHANGE") {
             Ok(raw) => {
                 let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+                s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
             }
-            Err(_) => true,
+            Err(_) => false,
         })
     }
 
