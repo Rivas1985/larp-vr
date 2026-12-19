@@ -3027,30 +3027,60 @@ mod host {
         );
         buttons |= pointed.buttons;
         // VR shortcut for Kerosene mod menu (RB + D-Pad Left on XInput):
-        // Kerosene polls VK_F4 on its script thread (~15-30 Hz) and reads XInput
-        // directly (bypassed by OpenXR controllers), so hold VK_F4 for 100 ms on
-        // the rising edge of Right Grip + D-Pad Left so it is reliably detected.
+        // Kerosene reads GetAsyncKeyState / XInput directly (bypassed by OpenXR
+        // controllers), so send VK_F4 via SendInput with a hardware scan code
+        // held for 120 ms, with a 450 ms cooldown to prevent stick bounce.
         {
             static KEROSENE_CHORD: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
+            static LAST_TOGGLE: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            static LAST_KB_F4: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+
+            #[cfg(windows)]
+            {
+                let kb_f4 = unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4 as i32,
+                    ) < 0
+                };
+                if kb_f4 && !LAST_KB_F4.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(450)) {
+                        *last = Some(std::time::Instant::now());
+                        let next_open = !larp_gpu::vr::kerosene_menu_open();
+                        larp_gpu::vr::set_kerosene_menu_open(next_open);
+                    }
+                } else if !kb_f4 {
+                    LAST_KB_F4.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+
             let chord = vr.right_grip && !vr.left_grip && (buttons & LEFT) != 0;
             if chord {
                 buttons &= !LEFT;
                 if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    let next_open = !larp_gpu::vr::kerosene_menu_open();
-                    larp_gpu::vr::set_kerosene_menu_open(next_open);
-                    larp_gpu::vr::log_msg(&format!(
-                        "vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4, nav={next_open})"
-                    ));
-                    #[cfg(windows)]
-                    let _ = std::thread::Builder::new().name("vr-kerosene-f4".into()).spawn(|| unsafe {
-                        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                            KEYEVENTF_KEYUP, VK_F4, keybd_event,
-                        };
-                        keybd_event(VK_F4 as u8, 0, 0, 0);
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        keybd_event(VK_F4 as u8, 0, KEYEVENTF_KEYUP, 0);
-                    });
+                    let mut last = LAST_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(450)) {
+                        *last = Some(std::time::Instant::now());
+                        let next_open = !larp_gpu::vr::kerosene_menu_open();
+                        larp_gpu::vr::set_kerosene_menu_open(next_open);
+                        larp_gpu::vr::log_msg(&format!(
+                            "vr: Kerosene shortcut triggered (Right Grip + D-Pad Left -> F4, nav={next_open})"
+                        ));
+                        #[cfg(windows)]
+                        let _ = std::thread::Builder::new().name("vr-kerosene-f4".into()).spawn(|| unsafe {
+                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                                KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_F4,
+                                keybd_event,
+                            };
+                            let scan = MapVirtualKeyW(VK_F4 as u32, MAPVK_VK_TO_VSC) as u8;
+                            keybd_event(VK_F4 as u8, scan, 0, 0);
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                            keybd_event(VK_F4 as u8, scan, KEYEVENTF_KEYUP, 0);
+                        });
+                    }
                 }
             } else {
                 KEROSENE_CHORD.store(false, std::sync::atomic::Ordering::Release);
@@ -3065,8 +3095,8 @@ mod host {
                 use std::sync::Mutex;
                 use std::time::{Duration, Instant};
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                    KEYEVENTF_KEYUP, VK_BACK, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
-                    keybd_event,
+                    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+                    VK_BACK, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP, keybd_event,
                 };
                 #[derive(Default)]
                 struct NavRepeat {
@@ -3082,12 +3112,15 @@ mod host {
                     prev_b: false,
                 });
                 let pulse_key = |vk: u16| {
+                    let extended = matches!(vk, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT);
                     let _ = std::thread::Builder::new()
                         .name("vr-knav".into())
                         .spawn(move || unsafe {
-                            keybd_event(vk as u8, 0, 0, 0);
-                            std::thread::sleep(Duration::from_millis(45));
-                            keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+                            let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u8;
+                            let ext_flag = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                            keybd_event(vk as u8, scan, ext_flag, 0);
+                            std::thread::sleep(Duration::from_millis(60));
+                            keybd_event(vk as u8, scan, ext_flag | KEYEVENTF_KEYUP, 0);
                         });
                 };
                 let dir_vk: u16 = if (buttons & UP) != 0 || left_y > 0.55 {
