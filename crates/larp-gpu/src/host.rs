@@ -6,6 +6,8 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+/// Dedicated VRAM of the selected adapter, in MiB (0 until selected).
+pub(crate) static VRAM_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -2737,6 +2739,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
+        VRAM_MIB.store((desc.DedicatedVideoMemory >> 20) as u64, Ordering::Relaxed);
         tracing::info!(
             name = %name.replace(char::is_control, " "),
             luid = %adapter_luid(&desc),

@@ -19,6 +19,9 @@ RWTexture2D<float4> outputColor:register(u1);
 RWTexture2D<float> currentZ:register(u2);
 RWTexture2D<float> otherZ:register(u3);
 SamplerState linearClamp:register(s0);
+// `jittered` carries two values: the motion-vector jitter flag and the cockpit cutoff.
+float jitFlag() { return fmod(jittered,2.0); }
+float nearCutoff() { return floor(jittered*0.5)*1e-5; }
 float invZ(float d) {
     return saturate(inverted>0 ? d : 1-d*(1-nearZ/farZ));
 }
@@ -153,7 +156,7 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
         [branch] if(hasFlow>0) {
             int2 at=clamp(int2(src*activeSize-jitter),0,int2(activeSize)-1);
             float2 flow=velocity.Load(int3(at,0)).xy*flowScale;
-            flow+=(oldJitter-jitter)*jittered;
+            flow+=(oldJitter-jitter)*jitFlag();
             float2 matchUV=src+flow/activeSize;
             float2 residual=(matchUV-old)*float2(width,height);
             float2 donor=src-float2(residual.x/width,0);
@@ -350,6 +353,37 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=width || tid.y>=height)return;
     float2 size=float2(width,height);
     float2 uv=(float2(tid.xy)+0.5)/size;
+    // Vehicle cockpit closer than the bypass distance (dashboard, pillars, rear-view and side
+    // mirrors): this eye's own last real view, turned with the head (rotation only), as in
+    // PureDark AFW. Projecting the other eye moves a mirror's contents by the mirror surface's
+    // disparity, so they jumped sideways and back every frame; the eye's own copy does not.
+    float cutoffZ=nearCutoff();
+    [branch] if(cutoffZ>0 && hasCamera>0) {
+        float2 old=uv;
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        if(-dir.z>=0.5) {
+            float2 proj=0.5+float2(0.5,-0.5)/extent*dir.xy/(-dir.z);
+            if(all(proj>=0) && all(proj<=1)) old=proj;
+        }
+        static const int2 CUT16[16]={
+            int2(-2,0),int2(2,0),int2(0,-2),int2(0,2),
+            int2(-5,0),int2(5,0),int2(0,-5),int2(0,5),
+            int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4),
+            int2(-8,0),int2(8,0),int2(0,-8),int2(0,8)
+        };
+        int2 q=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
+        float zNear=invZ(priorDepth.Load(int3(q,0)));
+        [unroll] for(int k=0;k<16;k++) {
+            int2 pq=clamp(q+CUT16[k],0,int2(activeSize)-1);
+            zNear=max(zNear,invZ(priorDepth.Load(int3(pq,0))));
+        }
+        if(zNear>=cutoffZ) {
+            outputColor[tid.xy]=float4(prior.SampleLevel(linearClamp,old,0).rgb,1);
+            if(withFG>0) otherZ[tid.xy]=zNear;
+            return;
+        }
+    }
     uint key=winner[tid.xy];
     if(key!=0) {
         float z=((key>>14)-1u)/262142.0;

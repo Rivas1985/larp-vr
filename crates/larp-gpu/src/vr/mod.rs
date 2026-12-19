@@ -1542,7 +1542,10 @@ pub fn set_ofxr_mode(mode: u32) {
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
-    if screen_view() && !afw_fg_selected() {
+    // 20 GB+ cards (RTX 5090/4090/3090) have room for the title's DLSS-G next to the two idle
+    // per-eye post-FG features, so cutscenes get frame generation in AFW/Hybrid + DLSS FG too.
+    let roomy = crate::host::VRAM_MIB.load(Ordering::Relaxed) >= 20 * 1024;
+    if screen_view() && (!afw_fg_selected() || roomy) {
         // Cutscenes and menus in non-post-FG two-eye modes show one flat image, like Depth 3D:
         // let the title's own DLSS-FG fill the refreshes. Skip this in AFW/Hybrid + DLSS FG so
         // we never keep a 3rd full-res NGX DLSS-G feature (~500-700 MB VRAM) resident alongside
