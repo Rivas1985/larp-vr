@@ -245,6 +245,10 @@ impl KeroseneOverlayState {
         };
         let Some(hwnd) = hwnd else {
             self.visible = false;
+            if super::kerosene_menu_open() {
+                super::set_kerosene_menu_open(false);
+                super::vr_log("vr: Kerosene menu nav=false (overlay window hidden)");
+            }
             return false;
         };
 
@@ -287,42 +291,55 @@ impl KeroseneOverlayState {
         }
 
         let src = unsafe { std::slice::from_raw_parts(self.dib_bits, len) };
-        // Fast check: detect whether anything is drawn on the overlay, AND
-        // measure its vertical span so we know if the full menu is open (vs a
-        // short toast notification like "Kerosene ready").
+        // Fast check: detect whether anything is drawn on the overlay AND
+        // distinguish the solid Kerosene menu panel from small corner toasts/HUDs
+        // by counting filled pixels (and max single-column vertical coverage).
         let mut any_alpha = false;
         let mut any_rgb = false;
-        let mut min_y: u32 = u32::MAX;
-        let mut max_y: u32 = 0;
+        let mut total_samples: u32 = 0;
+        let mut filled_samples: u32 = 0;
+        let mut max_col_filled: u32 = 0;
         let row_bytes = (w as usize) * 4;
         let y_step = (h / 96).max(1) as usize;
         let x_step = (w / 64).max(1) as usize;
-        let mut y = 0usize;
-        while y < h as usize {
-            let row = y * row_bytes;
-            let mut x = 0usize;
-            while x < w as usize {
-                let i = row + x * 4;
+        let mut y_count = 0u32;
+        let mut y0 = 0usize;
+        while y0 < h as usize {
+            y_count += 1;
+            y0 += y_step;
+        }
+        let col_total = y_count.max(1);
+        let mut x = 0usize;
+        while x < w as usize {
+            let mut col_filled = 0u32;
+            let mut y = 0usize;
+            while y < h as usize {
+                let i = y * row_bytes + x * 4;
+                total_samples += 1;
                 if src[i + 3] > 2 {
                     any_alpha = true;
-                    min_y = min_y.min(y as u32);
-                    max_y = max_y.max(y as u32);
+                    filled_samples += 1;
+                    col_filled += 1;
                 } else if (src[i] | src[i + 1] | src[i + 2]) > 4 {
                     any_rgb = true;
-                    min_y = min_y.min(y as u32);
-                    max_y = max_y.max(y as u32);
+                    filled_samples += 1;
+                    col_filled += 1;
                 }
-                x += x_step;
+                y += y_step;
             }
-            y += y_step;
+            if col_filled > max_col_filled {
+                max_col_filled = col_filled;
+            }
+            x += x_step;
         }
         if !any_alpha && !any_rgb {
             self.visible = false;
             let empty_t = *self.empty_since.get_or_insert(now);
-            if now.duration_since(empty_t) >= Duration::from_millis(350)
+            if now.duration_since(empty_t) >= Duration::from_millis(300)
                 && super::kerosene_menu_open()
             {
                 super::set_kerosene_menu_open(false);
+                super::vr_log("vr: Kerosene menu nav=false (overlay empty)");
             }
             if !self.logged_empty {
                 self.logged_empty = true;
@@ -330,13 +347,14 @@ impl KeroseneOverlayState {
             return false;
         }
         self.empty_since = None;
-        let span_h = max_y.saturating_sub(min_y);
-        let menu_likely_open = span_h * 100 >= h * 30;
+        let pct_total = filled_samples * 100 / total_samples.max(1);
+        let pct_col = max_col_filled * 100 / col_total;
+        // Kerosene's menu is a solid vertical panel (~10-25% of screen area, ~40-90% of a column).
+        let menu_likely_open = pct_col >= 35 && pct_total >= 5;
         if menu_likely_open != super::kerosene_menu_open() {
             super::set_kerosene_menu_open(menu_likely_open);
             super::vr_log(&format!(
-                "vr: Kerosene menu nav={} (overlay span={span_h}/{h} px)",
-                menu_likely_open
+                "vr: Kerosene menu nav={menu_likely_open} (col={pct_col}%, total={pct_total}%)"
             ));
         }
 
