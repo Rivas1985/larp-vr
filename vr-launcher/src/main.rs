@@ -200,7 +200,23 @@ fn trigger_update_check(
     });
 }
 
+fn restrict_launcher_dll_search() {
+    // Adapted from skuza-oss/vodka v0.8.1 (b6eba2c4): keep mod proxy DLLs
+    // (such as ViceHook's xinput1_4.dll or winmm.dll) beside the launcher from
+    // loading into the launcher process itself. Child larp.exe keeps normal DLL search.
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        }
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    restrict_launcher_dll_search();
     let ui = MainWindow::new()?;
     let cfg = Arc::new(Mutex::new(LauncherConfig::load()));
     let latest_release: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
