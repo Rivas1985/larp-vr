@@ -29,6 +29,14 @@ option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
 /// (searched view-dependent shift). 0 Off (default), 1 On, 2 Debug (tints touched pixels).
 /// Kestrel Hybrid + DLSS FG: give DLSS-G camera-reprojected motion vectors instead of
 /// optical flow alone (which leaves halos on foliage against the sky). Experimental, Off.
+/// Kestrel Hybrid shader: 0 current, 1 as released in LarpCity VR 0.9.241.
+static HYBRID_LEGACY: AtomicU32 = AtomicU32::new(0);
+pub fn hybrid_legacy() -> u32 {
+    HYBRID_LEGACY.load(Relaxed)
+}
+pub fn set_hybrid_legacy(n: u32) {
+    HYBRID_LEGACY.store(n.min(1), Relaxed)
+}
 /// Kestrel Hybrid edge stabilization: 0 off, 1 low, 2 medium (default), 3 high.
 static HYBRID_SETTLE: AtomicU32 = AtomicU32::new(2);
 pub fn hybrid_settle() -> u32 {
