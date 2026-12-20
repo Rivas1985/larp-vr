@@ -79,7 +79,7 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 
 static IPD_MM_X10: AtomicU32 = AtomicU32::new(630);        // 63.0 mm (0 = flat 2D)
 static WORLD_SCALE_X100: AtomicU32 = AtomicU32::new(100); // 1.00
-static CAP_PX: AtomicU32 = AtomicU32::new(128);           // max disparity (scale-1 eye px)
+static CAP_PX: AtomicU32 = AtomicU32::new(192);           // max disparity (scale-1 eye px)
 static SHARP_X100: AtomicU32 = AtomicU32::new(30);        // 0.30 CAS sharpening (cleaner, less grain)
 static GAMMA_X100: AtomicU32 = AtomicU32::new(100);       // 1.00 dark-scene gamma lift
 static EDGE_FADE_X10: AtomicU32 = AtomicU32::new(30);     // 3.0 deg window edge fade

@@ -204,6 +204,21 @@ void afw_gather(int e, inout float2 q, inout int source_eye)
     q = fresh;
 }
 
+// Soft compression knee above 72% of `cap`: keeps mid/far stereo physically linear while
+// preserving relative 3D thickness on very close objects (hands, fingers, weapon grips,
+// steering wheels) instead of flattening everything closer than `k / cap` into a cutout.
+float soft_cap_disparity(float raw_d)
+{
+    if (raw_d <= 0.0)
+        return 0.0;
+    float knee = cap * 0.72;
+    if (raw_d <= knee)
+        return raw_d;
+    float room = max(cap - knee, 1e-4);
+    float ex = raw_d - knee;
+    return knee + room * (ex / (ex + room));
+}
+
 // Reversed-Z (the title default): z = near / d, so k / z = k * d / near.
 // Standard-Z fallback: linearize from [0, 1] using near_z, far_z.
 // Reads the exact center depth texel rather than dilating a 2x2 foreground max:
@@ -220,7 +235,7 @@ float texel_disparity(int2 r)
     {
         if (d <= 1e-7)
             return 0.0;
-        return min(k * d / max(near_z, 1e-4), cap);
+        return soft_cap_disparity(k * d / max(near_z, 1e-4));
     }
     else
     {
@@ -228,7 +243,7 @@ float texel_disparity(int2 r)
             return 0.0;
         float denom = max(far_z - d * (far_z - near_z), 1e-4);
         float z = (near_z * far_z) / denom;
-        return min(k / max(z, near_z), cap);
+        return soft_cap_disparity(k / max(z, near_z));
     }
 }
 
@@ -636,7 +651,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         // 1. Halo-free epipolar search along the disparity ray with tighter sampling +
         //    bracketed bisection so thin silhouettes (hair, arms, pillars, fences) never
         //    slip between coarse steps or pull foreground color into disoccluded gaps.
-        const int STEPS = 36;
+        const int STEPS = 44;
         const float step_px = max(cap, 1.0) / (float)STEPS;
         const float near_enough = step_px * 0.5 + 0.5;
         float best_d = -1.0;
