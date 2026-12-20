@@ -394,8 +394,8 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         float behind=nearSideZ>bestZ*1.1 ? nearSideZ*0.8 : bestZ*1.06+1e-5;
         float2 pick=float2(-1,-1);
         float pickZ=0;
-        [loop] for(int k=0;k<5;k++) {
-            float step=k==0 ? 0.0 : (k<3 ? 6.0 : 16.0);
+        [loop] for(int k=0;k<7;k++) {
+            float step=k==0 ? 0.0 : (k<3 ? 6.0 : (k<5 ? 16.0 : 32.0));
             float2 at=old+float2(((k&1)==1 ? step : -step)*float(bestSide)/width,0);
             int2 pq=clamp(int2(at*activeSize-oldJitter),0,int2(activeSize)-1);
             float pz=invZ(priorDepth.Load(int3(pq,0)));
@@ -418,32 +418,23 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         return prior.SampleLevel(linearClamp,old,0);
     }
 
-    // Fallback when `prior` is stale: horizontal-continuity despike + edge-preserving
-    // bilateral 3-tap vertical blend (dy = -1, 0, +1) around the clean interior donor.
-    float3 c0=latest.Load(int3(clamp(bestSrc,int2(0,0),int2(width-1,height-1)),0)).rgb;
-    float zTol=max(1e-6,bestZ*0.03);
-    int2 spU=clamp(bestSrc+int2(0,-1),int2(0,0),int2(width-1,height-1));
-    int2 spD=clamp(bestSrc+int2(0, 1),int2(0,0),int2(width-1,height-1));
-    int2 spH=clamp(bestSrc+int2(bestSide*2,0),int2(0,0),int2(width-1,height-1));
-    bool okU=abs(readSrcZ(spU)-bestZ)<=zTol;
-    bool okD=abs(readSrcZ(spD)-bestZ)<=zTol;
-    bool okH=abs(readSrcZ(spH)-bestZ)<=zTol;
-    float3 cU=latest.Load(int3(spU,0)).rgb;
-    float3 cD=latest.Load(int3(spD,0)).rgb;
-    float3 cH=latest.Load(int3(spH,0)).rgb;
-    if(okU && okD) {
-        float3 vAvg=0.5*(cU+cD);
-        float3 dUD=cU-cD;
-        float3 dC=c0-vAvg;
-        float3 dH=okH ? (c0-cH) : float3(0,0,0);
-        if(dot(dC,dC)>max(0.015,dot(dUD,dUD)*4.0) && (!okH || dot(dH,dH)>0.015)) {
-            c0=vAvg;
+    // Fallback when neither eye saw this spot (a moving hand covered it in `prior` too): the
+    // content is unknown either way. A one-column stretch drew sharp streaks that differed from
+    // the real frame every other frame; a soft, depth-gated average of the background beside the
+    // hole (3 columns deep, +-6 rows) is far less visible when it alternates with the real image.
+    float3 acc=0;
+    float wsum=0;
+    float zTol=max(1e-6,bestZ*0.04);
+    [unroll] for(int cx=0;cx<3;cx++) {
+        [unroll] for(int ry=-6;ry<=6;ry+=2) {
+            int2 q=clamp(bestSrc+int2(bestSide*cx*3,ry),int2(0,0),int2(width-1,height-1));
+            if(abs(readSrcZ(q)-bestZ)>zTol) continue;
+            float wt=1.0/(1.0+abs(float(ry))*0.25+float(cx)*0.5);
+            acc+=latest.Load(int3(q,0)).rgb*wt;
+            wsum+=wt;
         }
     }
-    float3 acc=c0*2.0;
-    float wsum=2.0;
-    if(okU) { float3 d=cU-c0; float cw=exp(-dot(d,d)*120.0); acc+=cU*cw; wsum+=cw; }
-    if(okD) { float3 d=cD-c0; float cw=exp(-dot(d,d)*120.0); acc+=cD*cw; wsum+=cw; }
+    if(wsum<=0) { acc=latest.Load(int3(clamp(bestSrc,int2(0,0),int2(width-1,height-1)),0)).rgb; wsum=1; }
     if(withFG>0) otherZ[tid.xy]=bestZ;
     return float4(acc/wsum,1.0);
 }
