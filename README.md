@@ -20,7 +20,6 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 - **F10 "Disable AFW up close" now also works in Kestrel Hybrid on foot, with 2, 3 and 5 m steps:** inside that distance each eye shows its own last real image turned with the head, so hands and close objects have no halo.
 - **F10 > VR Advanced > Kestrel edge stabilization (Off/Low/Medium/High, default Medium):** the reconstructed eye is pulled toward that eye's own last real view of the same surface (depth-checked, clamped to the source colors), so edges stop alternating between real and reconstructed every frame.
 - **Kestrel Hybrid: the strip behind hands, balusters and leaves comes from that eye's own last real frame** at its real depth (or the nearest background beside a moving hand), instead of background stretched from the side, which flickered as a halo.
-- **F10 > VR Advanced > Kestrel shader: Current / 0.9.241** switches instantly to the Kestrel reconstruction exactly as released in LarpCity VR 0.9.241, for comparison.
 - **Kestrel Hybrid no longer freezes the game for ~20 s when selected:** its shaders compile in the background at start and are cached on disk.
 - **Cutscenes and menus get DLSS FG in AFW/Hybrid + DLSS FG on cards with 20 GB or more.** v0.9.26 skipped it there to save the VRAM of a third DLSS-G feature, which 16 GB cards need. On 20 GB+ cards it fits, and cutscenes no longer run at a half or third of the refresh with repeated frames.
 
