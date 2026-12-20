@@ -503,7 +503,11 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
             }
         }
         float d=shift*zMax;
-        [branch] if(abs(d)<2.5) {
+        // What projects onto this pixel must be far too: a hand or rail closer by lands here
+        // from elsewhere in the newest view, and this path drew the scenery behind over it.
+        uint kNear=winner[tid.xy];
+        float zHere=kNear!=0 ? ((kNear>>14)-1u)/262142.0 : 0.0;
+        [branch] if(abs(d)<2.5 && abs(shift*zHere)<2.5) {
             float2 fsrc=float2((float(tid.x)+0.5-d)/size.x,uv.y);
             outputColor[tid.xy]=tint(settle(uv,zMax,fsrc,latest.SampleLevel(linearClamp,fsrc,0),true),float3(0,1,0));
             if(withFG>0) otherZ[tid.xy]=zMax;
