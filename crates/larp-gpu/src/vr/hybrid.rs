@@ -179,7 +179,21 @@ impl Hybrid {
         let desc = unsafe { colors[current].GetDesc() };
         let size = (w, h, color_srv_format(desc.Format));
         if slot.as_ref().is_none_or(|v| v.size != size) {
-            *slot = Some(Self::new(dev, size)?);
+            // A pipeline the driver refused once is refused again: do not retry every frame
+            // (each attempt recompiles in the driver and dropped the game to a few fps).
+            static REFUSED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            if let Some(why) = REFUSED.get() {
+                return Err(why.clone());
+            }
+            match Self::new(dev, size) {
+                Ok(h) => *slot = Some(h),
+                Err(e) => {
+                    if e.starts_with("Hybrid pipeline") || e.starts_with("Hybrid shader") {
+                        let _ = REFUSED.set(e.clone());
+                    }
+                    return Err(e);
+                }
+            }
         }
         let state = slot.as_mut().unwrap();
         let sh = shared(dev)?;

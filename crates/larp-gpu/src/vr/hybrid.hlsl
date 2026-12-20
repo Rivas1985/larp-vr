@@ -392,26 +392,25 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
         float2 scale=float2(0.5,-0.5)/extent;
         float behind=nearSideZ>bestZ*1.1 ? nearSideZ*0.8 : bestZ*1.06+1e-5;
-        float2 base=old;
-        static const float SIDE[9]={0,4,-4,8,-8,16,-16,32,-32};
-        [loop] for(int k=0;k<9;k++) {
-            float2 at=base+float2(SIDE[k]*float(bestSide)/width,0);
-            if(any(at<=0)||any(at>=1)) continue;
+        float2 pick=float2(-1,-1);
+        float pickZ=0;
+        [loop] for(int k=0;k<5;k++) {
+            float step=k==0 ? 0.0 : (k<3 ? 6.0 : 16.0);
+            float2 at=old+float2(((k&1)==1 ? step : -step)*float(bestSide)/width,0);
             int2 pq=clamp(int2(at*activeSize-oldJitter),0,int2(activeSize)-1);
             float pz=invZ(priorDepth.Load(int3(pq,0)));
-            if(pz<=0 || pz>behind) continue;
-            if(k==0) {
-                float3 moved2=dir+offset*pz/nearZ;
-                float2 at2=0.5+scale*moved2.xy/max(0.1,-moved2.z);
-                if(all(at2>0) && all(at2<1)) {
-                    int2 pq2=clamp(int2(at2*activeSize-oldJitter),0,int2(activeSize)-1);
-                    float pz2=invZ(priorDepth.Load(int3(pq2,0)));
-                    if(pz2>0 && pz2<=behind && abs(pz2-pz)<=0.1*pz) { at=at2; pz=pz2; }
-                }
-            }
-            if(withFG>0) otherZ[tid.xy]=pz;
+            if(all(at>0) && all(at<1) && pz>0 && pz<=behind) { pick=at; pickZ=pz; break; }
+        }
+        [branch] if(pick.x>=0) {
+            // Refine with `prior`'s own depth once (the donor's depth placed it only roughly).
+            float3 moved2=dir+offset*pickZ/nearZ;
+            float2 at2=0.5+scale*moved2.xy/max(0.1,-moved2.z);
+            int2 pq2=clamp(int2(at2*activeSize-oldJitter),0,int2(activeSize)-1);
+            float pz2=invZ(priorDepth.Load(int3(pq2,0)));
+            if(pick.x==old.x && all(at2>0) && all(at2<1) && pz2>0 && pz2<=behind && abs(pz2-pickZ)<=0.1*pickZ) { pick=at2; pickZ=pz2; }
+            if(withFG>0) otherZ[tid.xy]=pickZ;
             gPriorFill=true;
-            return prior.SampleLevel(linearClamp,at,0);
+            return prior.SampleLevel(linearClamp,pick,0);
         }
     } else if(!found) {
         if(withFG>0) otherZ[tid.xy]=invZ(priorDepth.Load(int3(clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1),0)));
@@ -511,28 +510,32 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
             return;
         }
     }
+    // fillDisocclusion is large; it is called from one place only, so the driver compiles one
+    // copy (two inlined copies made CreateComputePipelineState run out of memory).
     uint key=winner[tid.xy];
-    if(key!=0) {
+    bool fringe=false;
+    [branch] if(key!=0) {
         float z=((key>>14)-1u)/262142.0;
         int sx=int(key&16383u);
         int2 sp=int2(sx,int(tid.y));
         // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
-        if(isBgFringe(sp, z)) {
-            outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,true),gPriorFill ? float3(1,0,1) : float3(1,0,0));
+        fringe=isBgFringe(sp, z);
+        [branch] if(!fringe) {
+            // Subpixel inverse shift within the winning source footprint; never bilinearly
+            // filter across a depth discontinuity (prevents detached 1-px ghost hairlines).
+            float sub=clamp(tid.x-float(sx)-shift*z,-0.5,0.5);
+            int nDir=(sub<0) ? -1 : 1;
+            float nz=readSrcZ(sp+int2(nDir,0));
+            if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
+            float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
+            float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
+            outputColor[tid.xy]=settle(uv,z,src,stableEdge(uv,src,z,sampleCol),true);
+            if(withFG>0) otherZ[tid.xy]=z;
             return;
         }
-        // Subpixel inverse shift within the winning source footprint; never bilinearly
-        // filter across a depth discontinuity (prevents detached 1-px ghost hairlines).
-        float sub=clamp(tid.x-float(sx)-shift*z,-0.5,0.5);
-        int nDir=(sub<0) ? -1 : 1;
-        float nz=readSrcZ(sp+int2(nDir,0));
-        if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
-        float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
-        float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
-        outputColor[tid.xy]=settle(uv,z,src,stableEdge(uv,src,z,sampleCol),true);
-        if(withFG>0) otherZ[tid.xy]=z;
-    } else {
-        outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,false),gPriorFill ? float3(0,1,1) : float3(0,0,1));
     }
+    float4 filled=fillDisocclusion(tid,uv,size,fringe);
+    float3 t=fringe ? (gPriorFill ? float3(1,0,1) : float3(1,0,0)) : (gPriorFill ? float3(0,1,1) : float3(0,0,1));
+    outputColor[tid.xy]=tint(filled,t);
 }
