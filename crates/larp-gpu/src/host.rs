@@ -14200,10 +14200,24 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    /// `spare` is valid only straight from the idle pool (release joined the
+    /// close and cleared the recording) or fresh closed construction. A closed
+    /// list without an allocator alone is insufficient: repeats can be marked.
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if spare {
+            debug_assert!(self.released());
+            debug_assert_eq!(self.repeat.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(self.dirty.load(Ordering::Relaxed), 0);
+            self._alive.used();
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -14336,6 +14350,18 @@ impl HostList {
             // Every submission of the list has run: return slabs to the global
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
             return_card_constants(&self.card_constants);
+        }
+        // The next submission only clears these vectors if their dirty bits
+        // are set. Discard the old ranges before a new recording can set them
+        // again and append to the previous submission's entries.
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
