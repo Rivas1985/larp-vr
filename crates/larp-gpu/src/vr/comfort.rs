@@ -16,7 +16,7 @@ macro_rules! option {
 option!(ADAPTIVE_LOD, adaptive_lod, set_adaptive_lod, 2);
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
-option!(AFW_NEAR, afw_near, set_afw_near, 8);
+option!(AFW_NEAR, afw_near, set_afw_near, 5);
 static AFW_NEAR_VEH: AtomicU32 = AtomicU32::new(1);
 pub fn afw_near_veh() -> u32 {
     AFW_NEAR_VEH.load(Relaxed)
@@ -29,8 +29,8 @@ option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
 /// (searched view-dependent shift). 0 Off (default), 1 On, 2 Debug (tints touched pixels).
 /// Kestrel Hybrid + DLSS FG: give DLSS-G camera-reprojected motion vectors instead of
 /// optical flow alone (which leaves halos on foliage against the sky). Experimental, Off.
-/// Kestrel Hybrid edge stabilization: 0 off, 1 low, 2 medium (default), 3 high.
-static HYBRID_SETTLE: AtomicU32 = AtomicU32::new(2);
+/// Kestrel Hybrid edge stabilization: 0 off (default, no visible effect in testing), 1-3 low..high.
+static HYBRID_SETTLE: AtomicU32 = AtomicU32::new(0);
 pub fn hybrid_settle() -> u32 {
     HYBRID_SETTLE.load(Relaxed)
 }

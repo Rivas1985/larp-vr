@@ -36,10 +36,7 @@ unsafe extern "C" {
 pub(super) fn bypass_distance() -> f32 {
     let base = match afw_near() {
         0 => 0.,
-        n @ 1..=5 => (n + 1) as f32 * 0.25 * world_scale(),
-        6 => 2.0 * world_scale(),
-        7 => 3.0 * world_scale(),
-        _ => 5.0 * world_scale(),
+        n => (n + 1) as f32 * 0.25 * world_scale(),
     };
     // Independent vehicle-only cockpit bypass (1.35 m) so dashboard, A-pillars, and
     // side/rearview mirrors can use the real eye even when `afw_near` is Off on foot.
