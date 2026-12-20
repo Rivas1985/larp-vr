@@ -168,9 +168,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }
             }
             // Vertical fallback for thin/diagonal vehicle & close-object edges (A-pillars,
-            // windshield trim, steering wheel rims): if the horizontal search had to reach far
-            // or found nothing, prefer a nearby background donor directly above or below.
-            if(!found || bestStep>32) {
+            // windshield trim, steering wheel rims).
+            if(!found || bestStep>4) {
                 static const int VSTEPS[8] = {1,2,4,8,16,32,48,64};
                 float vBestZ=found ? bestZ : 2;
                 int2 vBestQ=bestQ;
@@ -184,7 +183,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         float4 vd=motion.Load(int3(vq,0));
                         if(vd.a<0.95) continue;
                         float vz=depth.Load(int3(vq,0));
-                        if(!found || (vs*3<bestStep && vz<=vBestZ*1.03+1e-6)) {
+                        if(!found || (vs*2<bestStep && vz<=vBestZ*1.03+1e-6) || vz<vBestZ*0.98) {
                             if(!vFound || vz<vBestZ || (abs(vz-vBestZ)<=max(1e-6,vBestZ*0.02) && vs<vBestStep)) {
                                 vBestZ=vz; vBestQ=vq; vBestStep=vs; vFound=true;
                             }
@@ -253,16 +252,37 @@ void main(uint3 id : SV_DispatchThreadID) {
                     }
                 }
             }
-            // Replace partial-alpha pixels at background depth directly with clean
-            // interior fill (hole-border pixels carrying foreground/DLSS bleed), while keeping
-            // smooth alpha blending on closer foreground silhouette edges.
+            // Keep closer foreground edges blended; replace partial-alpha background borders.
             float pz=depth.Load(int3(p,0));
             if(pixel.a<0.5 || (found && pz<=bestZ*1.03+1e-5)) {
                 pixel=float4(fill,1);
             } else {
                 pixel=float4(lerp(fill,pixel.rgb,pixel.a),1);
             }
-        } else if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0 && extent.x > 0 && nearZ > 0) {
+        } else {
+            // Despike 1-2px AA/DLSS fringe on smooth background hole borders.
+            int pDir=0;
+            [unroll] for(int s=-1;s<=1;s+=2) {
+                int2 n1=clamp(p+int2(s,0),0,int2(w-1,h-1));
+                int2 n2=clamp(p+int2(s*2,0),0,int2(w-1,h-1));
+                if(motion.Load(int3(n1,0)).a<0.5 || motion.Load(int3(n2,0)).a<0.5) pDir=-s;
+            }
+            if(pDir!=0) {
+                int2 q1=clamp(p+int2(pDir*3,0),0,int2(w-1,h-1));
+                int2 q2=clamp(p+int2(pDir*5,0),0,int2(w-1,h-1));
+                int2 q3=clamp(p+int2(pDir*7,0),0,int2(w-1,h-1));
+                float pz=depth.Load(int3(p,0));
+                float z1=depth.Load(int3(q1,0)), z2=depth.Load(int3(q2,0)), z3=depth.Load(int3(q3,0));
+                float4 c1=motion.Load(int3(q1,0)), c2=motion.Load(int3(q2,0)), c3=motion.Load(int3(q3,0));
+                float zt=max(1e-6,pz*0.04);
+                if(c1.a>=0.95 && c2.a>=0.95 && c3.a>=0.95 && abs(z1-pz)<=zt && abs(z2-pz)<=zt && abs(z3-pz)<=zt) {
+                    float3 dc=pixel.rgb-c1.rgb, d12=c2.rgb-c1.rgb, d13=c3.rgb-c1.rgb;
+                    if(dot(d12,d12)<0.008 && dot(d13,d13)<0.008 && dot(dc,dc)>0.04) {
+                        pixel=float4(c1.rgb,1);
+                    }
+                }
+            }
+            if (reflMode > 0.5 && priorSize.x > 0 && priorSize.y > 0 && extent.x > 0 && nearZ > 0) {
             float z = depth.Load(int3(p, 0));
             if (z > 0 && abs(shift * z) >= 2.0) {
                 float2 uv = (float2(p) + 0.5) / float2(w, h);
@@ -301,6 +321,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         pixel = viewDependentAFW(uv, old, z, pixel, w, h);
                     }
                 }
+            }
             }
         }
         result[id.xy]=pixel;
