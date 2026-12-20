@@ -310,6 +310,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
     // any candidate near a foreground depth cliff in `latest` so AA/DLSS fringe never bleeds in.
     static const int STEPS[24] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,448,512};
     float bestZ=2.0;
+    float nearSideZ=0;
     int2 bestSrc=int2(tid.xy);
     int bestSide=1;
     bool found=false;
@@ -338,6 +339,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
                     }
                 }
             }
+            nearSideZ=max(nearSideZ,sideZ);
             if(sideZ<bestZ) { bestZ=sideZ; bestSrc=sideSrc; bestSide=side; found=true; }
             break;
         }
@@ -377,20 +379,42 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         if(any(old<0)||any(old>1))old=uv;
     }
 
-    // The strip a closer object hides from the newest eye is exactly what this eye saw in its
-    // own last real frame (`prior`). Use it whenever `prior`'s depth right at the reprojected
-    // spot (3x3 texels) is that background. The former 16-tap ring reached 5 texels out, so next
-    // to every baluster, pole, leaf or hand it saw the object itself and fell back to stretching
-    // background from the side; that strip then differed every other frame and shimmered as a
-    // halo along one side of each object (blue in the Debug view).
-    int2 pq0=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
-    float pMaxZ=0;
-    [unroll] for(int k=0;k<9;k++) {
-        int2 pq=clamp(pq0+int2(k%3-1,k/3-1),0,int2(activeSize)-1);
-        pMaxZ=max(pMaxZ,invZ(priorDepth.Load(int3(pq,0))));
-    }
-    if(!found || (pMaxZ<=bestZ*1.06+1e-5 && pMaxZ>=bestZ*0.85)) {
-        if(withFG>0) otherZ[tid.xy]=pMaxZ;
+    // The strip a closer object hides from the newest eye is what this eye saw in its own last
+    // real frame (`prior`). The background there is often not at the side donor's depth (a
+    // railing behind a hand, the floor behind a baluster), so take `prior`'s own depth at the
+    // reprojected spot and reproject once more with it. Accept it if it is clearly behind the
+    // object that opened the hole. If that object (a moving hand) covered the spot in `prior`,
+    // look sideways in `prior` for the nearest background instead of stretching the newest view:
+    // the stretched strip is what flickered as a halo next to hands and balusters.
+    if(found && hasCamera>0) {
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
+        float2 scale=float2(0.5,-0.5)/extent;
+        float behind=nearSideZ>bestZ*1.1 ? nearSideZ*0.8 : bestZ*1.06+1e-5;
+        float2 base=old;
+        static const float SIDE[9]={0,4,-4,8,-8,16,-16,32,-32};
+        [loop] for(int k=0;k<9;k++) {
+            float2 at=base+float2(SIDE[k]*float(bestSide)/width,0);
+            if(any(at<=0)||any(at>=1)) continue;
+            int2 pq=clamp(int2(at*activeSize-oldJitter),0,int2(activeSize)-1);
+            float pz=invZ(priorDepth.Load(int3(pq,0)));
+            if(pz<=0 || pz>behind) continue;
+            if(k==0) {
+                float3 moved2=dir+offset*pz/nearZ;
+                float2 at2=0.5+scale*moved2.xy/max(0.1,-moved2.z);
+                if(all(at2>0) && all(at2<1)) {
+                    int2 pq2=clamp(int2(at2*activeSize-oldJitter),0,int2(activeSize)-1);
+                    float pz2=invZ(priorDepth.Load(int3(pq2,0)));
+                    if(pz2>0 && pz2<=behind && abs(pz2-pz)<=0.1*pz) { at=at2; pz=pz2; }
+                }
+            }
+            if(withFG>0) otherZ[tid.xy]=pz;
+            gPriorFill=true;
+            return prior.SampleLevel(linearClamp,at,0);
+        }
+    } else if(!found) {
+        if(withFG>0) otherZ[tid.xy]=invZ(priorDepth.Load(int3(clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1),0)));
         gPriorFill=true;
         return prior.SampleLevel(linearClamp,old,0);
     }
