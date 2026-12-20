@@ -169,6 +169,7 @@ export component MainWindow inherits Window {
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
     in-out property <int> upscaler-sharpening: 0;
+    in-out property <int> dlss-preset: 0;
     in-out property <int> texture-detail: 0;
     in-out property <int> texture-distance: 0;
     in-out property <int> object-detail-distance: 0;
@@ -739,6 +740,16 @@ export component MainWindow inherits Window {
                                 width: 250px;
                                 model: ["Default", "Off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0"];
                                 current-index <=> root.upscaler-sharpening;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "DLSS Preset (LARP_DLSS_PRESET)";
+                            subtitle: "Selects DLSS upscaler model preset (M = default, K, or L).";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Preset M (Default)", "Preset K", "Preset L"];
+                                current-index <=> root.dlss-preset;
                             }
                         }
 

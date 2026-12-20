@@ -90,9 +90,14 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     };
     cmd.env("LARP_RAM_TRIM", ram_trim);
 
-    if cfg.console_profile == 2 {
-        cmd.env("LARP_ANISOTROPY", "16");
-    }
+    cmd.env("LARP_ANISOTROPY", "16");
+
+    let dlss_preset = match cfg.dlss_preset {
+        1 => "K",
+        2 => "L",
+        _ => "M",
+    };
+    cmd.env("LARP_DLSS_PRESET", dlss_preset);
 
     if cfg.skip_intro {
         cmd.arg("--").arg("-skipToIIS");

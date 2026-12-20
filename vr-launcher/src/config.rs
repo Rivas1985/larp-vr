@@ -55,6 +55,7 @@ pub struct LauncherConfig {
     pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
     pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
     pub mip_bias: i32,     // 0=auto-soft, 1=auto, 2=-1.0, 3=-1.5, 4=-2.0, 5=off
+    pub dlss_preset: i32,  // 0=M (default), 1=K, 2=L
     pub ram_trim: i32,     // 0=auto, 1=always, 2=off
     pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
     pub skip_intro: bool,  // -- -skipToIIS
@@ -103,6 +104,7 @@ impl Default for LauncherConfig {
             veh_tilt_pct: 100,
             defer_lists: 0,
             mip_bias: 0,
+            dlss_preset: 0,
             ram_trim: 0,
             pose_export: false,
             skip_intro: true,
@@ -493,6 +495,7 @@ impl LauncherConfig {
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 100).clamp(0, 100);
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
+        cfg.dlss_preset = get_i32(&env, "dlss_preset", 0).clamp(0, 2);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
         cfg.pose_export = get_i32(&env, "pose_export", 0) != 0;
         cfg.skip_intro = get_i32(&env, "skip_intro", 1) != 0;
@@ -663,6 +666,7 @@ impl LauncherConfig {
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
                 ("defer_lists", self.defer_lists.to_string()),
                 ("mip_bias", self.mip_bias.to_string()),
+                ("dlss_preset", self.dlss_preset.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),
                 ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
                 ("skip_intro", if self.skip_intro { "1" } else { "0" }.to_string()),
