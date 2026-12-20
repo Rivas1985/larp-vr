@@ -25,7 +25,8 @@ bool cameraVectors() { return jittered<0; }
 float packedFlags() { return jittered<0 ? -jittered-0.5 : jittered; }
 float jitFlag() { return fmod(packedFlags(),2.0); }
 float nearCutoff() { return floor(fmod(packedFlags(),1e6)*0.5)*1e-5; }
-uint debugMode() { return uint(floor(packedFlags()*1e-6)); }
+uint debugMode() { return uint(floor(fmod(packedFlags(),4e6)*1e-6)); }
+float settleWeight() { uint m=uint(floor(packedFlags()/4e6)); return m==0 ? 0.0 : (m==1 ? 0.3 : (m==2 ? 0.5 : 0.7)); }
 static bool gPriorFill=false;
 float4 tint(float4 c,float3 t) { return debugMode()==2 ? float4(lerp(c.rgb,t,0.6),c.a) : c; }
 float invZ(float d) {
@@ -175,6 +176,36 @@ float4 viewDependent(float2 uv,float2 old,float z,float4 fresh) {
 // other frame. Reproject the real destination eye to the current pose.
 // Accept a small horizontal disparity correction only if both sides of
 // the edge match in reverse and the same surface is visible in both eyes.
+// The stale eye alternates every frame between its real image and this reconstruction, so any
+// difference between them (edge position from the coarser depth, guessed strips beside close
+// objects) flickers at half the frame rate as a halo. Pull the reconstruction toward this eye's
+// own last real view of the same surface, as TAA does across frames: reprojected with the camera
+// motion, accepted only when its depth is this surface, and clamped to the colors around the
+// source pixel so moving objects cannot leave trails.
+float4 settle(float2 uv,float z,float2 src,float4 col,bool clampToSource) {
+    float w=settleWeight();
+    if(w<=0 || hasCamera==0 || z<=0) return col;
+    float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+    float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+    float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(z/nearZ);
+    if(-moved.z<0.5) return col;
+    float2 old=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
+    if(any(old<=0)||any(old>=1)) return col;
+    int2 p=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
+    float rz=invZ(priorDepth.Load(int3(p,0)));
+    if(abs(rz*(-moved.z)-z)>0.05*z) return col;
+    float3 ref=prior.SampleLevel(linearClamp,old,0).rgb;
+    if(clampToSource) {
+        int2 sp=int2(src*float2(width,height));
+        float3 lo=col.rgb, hi=col.rgb;
+        [unroll] for(int k=0;k<9;k++) {
+            float3 c=latest.Load(int3(clamp(sp+int2(k%3-1,k/3-1),int2(0,0),int2(width-1,height-1)),0)).rgb;
+            lo=min(lo,c); hi=max(hi,c);
+        }
+        ref=clamp(ref,lo,hi);
+    }
+    return float4(lerp(col.rgb,ref,w),col.a);
+}
 float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
     if(hasCamera==0 || z<=0 || abs(shift*z)<2) return fresh;
     float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
@@ -450,7 +481,8 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         }
         float d=shift*zMax;
         [branch] if(abs(d)<2.5) {
-            outputColor[tid.xy]=tint(latest.SampleLevel(linearClamp,float2((float(tid.x)+0.5-d)/size.x,uv.y),0),float3(0,1,0));
+            float2 fsrc=float2((float(tid.x)+0.5-d)/size.x,uv.y);
+            outputColor[tid.xy]=tint(settle(uv,zMax,fsrc,latest.SampleLevel(linearClamp,fsrc,0),true),float3(0,1,0));
             if(withFG>0) otherZ[tid.xy]=zMax;
             return;
         }
@@ -474,7 +506,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
         float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
         float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
-        outputColor[tid.xy]=stableEdge(uv,src,z,sampleCol);
+        outputColor[tid.xy]=settle(uv,z,src,stableEdge(uv,src,z,sampleCol),true);
         if(withFG>0) otherZ[tid.xy]=z;
     } else {
         outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,false),gPriorFill ? float3(0,1,1) : float3(0,0,1));

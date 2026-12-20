@@ -22,7 +22,7 @@ pub(crate) fn prewarm_hybrid() {
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, tracked_hands, set_tracked_hands};
+pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
 pub mod pose_export;
@@ -1057,6 +1057,7 @@ pub fn save_settings() {
          hybrid_fill = {}\n\
          hybrid_reflect = {}\n\
          hybrid_debug = {}\n\
+         hybrid_settle = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1106,6 +1107,7 @@ pub fn save_settings() {
         hybrid_fill(),
         hybrid_reflect(),
         hybrid_debug(),
+        hybrid_settle(),
         wrist_pitch_deg(),
         tracked_hands(),
         fps_lock_mode(),
@@ -1191,6 +1193,7 @@ fn load_saved_settings() {
             "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
             "hybrid_reflect" => if let Ok(n) = val.parse::<u32>() { set_hybrid_reflect(n); loaded += 1; },
             "hybrid_debug" => if let Ok(n) = val.parse::<u32>() { set_hybrid_debug(n); loaded += 1; },
+            "hybrid_settle" => if let Ok(n) = val.parse::<u32>() { set_hybrid_settle(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {

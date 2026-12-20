@@ -262,7 +262,7 @@ impl Hybrid {
                 }
             }
             // F10 Kestrel debug view, packed above the cutoff: + 1e6 * mode.
-            params[31] += 1e6 * crate::vr::hybrid_debug() as f32;
+            params[31] += 1e6 * crate::vr::hybrid_debug() as f32 + 4e6 * crate::vr::hybrid_settle() as f32;
             // Each dispatch table is immutable until the worker fence retires.
             unsafe {
                 list.ResourceBarrier(&t.each_ref().map(|v| transition(v, READ, WRITE)));
