@@ -90,6 +90,8 @@ static const uint F_RETICLE        = 1u << 9;
 static const uint F_HIDE_UI_CENTER = 1u << 10;
 static const uint F_HANDS          = 1u << 11;
 static const uint F_AMBIENT_FILL   = 1u << 16;
+// Depth 3D only (never overlaps `near_mm = flags >> 17`, which is AER/AFW only).
+static const uint F_D3D_PRIOR      = 1u << 17;
 
 // Each eye's share of the disparity: +-0.5 normally; the aiming eye (VIVR) moves the split so one
 // eye gets 0 (the game's own camera, sights aligned) and the other the whole parallax.
@@ -204,33 +206,24 @@ void afw_gather(int e, inout float2 q, inout int source_eye)
 
 // Reversed-Z (the title default): z = near / d, so k / z = k * d / near.
 // Standard-Z fallback: linearize from [0, 1] using near_z, far_z.
-// Reads the nearest of the 2x2 depth texels around `r` (max in Reversed-Z, min in Standard-Z):
-// the title's depth buffer is TAA-jittered by a fraction of a pixel each frame while upscaled
-// color is unjittered, so a single texel flips foreground/background edges frame-to-frame;
-// nearest-of-2x2 holds silhouette edges rock-steady!
+// Reads the exact center depth texel rather than dilating a 2x2 foreground max:
+// dilating max depth fattens silhouettes by ~1.7x output pixels at Balanced scale,
+// dragging foreground disparity onto background pixels and causing halo/double edges.
 float texel_disparity(int2 r)
 {
     if ((flags & F_FLAT) != 0u || k <= 0.0)
         return 0.0;
     int2 last = int2((int)rw - 1, (int)rh - 1);
     int2 r0 = clamp(r, int2(0, 0), last);
-    int2 r1 = clamp(r + int2(1, 0), int2(0, 0), last);
-    int2 r2 = clamp(r + int2(0, 1), int2(0, 0), last);
-    int2 r3 = clamp(r + int2(1, 1), int2(0, 0), last);
-    float d0 = dep.Load(int3(r0, 0)).x;
-    float d1 = dep.Load(int3(r1, 0)).x;
-    float d2 = dep.Load(int3(r2, 0)).x;
-    float d3 = dep.Load(int3(r3, 0)).x;
+    float d = dep.Load(int3(r0, 0)).x;
     if ((flags & F_DEPTH_INVERTED) != 0u)
     {
-        float d = max(max(d0, d1), max(d2, d3));
         if (d <= 1e-7)
             return 0.0;
         return min(k * d / max(near_z, 1e-4), cap);
     }
     else
     {
-        float d = min(min(d0, d1), min(d2, d3));
         if (d >= 0.999999)
             return 0.0;
         float denom = max(far_z - d * (far_z - near_z), 1e-4);
@@ -370,7 +363,26 @@ float4 frame_fine_eye(int e, float2 q, float2 spp)
         return acc * (inv_n * inv_n);
     }
     if ((flags & F_CATMULL_ROM) != 0u)
+    {
+        // Guard Catmull-Rom against ringing across depth silhouettes in Depth 3D mode.
+        if ((flags & (F_FLAT | F_AER)) == 0u && k > 0.0)
+        {
+            float dc = dmap_srv.Load(int3(texel_at(q), 0)).x;
+            float dg = max(
+                max(
+                    abs(dmap_srv.Load(int3(texel_at(q + float2(1.5, 0.0)), 0)).x - dc),
+                    abs(dmap_srv.Load(int3(texel_at(q - float2(1.5, 0.0)), 0)).x - dc)
+                ),
+                max(
+                    abs(dmap_srv.Load(int3(texel_at(q + float2(0.0, 1.5)), 0)).x - dc),
+                    abs(dmap_srv.Load(int3(texel_at(q - float2(0.0, 1.5)), 0)).x - dc)
+                )
+            );
+            if (dg > 1.5)
+                return frame_at_eye(e, q);
+        }
         return catmull_rom_eye(e, q);
+    }
     return frame_at_eye(e, q);
 }
 
@@ -621,11 +633,10 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         uint mark = land[land_index(e, lcol, lrow)];
         float landed = ((mark & 0xffff0000u) == tag_hi) ? (float)(mark & 0xffffu) * (1.0 / 128.0) : 0.0;
 
-        // 1. Halo-free epipolar search along the disparity ray (kagian2/larp-vr method):
-        //    Walk `s = ex + fe * (t - conv_px)` over `[0, cap]` to find the nearest surface whose
-        //    reprojection lands on `ex`, while ALSO tracking the first point that lands short of
-        //    `ex` (`behind`) — the background surface right behind any disoccluded gap!
-        const int STEPS = 20;
+        // 1. Halo-free epipolar search along the disparity ray with tighter sampling +
+        //    bracketed bisection so thin silhouettes (hair, arms, pillars, fences) never
+        //    slip between coarse steps or pull foreground color into disoccluded gaps.
+        const int STEPS = 36;
         const float step_px = max(cap, 1.0) / (float)STEPS;
         const float near_enough = step_px * 0.5 + 0.5;
         float best_d = -1.0;
@@ -633,6 +644,8 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         bool behind_seen = false;
         float behind_m = ex;
         float behind_d = 0.0;
+        float prev_t = 0.0;
+        float prev_sd = disparity_at(q0 - fe * conv_px * dv);
         [loop]
         for (int ks = 0; ks <= STEPS; ++ks)
         {
@@ -647,22 +660,44 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             if (!behind_seen && sd < t_d - near_enough)
             {
                 behind_seen = true;
-                // Step 1.5 px further into the background, away from the near edge's AA fringe.
-                behind_m = sm + fe * 1.5;
-                behind_d = sd;
+                // 5-step bisection between the previous sample and this background sample
+                // to pinpoint the clean background side of the disocclusion boundary.
+                float lo = prev_t;
+                float hi = t_d;
+                [unroll]
+                for (int bi = 0; bi < 5; ++bi)
+                {
+                    float mid = 0.5 * (lo + hi);
+                    float md = disparity_at(q0 + (fe * (mid - conv_px)) * dv);
+                    if (md < mid - 0.5)
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+                float b_base = ex + fe * (hi - conv_px);
+                // Sample 2 px further into background (min of 3 probes) to clear AA/DLSS fringe.
+                float d_a = disparity_at(q0 + (b_base + fe * 2.0 - ex) * dv);
+                float d_b = disparity_at(q0 + (b_base + fe * 3.5 - ex) * dv);
+                float d_c = disparity_at(q0 + (b_base + fe * 5.0 - ex) * dv);
+                behind_m = b_base + fe * 2.0;
+                behind_d = d_a;
+                if (d_b < behind_d) { behind_d = d_b; behind_m = b_base + fe * 3.5; }
+                if (d_c < behind_d) { behind_d = d_c; behind_m = b_base + fe * 5.0; }
             }
+            prev_t = t_d;
+            prev_sd = sd;
         }
         if (best_d >= 0.0)
         {
             // Sub-pixel fixed-point refinement so smooth slopes (ground/roads) never stair-step.
-            // Clamped within `step_px + 1.0` so it never jumps across a foreground edge.
+            // Clamped within `step_px + 0.75` so it never jumps across a foreground edge.
             float s = best_m;
             [unroll]
-            for (int ri = 0; ri < 3; ++ri)
+            for (int ri = 0; ri < 4; ++ri)
             {
                 float sd = disparity_at(q0 + (s - ex) * dv);
                 float next_m = ex + fe * (sd - conv_px);
-                if (abs(next_m - best_m) > step_px + 1.0)
+                if (abs(next_m - best_m) > step_px + 0.75)
                     break;
                 s = next_m;
                 best_d = sd;
@@ -678,7 +713,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             shown = behind_d;
             hole = (fe >= 0.0) ? 1.0 : -1.0;
             hole_far_d = behind_d;
-            hole_cut = behind_d + 1.5;
+            hole_cut = behind_d + 1.0;
             hole_d = 0.0;
         }
         else
@@ -695,11 +730,12 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             mm = s;
             shown = sd;
         }
-        // 2. Foreground occlusion check from phase 0's splat marks (keeps thin foreground edges crisp).
+        // 2. Foreground occlusion check from phase 0's splat marks (strict 1.0 px check so
+        //    splatted edges never overwrite clean disoccluded background pixels).
         if (landed > shown + 0.5)
         {
             float pl = ex + fe * (landed - conv_px);
-            if (abs(disparity_at(q0 + (pl - ex) * dv) - landed) <= 2.0)
+            if (abs(disparity_at(q0 + (pl - ex) * dv) - landed) <= 1.0)
             {
                 mm = pl;
                 hole = 0.0;
@@ -743,10 +779,10 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         // inward toward the foreground silhouette!) and verify a 3-sample neighborhood so
         // anti-aliased person/hair fringes are never copied into disoccluded background holes.
         float2 across = float2(-dv.y, dv.x) / max(e2s, 1e-4);
-        float bg_cut = hole_far_d + 1.5;
+        float bg_cut = hole_far_d + 1.0;
         float4 sum = 0.0;
         float wsum = 0.0;
-        static const float offs[5] = { 3.0, 6.0, 10.0, 16.0, 24.0 };
+        static const float offs[5] = { 2.5, 5.5, 10.0, 16.0, 24.0 };
         static const float wgts[5] = { 0.34, 0.26, 0.18, 0.13, 0.09 };
         [unroll]
         for (int k_i = 0; k_i < 5; ++k_i)
@@ -762,7 +798,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         if (wsum > 0.0)
         {
             // Light vertical neighbor blend at the clean background tap to eliminate horizontal streaks.
-            float2 pb = q0 + (mm + hole * (hole_d + 5.0) - ex) * dv;
+            float2 pb = q0 + (mm + hole * (hole_d + 4.5) - ex) * dv;
             float2 pu = pb + 3.0 * across;
             float2 pd = pb - 3.0 * across;
             if (disparity_at(pu) <= bg_cut) { sum += frame_at(pu) * 0.15; wsum += 0.15; }
@@ -771,20 +807,66 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         }
         else
         {
-            // Fallback: march further outward into true background (up to 48 px) so we NEVER
-            // fall back to `frame_at(q)` on the foreground person (which causes a double image!).
+            // Vertical fallback first for thin/diagonal edges (A-pillars, poles, hair):
+            // avoids horizontal smears when no close horizontal background donor is found.
+            bool v_hit = false;
             float4 found_bg = frame_at(q0 + (mm + hole * (hole_d + 28.0) - ex) * dv);
+            static const float voffs[5] = { 3.0, 6.0, 12.0, 20.0, 32.0 };
             [unroll]
-            for (int step_i = 1; step_i <= 6; ++step_i)
+            for (int vi = 0; vi < 5; ++vi)
             {
-                float2 ps = q0 + (mm + hole * (hole_d + 24.0 + (float)step_i * 6.0) - ex) * dv;
-                if (disparity_at(ps) <= hole_cut)
+                float2 pvu = q + across * voffs[vi];
+                if (disparity_at(pvu) <= hole_cut)
                 {
-                    found_bg = frame_at(ps);
+                    found_bg = frame_at(pvu);
+                    v_hit = true;
+                    break;
+                }
+                float2 pvd = q - across * voffs[vi];
+                if (disparity_at(pvd) <= hole_cut)
+                {
+                    found_bg = frame_at(pvd);
+                    v_hit = true;
                     break;
                 }
             }
+            if (!v_hit)
+            {
+                // Fallback: march further outward into true background (up to 60 px) so we NEVER
+                // fall back to `frame_at(q)` on the foreground person (which causes a double image!).
+                [unroll]
+                for (int step_i = 1; step_i <= 6; ++step_i)
+                {
+                    float2 ps = q0 + (mm + hole * (hole_d + 24.0 + (float)step_i * 6.0) - ex) * dv;
+                    if (disparity_at(ps) <= hole_cut)
+                    {
+                        found_bg = frame_at(ps);
+                        break;
+                    }
+                }
+            }
             c = found_bg;
+        }
+        // Hole-only previous-frame background reuse (zero cost on non-hole pixels, zero extra VRAM):
+        // in Depth 3D mode (`F_D3D_PRIOR`), `src_r` (t4) holds the previous frame color and `old_dep`
+        // (t6) holds the previous frame depth. Only accept when the prior depth matches the clean
+        // background depth AND the color stays reasonably close to our spatial background donor.
+        if ((flags & (F_D3D_PRIOR | F_AER)) == F_D3D_PRIOR && hole_far_d > 0.0)
+        {
+            float expected_d = ((flags & F_DEPTH_INVERTED) != 0u)
+                ? hole_far_d * max(near_z, 1e-4) / max(k, 1e-4)
+                : (far_z * max(k - hole_far_d * near_z, 1e-4)) / max(k * (far_z - near_z), 1e-4);
+            float prev_d = old_dep.Load(int3(texel_at(q0), 0)).x;
+            float d_tol = max(1e-5, expected_d * 0.08);
+            if (abs(prev_d - expected_d) <= d_tol)
+            {
+                float2 p_uv = q0 / float2((float)src_w, (float)src_h);
+                float4 prev_c = src_r.SampleLevel(lin_clamp, p_uv, 0.0);
+                float3 cd = prev_c.rgb - c.rgb;
+                float diff2 = dot(cd, cd);
+                float w = 0.85 * (1.0 - smoothstep(0.04, 0.20, diff2));
+                c.rgb = lerp(c.rgb, prev_c.rgb, w);
+            }
         }
     }
     else if (hole != 0.0)

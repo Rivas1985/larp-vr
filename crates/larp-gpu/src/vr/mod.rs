@@ -3014,6 +3014,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut repeated_real = 0u32;
     let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
     let mut smooth_asw_vel: [f32; 3] = [0.0; 3];
+    // Depth 3D zero-VRAM temporal hole-fill history: keeps one prior ring slot pinned in
+    // `mailbox.active_aer_slots[1]` while in non-AER Depth 3D mode (cleared whenever AER is active).
+    let mut d3d_prev_color: Option<(u32, ID3D12Resource, u32, u32, u64)> = None;
+    let mut d3d_prev_depth: Option<DepthSnapshot> = None;
     let mut recenter_level_frames: u32 = 0;
     let mut recenter_anchor_frames: u32 = 0;
     let mut pitch_still_frames: u32 = 0;
@@ -4412,6 +4416,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let mut midpoint = false;
             // Position of a generated pair between the two real pairs (1/2 at 2x; 1/3, 2/3 at 3x).
             let mut midpoint_t = 0.5f32;
+            let mut d3d_prior_active = false;
             let rec = (|| -> Result<bool, String> {
                 unsafe {
                     allocator.Reset().map_err(|e| format!("alloc reset: {e}"))?;
@@ -4420,6 +4425,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let mut c = constants;
                 let mut left = &color;
                 let mut right = color_r.as_ref();
+                let mut d3d_old_depth: Option<&ID3D12Resource> = None;
+                if use_aer {
+                    if d3d_prev_color.take().is_some() {
+                        mailbox.active_aer_slots[0].store(u32::MAX, Ordering::Release);
+                        mailbox.active_aer_slots[1].store(u32::MAX, Ordering::Release);
+                    }
+                    d3d_prev_depth = None;
+                } else if (c.flags & F_FLAT) == 0 && right.is_none() {
+                    if let (Some((_, prev_tex, pw, ph, prev_cv)), Some(prev_d), Some(cur_d)) = (
+                        d3d_prev_color.as_ref(),
+                        d3d_prev_depth.as_ref(),
+                        depth_snap.as_ref(),
+                    ) && *pw == src_w
+                        && *ph == src_h
+                        && *prev_cv < copy_val
+                        && prev_d.render == cur_d.render
+                        && let Some(pd_res) = prev_d.depth.as_deref()
+                    {
+                        right = Some(prev_tex);
+                        d3d_old_depth = Some(pd_res);
+                        c.flags |= stereo::F_D3D_PRIOR;
+                        d3d_prior_active = true;
+                    }
+                }
                 let reconstructed;
                 let generated;
                 let hybrid_output;
@@ -4533,7 +4562,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     right,
                     depth_snap.as_ref().and_then(|d| d.depth.as_deref()),
                     afw.and_then(|(_, d)| d.motion.as_deref()),
-                    afw.and_then(|(old, _)| old.depth.as_deref()),
+                    afw.and_then(|(old, _)| old.depth.as_deref()).or(d3d_old_depth),
                     ui_tex.as_ref(),
                     real_eyes,
                     [xr_eye_l, xr_eye_r],
@@ -4593,6 +4622,24 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
                 gpu_inputs.extend(depth_snap.iter().cloned());
                 gpu_inputs.extend(afw_old.iter().cloned());
+                if d3d_prior_active {
+                    gpu_inputs.extend(d3d_prev_depth.iter().cloned());
+                }
+                if !use_aer && (constants.flags & F_FLAT) == 0 && has_depth_tex {
+                    let cur_slot = mailbox.active_slot.load(Ordering::Acquire);
+                    let need_advance = d3d_prev_color
+                        .as_ref()
+                        .is_none_or(|(_, _, pw, ph, pcv)| *pw != src_w || *ph != src_h || *pcv < copy_val);
+                    if need_advance && cur_slot < COPY_SLOTS as u32 {
+                        // Move the slot that was just read on the submitted command list into
+                        // `active_aer_slots[0]` so the producer cannot overwrite it in flight,
+                        // and pin the newly recorded slot in `active_aer_slots[1]` for next frame.
+                        let just_used = mailbox.active_aer_slots[1].swap(cur_slot, Ordering::AcqRel);
+                        mailbox.active_aer_slots[0].store(just_used, Ordering::Release);
+                        d3d_prev_color = Some((cur_slot, color.clone(), src_w, src_h, copy_val));
+                        d3d_prev_depth = depth_snap.clone();
+                    }
+                }
                 match recovery {
                     HybridPath::Fresh=>recovery_counts[0]+=1,
                     HybridPath::Shared=>recovery_counts[1]+=1,

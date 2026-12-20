@@ -51,6 +51,9 @@ pub(crate) const F_HANDS: u32 = 1 << 11;
 /// Fill out-of-FOV peripheral edges with a soft dimmed ambient sample (immersive gameplay only;
 /// disabled for cutscenes, menus, F10 overlay, and floating theater screens).
 pub(crate) const F_AMBIENT_FILL: u32 = 1 << 16;
+/// Depth 3D only: `src_r` (t4) holds previous frame color and `old_dep` (t6) holds previous frame
+/// depth for hole-only disocclusion reuse. Never set together with `F_AER` / `near_mm` (bits 17..31).
+pub(crate) const F_D3D_PRIOR: u32 = 1 << 17;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
