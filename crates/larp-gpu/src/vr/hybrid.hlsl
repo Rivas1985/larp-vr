@@ -24,7 +24,9 @@ SamplerState linearClamp:register(s0);
 bool cameraVectors() { return jittered<0; }
 float packedFlags() { return jittered<0 ? -jittered-0.5 : jittered; }
 float jitFlag() { return fmod(packedFlags(),2.0); }
-float nearCutoff() { return floor(packedFlags()*0.5)*1e-5; }
+float nearCutoff() { return floor(fmod(packedFlags(),1e6)*0.5)*1e-5; }
+uint debugMode() { return uint(floor(packedFlags()*1e-6)); }
+float4 tint(float4 c,float3 t) { return debugMode()==2 ? float4(lerp(c.rgb,t,0.6),c.a) : c; }
 float invZ(float d) {
     return saturate(inverted>0 ? d : 1-d*(1-nearZ/farZ));
 }
@@ -394,6 +396,11 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
     // mirrors): this eye's own last real view, turned with the head (rotation only), as in
     // PureDark AFW. Projecting the other eye moves a mirror's contents by the mirror surface's
     // disparity, so they jumped sideways and back every frame; the eye's own copy does not.
+    [branch] if(debugMode()==1) {
+        outputColor[tid.xy]=latest.Load(int3(tid.xy,0));
+        if(withFG>0) otherZ[tid.xy]=readSrcZ(int2(tid.xy));
+        return;
+    }
     float cutoffZ=nearCutoff();
     [branch] if(cutoffZ>0 && hasCamera>0) {
         float2 old=uv;
@@ -416,7 +423,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
             zNear=max(zNear,invZ(priorDepth.Load(int3(pq,0))));
         }
         if(zNear>=cutoffZ) {
-            outputColor[tid.xy]=float4(prior.SampleLevel(linearClamp,old,0).rgb,1);
+            outputColor[tid.xy]=tint(float4(prior.SampleLevel(linearClamp,old,0).rgb,1),float3(1,1,0));
             if(withFG>0) otherZ[tid.xy]=zNear;
             return;
         }
@@ -436,7 +443,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         }
         float d=shift*zMax;
         [branch] if(abs(d)<2.5) {
-            outputColor[tid.xy]=latest.SampleLevel(linearClamp,float2((float(tid.x)+0.5-d)/size.x,uv.y),0);
+            outputColor[tid.xy]=tint(latest.SampleLevel(linearClamp,float2((float(tid.x)+0.5-d)/size.x,uv.y),0),float3(0,1,0));
             if(withFG>0) otherZ[tid.xy]=zMax;
             return;
         }
@@ -449,7 +456,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
         if(isBgFringe(sp, z)) {
-            outputColor[tid.xy]=fillDisocclusion(tid,uv,size,true);
+            outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,true),float3(1,0,0));
             return;
         }
         // Subpixel inverse shift within the winning source footprint; never bilinearly
@@ -463,6 +470,6 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         outputColor[tid.xy]=stableEdge(uv,src,z,sampleCol);
         if(withFG>0) otherZ[tid.xy]=z;
     } else {
-        outputColor[tid.xy]=fillDisocclusion(tid,uv,size,false);
+        outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,false),float3(0,0,1));
     }
 }

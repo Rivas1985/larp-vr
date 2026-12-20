@@ -2740,6 +2740,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
         VRAM_MIB.store((desc.DedicatedVideoMemory >> 20) as u64, Ordering::Relaxed);
+        crate::vr::prewarm_hybrid();
         tracing::info!(
             name = %name.replace(char::is_control, " "),
             luid = %adapter_luid(&desc),

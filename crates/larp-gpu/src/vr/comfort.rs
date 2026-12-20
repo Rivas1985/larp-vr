@@ -29,12 +29,14 @@ option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
 /// (searched view-dependent shift). 0 Off (default), 1 On, 2 Debug (tints touched pixels).
 /// Kestrel Hybrid + DLSS FG: give DLSS-G camera-reprojected motion vectors instead of
 /// optical flow alone (which leaves halos on foliage against the sky). Experimental, Off.
-static HYBRID_FG_MV: AtomicU32 = AtomicU32::new(0);
-pub fn hybrid_fg_mv() -> u32 {
-    HYBRID_FG_MV.load(Relaxed)
+/// Kestrel Hybrid debug view: 0 off, 1 no reconstruction (both eyes show the newest view,
+/// flat), 2 colour the reconstruction paths.
+static HYBRID_DEBUG: AtomicU32 = AtomicU32::new(0);
+pub fn hybrid_debug() -> u32 {
+    HYBRID_DEBUG.load(Relaxed)
 }
-pub fn set_hybrid_fg_mv(n: u32) {
-    HYBRID_FG_MV.store(n.min(1), Relaxed)
+pub fn set_hybrid_debug(n: u32) {
+    HYBRID_DEBUG.store(n.min(2), Relaxed)
 }
 static HYBRID_REFLECT: AtomicU32 = AtomicU32::new(0);
 pub fn hybrid_reflect() -> u32 {

@@ -6,6 +6,91 @@ use windows::core::s;
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 const SOURCE_H: &str = include_str!("hybrid.hlsl");
+const ENTRIES: [&str; 3] = ["ClearMap", "Project", "Resolve"];
+
+/// FXC needs many seconds for these three kernels (their loops are unrolled), which froze the
+/// game for ~20 s whenever Kestrel Hybrid was first selected. The bytecode is now compiled once
+/// on a background thread at device start ([`prewarm`]) and kept on disk between runs, keyed by
+/// the shader source, so entering the mode only creates pipelines.
+static BYTECODE: std::sync::OnceLock<Result<[Vec<u8>; 3], String>> = std::sync::OnceLock::new();
+
+fn cache_path() -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    SOURCE_H.hash(&mut h);
+    "cs_5_1".hash(&mut h);
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("larp").join("cache");
+    Some(dir.join(format!("hybrid-{:016x}.bin", h.finish())))
+}
+
+fn load_cached() -> Option<[Vec<u8>; 3]> {
+    let bytes = std::fs::read(cache_path()?).ok()?;
+    let mut rest = bytes.as_slice();
+    let mut take = || -> Option<Vec<u8>> {
+        let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let blob = rest.get(4..4 + n)?.to_vec();
+        rest = &rest[4 + n..];
+        (n > 0).then_some(blob)
+    };
+    Some([take()?, take()?, take()?])
+}
+
+fn store_cached(blobs: &[Vec<u8>; 3]) {
+    let Some(path) = cache_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        // Drop bytecode of older shader versions.
+        if let Ok(list) = std::fs::read_dir(dir) {
+            for e in list.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("hybrid-") && e.path() != path {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for b in blobs {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn bytecode() -> Result<&'static [Vec<u8>; 3], String> {
+    BYTECODE
+        .get_or_init(|| {
+            if let Some(blobs) = load_cached() {
+                crate::vr::log_msg("vr: Hybrid shaders loaded from cache");
+                return Ok(blobs);
+            }
+            let t = std::time::Instant::now();
+            let mut out: [Vec<u8>; 3] = Default::default();
+            for (slot, name) in out.iter_mut().zip(ENTRIES) {
+                let entry = std::ffi::CString::new(name).unwrap();
+                *slot = crate::host::compile(SOURCE_H, windows::core::PCSTR(entry.as_ptr().cast()), s!("cs_5_1"))
+                    .map_err(|e| format!("Hybrid shader {name}: {e}"))?;
+            }
+            crate::vr::log_msg(&format!("vr: Hybrid shaders compiled in {} ms", t.elapsed().as_millis()));
+            store_cached(&out);
+            Ok(out)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Compiles (or loads) the Hybrid bytecode off the render thread.
+pub(crate) fn prewarm() {
+    let _ = std::thread::Builder::new()
+        .name("larp-hybrid-shaders".into())
+        .spawn(|| {
+            let _ = bytecode();
+        });
+}
 
 pub(crate) struct Hybrid {
     size: (u32, u32, DXGI_FORMAT),
@@ -16,9 +101,9 @@ pub(crate) struct Hybrid {
 impl Hybrid {
     fn new(dev: &ID3D12Device, size: (u32, u32, DXGI_FORMAT)) -> Result<Self, String> {
         let sh = shared(dev)?;
-        let compile = |name| -> Result<ID3D12PipelineState, String> {
-            let bc = crate::host::compile(SOURCE_H, name, s!("cs_5_1"))
-                .map_err(|e| format!("Hybrid shader: {e}"))?;
+        let blobs = bytecode()?;
+        let compile = |i: usize| -> Result<ID3D12PipelineState, String> {
+            let bc = &blobs[i];
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::ManuallyDrop::new(Some(sh.root.clone())),
                 CS: D3D12_SHADER_BYTECODE {
@@ -32,9 +117,9 @@ impl Hybrid {
             p.map_err(|e| format!("Hybrid pipeline: {e}"))
         };
         let stages = [
-            compile(s!("ClearMap"))?,
-            compile(s!("Project"))?,
-            compile(s!("Resolve"))?,
+            compile(0)?,
+            compile(1)?,
+            compile(2)?,
         ];
         let tex = |format| {
             create_default_resource(
@@ -125,18 +210,6 @@ impl Hybrid {
             post.is_some(),
         );
         let t = &state.textures;
-        // Same camera-history test as `params[22]` below.
-        let mv_on = crate::vr::hybrid_fg_mv() != 0
-            && post.is_some()
-            && match (d.cam_mtx, old.cam_mtx) {
-                (Some(a), Some(b)) => {
-                    let base = if current == 0 { c.afw_baseline } else { -c.afw_baseline };
-                    let diff: [f32; 3] = std::array::from_fn(|i| a[3][i] + base * a[0][i] - b[3][i]);
-                    let dot = |x: &[f32], y: &[f32]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-                    old.seq != d.seq && dot(&diff, &diff) < 4. && dot(&a[2], &b[2]) > 0.90
-                }
-                _ => false,
-            };
         if state.cached != Some(key) {
             let mut params = [0f32; 32];
             params[0] = f32::from_bits(w);
@@ -188,11 +261,8 @@ impl Hybrid {
                     };
                 }
             }
-            // Camera-reprojected motion vectors for DLSS-G (option, needs camera history):
-            // flagged by a negative `jittered` slot, -(packed + 0.5).
-            if mv_on {
-                params[31] = -(params[31] + 0.5);
-            }
+            // F10 Kestrel debug view, packed above the cutoff: + 1e6 * mode.
+            params[31] += 1e6 * crate::vr::hybrid_debug() as f32;
             // Each dispatch table is immutable until the worker fence retires.
             unsafe {
                 list.ResourceBarrier(&t.each_ref().map(|v| transition(v, READ, WRITE)));
@@ -276,7 +346,7 @@ impl Hybrid {
                     current,
                     baseline: c.afw_baseline,
                     seq: d.seq,
-                    vectors: mv_on,
+                    vectors: false,
                     camera: crate::dlssfg::Camera {
                         matrix,
                         near: d.near,
