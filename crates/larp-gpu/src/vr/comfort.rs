@@ -16,7 +16,7 @@ macro_rules! option {
 option!(ADAPTIVE_LOD, adaptive_lod, set_adaptive_lod, 2);
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
-option!(AFW_NEAR, afw_near, set_afw_near, 5);
+option!(AFW_NEAR, afw_near, set_afw_near, 8);
 static AFW_NEAR_VEH: AtomicU32 = AtomicU32::new(1);
 pub fn afw_near_veh() -> u32 {
     AFW_NEAR_VEH.load(Relaxed)

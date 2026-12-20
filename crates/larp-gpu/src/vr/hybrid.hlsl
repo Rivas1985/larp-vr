@@ -26,6 +26,7 @@ float packedFlags() { return jittered<0 ? -jittered-0.5 : jittered; }
 float jitFlag() { return fmod(packedFlags(),2.0); }
 float nearCutoff() { return floor(fmod(packedFlags(),1e6)*0.5)*1e-5; }
 uint debugMode() { return uint(floor(packedFlags()*1e-6)); }
+static bool gPriorFill=false;
 float4 tint(float4 c,float3 t) { return debugMode()==2 ? float4(lerp(c.rgb,t,0.6),c.a) : c; }
 float invZ(float d) {
     return saturate(inverted>0 ? d : 1-d*(1-nearZ/farZ));
@@ -359,6 +360,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
     }
     if(!found || (pMaxZ<=bestZ*1.06+1e-5 && pMaxZ>=bestZ*0.85)) {
         if(withFG>0) otherZ[tid.xy]=pMaxZ;
+        gPriorFill=true;
         return prior.SampleLevel(linearClamp,old,0);
     }
 
@@ -461,7 +463,7 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
         if(isBgFringe(sp, z)) {
-            outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,true),float3(1,0,0));
+            outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,true),gPriorFill ? float3(1,0,1) : float3(1,0,0));
             return;
         }
         // Subpixel inverse shift within the winning source footprint; never bilinearly
@@ -475,6 +477,6 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         outputColor[tid.xy]=stableEdge(uv,src,z,sampleCol);
         if(withFG>0) otherZ[tid.xy]=z;
     } else {
-        outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,false),float3(0,0,1));
+        outputColor[tid.xy]=tint(fillDisocclusion(tid,uv,size,false),gPriorFill ? float3(0,1,1) : float3(0,0,1));
     }
 }
