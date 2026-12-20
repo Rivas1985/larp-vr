@@ -499,9 +499,17 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
         uint kNear=winner[tid.xy];
         float zHere=kNear!=0 ? ((kNear>>14)-1u)/262142.0 : 0.0;
         [branch] if(abs(d)<2.5 && abs(shift*zHere)<2.5) {
-            float2 fsrc=float2((float(tid.x)+0.5-d)/size.x,uv.y);
-            outputColor[tid.xy]=tint(settle(uv,zMax,fsrc,latest.SampleLevel(linearClamp,fsrc,0),true),float3(0,1,0));
-            if(withFG>0) otherZ[tid.xy]=zMax;
+            // zMax is the nearest depth around here, so sky or water beside a trunk, pole or
+            // branch was moved with that object's shift and jumped up to 2.5 px against the real
+            // frame every other frame: a shimmering band around distant objects. Look up the
+            // depth at the source this shift reaches and shift by that instead (one fixed-point
+            // step), so each surface keeps its own shift; +-1 texel keeps 1-px wires intact.
+            int sx0=int(floor(float(tid.x)+0.5-d));
+            float zs=max(readSrcZ(int2(sx0,int(tid.y))),max(readSrcZ(int2(sx0-1,int(tid.y))),readSrcZ(int2(sx0+1,int(tid.y)))));
+            float d1=shift*zs;
+            float2 fsrc=float2((float(tid.x)+0.5-d1)/size.x,uv.y);
+            outputColor[tid.xy]=tint(settle(uv,zs,fsrc,latest.SampleLevel(linearClamp,fsrc,0),true),float3(0,1,0));
+            if(withFG>0) otherZ[tid.xy]=zs;
             return;
         }
     }
