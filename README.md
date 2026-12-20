@@ -16,6 +16,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 - **Kestrel Hybrid: edges of close-together structures (porch slats, railings, branches) no longer split off.** Where a silhouette crosses a pixel, it now takes the depth of the side whose color it shows, so edge pixels move with their own surface instead of the one behind.
 - **F10 > VR Advanced > Kestrel debug view** (diagnosis): "No reconstruction" shows the newest real view in both eyes (flat); "Color paths" tints each Kestrel reconstruction path.
 - **Kestrel Hybrid: no more halo ring around poles, balusters and leaves.** The background-fringe fill now only runs on the side of an object that opens into a hole; on the other side the object covers its own edge, and refilling valid background there drew a wobbling outline.
+- **Kestrel Hybrid: holes behind close objects (balusters, poles, hands) are filled from the eye's own last real frame** whenever that frame shows the background right there, instead of stretching background from the side.
 - **Kestrel Hybrid no longer freezes the game for ~20 s when selected:** its shaders compile in the background at start and are cached on disk.
 - **Cutscenes and menus get DLSS FG in AFW/Hybrid + DLSS FG on cards with 20 GB or more.** v0.9.26 skipped it there to save the VRAM of a third DLSS-G feature, which 16 GB cards need. On 20 GB+ cards it fits, and cutscenes no longer run at a half or third of the refresh with repeated frames.
 

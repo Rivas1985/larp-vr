@@ -345,21 +345,19 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         if(any(old<0)||any(old>1))old=uv;
     }
 
-    // Prefer the real previous opposite eye only when its 16-tap 2-ring depth strictly confirms
-    // unoccluded background (matching PureDark AFW's guard to reject moving foreground halos).
+    // The strip a closer object hides from the newest eye is exactly what this eye saw in its
+    // own last real frame (`prior`). Use it whenever `prior`'s depth right at the reprojected
+    // spot (3x3 texels) is that background. The former 16-tap ring reached 5 texels out, so next
+    // to every baluster, pole, leaf or hand it saw the object itself and fell back to stretching
+    // background from the side; that strip then differed every other frame and shimmered as a
+    // halo along one side of each object (blue in the Debug view).
     int2 pq0=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
-    float pMaxZ=invZ(priorDepth.Load(int3(pq0,0)));
-    static const int2 RING16[16] = {
-        int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
-        int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2),
-        int2(-5,0), int2(5,0), int2(0,-5), int2(0,5),
-        int2(-4,-4), int2(4,-4), int2(-4,4), int2(4,4)
-    };
-    [unroll] for(int k=0;k<16;k++) {
-        int2 pq=clamp(pq0+RING16[k],0,int2(activeSize)-1);
+    float pMaxZ=0;
+    [unroll] for(int k=0;k<9;k++) {
+        int2 pq=clamp(pq0+int2(k%3-1,k/3-1),0,int2(activeSize)-1);
         pMaxZ=max(pMaxZ,invZ(priorDepth.Load(int3(pq,0))));
     }
-    if(!found || (pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90)) {
+    if(!found || (pMaxZ<=bestZ*1.06+1e-5 && pMaxZ>=bestZ*0.85)) {
         if(withFG>0) otherZ[tid.xy]=pMaxZ;
         return prior.SampleLevel(linearClamp,old,0);
     }
