@@ -203,12 +203,19 @@ void main(uint3 id : SV_DispatchThreadID) {
                 int2 vqU=clamp(bestQ+int2(0,-1),0,int2(w-1,h-1));
                 int2 vqD=clamp(bestQ+int2(0, 1),0,int2(w-1,h-1));
                 int2 hqI=clamp(bestQ+int2(bestSide*2,0),0,int2(w-1,h-1));
+                int2 hqI2=clamp(bestQ+int2(bestSide*4,0),0,int2(w-1,h-1));
                 float4 vdU=motion.Load(int3(vqU,0));
                 float4 vdD=motion.Load(int3(vqD,0));
                 float4 hdI=motion.Load(int3(hqI,0));
+                float4 hdI2=motion.Load(int3(hqI2,0));
                 bool okU=vdU.a>=0.95 && abs(depth.Load(int3(vqU,0))-bestZ)<=zTol;
                 bool okD=vdD.a>=0.95 && abs(depth.Load(int3(vqD,0))-bestZ)<=zTol;
                 bool okH=hdI.a>=0.95 && abs(depth.Load(int3(hqI,0))-bestZ)<=zTol;
+                bool okH2=hdI2.a>=0.95 && abs(depth.Load(int3(hqI2,0))-bestZ)<=zTol;
+                if(okH && okH2) {
+                    float3 d12=hdI.rgb-hdI2.rgb, dCH=c0-hdI.rgb;
+                    if(dot(d12,d12)<0.008 && dot(dCH,dCH)>0.006) c0=hdI.rgb;
+                }
                 if(okU && okD) {
                     float3 vAvg=0.5*(vdU.rgb+vdD.rgb);
                     float3 dUD=vdU.rgb-vdD.rgb;
@@ -268,17 +275,17 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if(motion.Load(int3(n1,0)).a<0.5 || motion.Load(int3(n2,0)).a<0.5) pDir=-s;
             }
             if(pDir!=0) {
-                int2 q1=clamp(p+int2(pDir*3,0),0,int2(w-1,h-1));
-                int2 q2=clamp(p+int2(pDir*5,0),0,int2(w-1,h-1));
-                int2 q3=clamp(p+int2(pDir*7,0),0,int2(w-1,h-1));
+                int2 q0=clamp(p+int2(pDir*1,0),0,int2(w-1,h-1));
+                int2 q1=clamp(p+int2(pDir*2,0),0,int2(w-1,h-1));
+                int2 q2=clamp(p+int2(pDir*4,0),0,int2(w-1,h-1));
                 float pz=depth.Load(int3(p,0));
-                float z1=depth.Load(int3(q1,0)), z2=depth.Load(int3(q2,0)), z3=depth.Load(int3(q3,0));
-                float4 c1=motion.Load(int3(q1,0)), c2=motion.Load(int3(q2,0)), c3=motion.Load(int3(q3,0));
+                float z0=depth.Load(int3(q0,0)), z1=depth.Load(int3(q1,0)), z2=depth.Load(int3(q2,0));
+                float4 c0b=motion.Load(int3(q0,0)), c1=motion.Load(int3(q1,0)), c2=motion.Load(int3(q2,0));
                 float zt=max(1e-6,pz*0.04);
-                if(c1.a>=0.95 && c2.a>=0.95 && c3.a>=0.95 && abs(z1-pz)<=zt && abs(z2-pz)<=zt && abs(z3-pz)<=zt) {
-                    float3 dc=pixel.rgb-c1.rgb, d12=c2.rgb-c1.rgb, d13=c3.rgb-c1.rgb;
-                    if(dot(d12,d12)<0.008 && dot(d13,d13)<0.008 && dot(dc,dc)>0.04) {
-                        pixel=float4(c1.rgb,1);
+                if(c0b.a>=0.95 && c1.a>=0.95 && c2.a>=0.95 && abs(z0-pz)<=zt && abs(z1-pz)<=zt && abs(z2-pz)<=zt) {
+                    float3 dc=pixel.rgb-c0b.rgb, d01=c1.rgb-c0b.rgb, d12=c2.rgb-c1.rgb;
+                    if(dot(d01,d01)<0.008 && dot(d12,d12)<0.008 && dot(dc,dc)>0.04) {
+                        pixel=float4(c0b.rgb,1);
                     }
                 }
             }
