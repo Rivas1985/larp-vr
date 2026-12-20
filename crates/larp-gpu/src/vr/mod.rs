@@ -14,10 +14,15 @@
 pub mod openxr;
 mod kerosene_overlay;
 mod stereo;
+
+/// Starts compiling the Kestrel Hybrid shaders in the background (see `stereo::hybrid`).
+pub(crate) fn prewarm_hybrid() {
+    stereo::hybrid::prewarm();
+}
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, tracked_hands, set_tracked_hands};
+pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
 pub mod pose_export;
@@ -1051,6 +1056,8 @@ pub fn save_settings() {
          afw_near_veh = {}\n\
          hybrid_fill = {}\n\
          hybrid_reflect = {}\n\
+         hybrid_debug = {}\n\
+         hybrid_settle = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1099,6 +1106,8 @@ pub fn save_settings() {
         afw_near_veh(),
         hybrid_fill(),
         hybrid_reflect(),
+        hybrid_debug(),
+        hybrid_settle(),
         wrist_pitch_deg(),
         tracked_hands(),
         fps_lock_mode(),
@@ -1183,6 +1192,8 @@ fn load_saved_settings() {
             "afw_near_veh" => if let Ok(n) = val.parse::<u32>() { set_afw_near_veh(n); loaded += 1; },
             "hybrid_fill" => if let Ok(n) = val.parse::<u32>() { set_hybrid_fill(n); loaded += 1; },
             "hybrid_reflect" => if let Ok(n) = val.parse::<u32>() { set_hybrid_reflect(n); loaded += 1; },
+            "hybrid_debug" => if let Ok(n) = val.parse::<u32>() { set_hybrid_debug(n); loaded += 1; },
+            "hybrid_settle" => if let Ok(n) = val.parse::<u32>() { set_hybrid_settle(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {
@@ -1542,7 +1553,10 @@ pub fn set_ofxr_mode(mode: u32) {
 /// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
 /// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
-    if screen_view() && !afw_fg_selected() {
+    // 20 GB+ cards (RTX 5090/4090/3090) have room for the title's DLSS-G next to the two idle
+    // per-eye post-FG features, so cutscenes get frame generation in AFW/Hybrid + DLSS FG too.
+    let roomy = crate::host::VRAM_MIB.load(Ordering::Relaxed) >= 20 * 1024;
+    if screen_view() && (!afw_fg_selected() || roomy) {
         // Cutscenes and menus in non-post-FG two-eye modes show one flat image, like Depth 3D:
         // let the title's own DLSS-FG fill the refreshes. Skip this in AFW/Hybrid + DLSS FG so
         // we never keep a 3rd full-res NGX DLSS-G feature (~500-700 MB VRAM) resident alongside

@@ -27,6 +27,25 @@ pub fn set_afw_near_veh(n: u32) {
 option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
 /// Kestrel Hybrid: keep mirrors, reflections and highlights in place in the projected eye
 /// (searched view-dependent shift). 0 Off (default), 1 On, 2 Debug (tints touched pixels).
+/// Kestrel Hybrid + DLSS FG: give DLSS-G camera-reprojected motion vectors instead of
+/// optical flow alone (which leaves halos on foliage against the sky). Experimental, Off.
+/// Kestrel Hybrid edge stabilization: 0 off (default, no visible effect in testing), 1-3 low..high.
+static HYBRID_SETTLE: AtomicU32 = AtomicU32::new(0);
+pub fn hybrid_settle() -> u32 {
+    HYBRID_SETTLE.load(Relaxed)
+}
+pub fn set_hybrid_settle(n: u32) {
+    HYBRID_SETTLE.store(n.min(3), Relaxed)
+}
+/// Kestrel Hybrid debug view: 0 off, 1 no reconstruction (both eyes show the newest view,
+/// flat), 2 colour the reconstruction paths.
+static HYBRID_DEBUG: AtomicU32 = AtomicU32::new(0);
+pub fn hybrid_debug() -> u32 {
+    HYBRID_DEBUG.load(Relaxed)
+}
+pub fn set_hybrid_debug(n: u32) {
+    HYBRID_DEBUG.store(n.min(2), Relaxed)
+}
 static HYBRID_REFLECT: AtomicU32 = AtomicU32::new(0);
 pub fn hybrid_reflect() -> u32 {
     HYBRID_REFLECT.load(Relaxed)

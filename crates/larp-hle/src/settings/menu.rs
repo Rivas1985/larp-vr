@@ -162,6 +162,7 @@ enum VrRow {
     AfwNearVeh,
     HybridFill,
     HybridReflect,
+    HybridDebug,
     TrackedHands,
     WristPitch,
     FgHalfLock,
@@ -209,6 +210,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::AfwNear,
     VrRow::AfwNearVeh,
     VrRow::HybridReflect,
+    VrRow::HybridDebug,
     VrRow::FoveatedDlss,
     VrRow::CheekyPeriphDlaa,
     VrRow::DlssNr,
@@ -265,8 +267,9 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .filter(|row| match row {
             VrRow::OfxrMode => !aer,
             VrRow::FgHalfLock => fg_on,
-            VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw,
+            VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw || hybrid,
             VrRow::HybridReflect => pd_afw || hybrid,
+            VrRow::HybridDebug => hybrid,
             _ => true,
         })
         .collect()
@@ -351,6 +354,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::AfwNear => ["Off", "0.50 m", "0.75 m", "1.00 m", "1.25 m", "1.50 m"].map(String::from).to_vec(),
         VrRow::AfwNearVeh => vec!["Off".into(), "On (1.35 m)".into()],
         VrRow::HybridReflect => vec!["Off".into(), "On".into(), "Debug (Magenta = Fixed, Cyan = Missed)".into()],
+        VrRow::HybridDebug => vec!["Off".into(), "No reconstruction (flat)".into(), "Color paths".into()],
         VrRow::CameraPrediction | VrRow::HybridFill => vec!["Off".into(), "On".into()],
         VrRow::WristPitch => (-18..=18).map(|i| match i {
             0 => "Auto (0 deg)".into(), _ => format!("{:+} deg", i*5)
@@ -469,6 +473,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::AfwNearVeh => vr::afw_near_veh() as usize,
         VrRow::HybridFill => vr::hybrid_fill() as usize,
         VrRow::HybridReflect => vr::hybrid_reflect() as usize,
+        VrRow::HybridDebug => vr::hybrid_debug() as usize,
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
         VrRow::FgHalfLock => usize::from(vr::fps_lock_mode() == 2),
@@ -560,6 +565,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::AfwNearVeh => vr::set_afw_near_veh(idx as u32),
         VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
         VrRow::HybridReflect => vr::set_hybrid_reflect(idx as u32),
+        VrRow::HybridDebug => vr::set_hybrid_debug(idx as u32),
         VrRow::WristPitch => vr::set_wrist_pitch_deg(idx.min(36) as i32*5-90),
         VrRow::TrackedHands => {
             if idx == 2 {
@@ -672,10 +678,11 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing gaps and VR CPU work every five seconds."),
         VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
         VrRow::CameraPrediction => ("Camera Motion Prediction", "Experimental. Predict game camera movement for Hybrid and PureDark AFW with or without DLSS FG. Disable if you notice edge shimmer."),
-        VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW with or without DLSS FG. Keep the real eye image inside this distance. Reduces hand trails but may add judder."),
+        VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW and Kestrel Hybrid. Inside this distance each eye shows its own last real image, turned with the head, instead of a reconstruction. Removes halos and trails around hands and close objects but may add judder to them."),
         VrRow::AfwNearVeh => ("Disable AFW in Vehicle", "PureDark AFW cockpit-only bypass (1.35 m) while driving. Keeps car interior and mirrors on the real eye without affecting on-foot."),
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
         VrRow::HybridReflect => ("Mirror & reflection fix", "PureDark AFW and Kestrel Hybrid. Keeps mirrors, windshields, reflections, and highlights from jumping sideways in the reconstructed eye by matching them to that eye's own last view. Debug tints fixed pixels magenta and unmatched pixels cyan."),
+        VrRow::HybridDebug => ("Kestrel debug view", "Diagnosis of halos in Kestrel Hybrid. No reconstruction: both eyes show the newest real view (flat, no 3D); a halo that stays comes from the upscaler or the game, not Kestrel. Color paths: red/blue = fringe/hole stretched from the side, magenta/cyan = fringe/hole from this eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass; untinted = direct projection."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
         VrRow::FgHalfLock => ("DLSS Framegen", "Sets the DLSS Frame Generation multiplier and locks real game pacing to the headset's live refresh: 2x (1/2 refresh) or 3x (1/3 refresh, e.g. 24 fps @ 72 Hz, 30 @ 90, 40 @ 120; requires RTX 50 for 3x)."),

@@ -8,6 +8,19 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 ---
 
+
+## LarpCity VR 0.9.271 (beta, on larp-vr v0.9.27)
+
+- **Kestrel Hybrid: car mirrors and cockpit no longer jump sideways.** With **Disable AFW in Vehicle** On (the default), anything in the car closer than 1.35 m (dashboard, pillars, rear-view and side mirrors) now comes from that eye's own last real view, turned with the head, the same bypass PureDark AFW uses. Projecting the other eye moved a mirror's reflection by the mirror's own disparity, so it alternated left and right every frame.
+- **Kestrel Hybrid: distant trees, palms, wires and poles stay intact.** Their depth comes from a buffer coarser than the upscaled image, so pixels of one wire or leaf edge were shifted between the eyes by different whole pixels, which broke wires into dashes and left a flickering fringe around foliage. Where everything around a pixel shifts by under 2.5 px between the eyes, the other eye is now sampled with one smooth shift.
+- **Kestrel Hybrid: edges of close-together structures (porch slats, railings, branches) no longer split off.** Where a silhouette crosses a pixel, it now takes the depth of the side whose color it shows, so edge pixels move with their own surface instead of the one behind.
+- **F10 > VR Advanced > Kestrel debug view** (diagnosis): "Color paths" tints each Kestrel reconstruction path (red/blue = fringe/hole stretched from the side, magenta/cyan = from the eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass).
+- **Kestrel Hybrid: no more halo ring around poles, balusters and leaves.** The background-fringe fill now only runs on the side of an object that opens into a hole; on the other side the object covers its own edge, and refilling valid background there drew a wobbling outline.
+- **Kestrel Hybrid: holes behind close objects (balusters, poles, hands) are filled from the eye's own last real frame** whenever that frame shows the background right there, instead of stretching background from the side.
+- **Kestrel Hybrid: the strip behind hands, balusters and leaves comes from that eye's own last real frame** at its real depth (or the nearest background beside a moving hand), instead of background stretched from the side, which flickered as a halo.
+- **Kestrel Hybrid no longer freezes the game for ~20 s when selected:** its shaders compile in the background at start and are cached on disk.
+- **Cutscenes and menus get DLSS FG in AFW/Hybrid + DLSS FG on cards with 20 GB or more.** v0.9.26 skipped it there to save the VRAM of a third DLSS-G feature, which 16 GB cards need. On 20 GB+ cards it fits, and cutscenes no longer run at a half or third of the refresh with repeated frames.
+
 ## New in v0.9.8
 
 - Updated to VODKA v0.7.3 with matching replacement shaders.

@@ -19,6 +19,16 @@ RWTexture2D<float4> outputColor:register(u1);
 RWTexture2D<float> currentZ:register(u2);
 RWTexture2D<float> otherZ:register(u3);
 SamplerState linearClamp:register(s0);
+// `jittered` carries two values: the motion-vector jitter flag and the cockpit cutoff.
+// A negative value, -(packed + 0.5), also asks ClearMap for camera motion vectors.
+bool cameraVectors() { return jittered<0; }
+float packedFlags() { return jittered<0 ? -jittered-0.5 : jittered; }
+float jitFlag() { return fmod(packedFlags(),2.0); }
+float nearCutoff() { return floor(fmod(packedFlags(),1e6)*0.5)*1e-5; }
+uint debugMode() { return uint(floor(fmod(packedFlags(),4e6)*1e-6)); }
+float settleWeight() { uint m=uint(floor(packedFlags()/4e6)); return m==0 ? 0.0 : (m==1 ? 0.3 : (m==2 ? 0.5 : 0.7)); }
+static bool gPriorFill=false;
+float4 tint(float4 c,float3 t) { return debugMode()==2 ? float4(lerp(c.rgb,t,0.6),c.a) : c; }
 float invZ(float d) {
     return saturate(inverted>0 ? d : 1-d*(1-nearZ/farZ));
 }
@@ -26,7 +36,24 @@ float invZ(float d) {
 void ClearMap(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=width || tid.y>=height)return;
     winner[tid.xy]=0;
-    if(withFG>0) outputColor[tid.xy]=0; // full resolution zero velocity for DLSS optical flow
+    // ClearMap writes the DLSS-G velocity texture through this slot: zero (optical flow only),
+    // or the head/camera motion of each pixel back to this eye's previous frame, in output
+    // pixels, from the newest view's depth. Far scenery (trees against the sky) has almost no
+    // disparity, so one field serves both eyes there.
+    float2 mv=0;
+    [branch] if(withFG>0 && cameraVectors() && hasCamera>0) {
+        float2 uv=(float2(tid.xy)+0.5)/float2(width,height);
+        int2 at=clamp(int2(uv*activeSize-jitter),0,int2(activeSize)-1);
+        float z=invZ(depth.Load(int3(at,0)));
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(z/nearZ);
+        if(-moved.z>0.05) {
+            float2 old=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
+            mv=(old-uv)*float2(width,height);
+        }
+    }
+    if(withFG>0) outputColor[tid.xy]=float4(mv,0,0);
 }
 [numthreads(8,8,1)]
 void Project(uint3 tid:SV_DispatchThreadID) {
@@ -41,6 +68,23 @@ void Project(uint3 tid:SV_DispatchThreadID) {
     float2 sampleAt=clamp(uv*activeSize-jitter,0.5,activeSize-0.5);
     float filtered=invZ(depth.SampleLevel(linearClamp,sampleAt/float2(dw,dh),0));
     if(abs(filtered-z)<max(0.00001,0.025*z)) z=filtered;
+    else {
+        // A silhouette crosses this pixel's 2x2 depth texels. The depth buffer is coarser than
+        // the upscaled color, so the nearest texel often belongs to the other side: the edge of
+        // a baluster, branch or wire then moved with the background (or the reverse) and split
+        // off as a flickering fringe. Give the pixel the depth of the texel whose color it
+        // resembles most, so edge pixels move with the surface they show.
+        float3 c=latest.Load(int3(tid.xy,0)).rgb;
+        int2 b=int2(floor(sampleAt-0.5));
+        float bestErr=1e9;
+        [unroll] for(int k=0;k<4;k++) {
+            int2 t=clamp(b+int2(k&1,k>>1),0,int2(activeSize)-1);
+            float2 tuv=(float2(t)+0.5+jitter)/activeSize;
+            float3 d3=latest.SampleLevel(linearClamp,tuv,0).rgb-c;
+            float e=dot(d3,d3);
+            if(e<bestErr) { bestErr=e; z=invZ(depth.Load(int3(t,0))); }
+        }
+    }
     if(withFG>0) currentZ[tid.xy]=z;
     float dest=tid.x+shift*z;
     int x=int(floor(dest+0.5));
@@ -132,6 +176,36 @@ float4 viewDependent(float2 uv,float2 old,float z,float4 fresh) {
 // other frame. Reproject the real destination eye to the current pose.
 // Accept a small horizontal disparity correction only if both sides of
 // the edge match in reverse and the same surface is visible in both eyes.
+// The stale eye alternates every frame between its real image and this reconstruction, so any
+// difference between them (edge position from the coarser depth, guessed strips beside close
+// objects) flickers at half the frame rate as a halo. Pull the reconstruction toward this eye's
+// own last real view of the same surface, as TAA does across frames: reprojected with the camera
+// motion, accepted only when its depth is this surface, and clamped to the colors around the
+// source pixel so moving objects cannot leave trails.
+float4 settle(float2 uv,float z,float2 src,float4 col,bool clampToSource) {
+    float w=settleWeight();
+    if(w<=0 || hasCamera==0 || z<=0) return col;
+    float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+    float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+    float3 moved=dir+float3(prevRight.w,prevUp.w,prevBack.w)*(z/nearZ);
+    if(-moved.z<0.5) return col;
+    float2 old=0.5+float2(0.5,-0.5)/extent*moved.xy/(-moved.z);
+    if(any(old<=0)||any(old>=1)) return col;
+    int2 p=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
+    float rz=invZ(priorDepth.Load(int3(p,0)));
+    if(abs(rz*(-moved.z)-z)>0.05*z) return col;
+    float3 ref=prior.SampleLevel(linearClamp,old,0).rgb;
+    if(clampToSource) {
+        int2 sp=int2(src*float2(width,height));
+        float3 lo=col.rgb, hi=col.rgb;
+        [unroll] for(int k=0;k<9;k++) {
+            float3 c=latest.Load(int3(clamp(sp+int2(k%3-1,k/3-1),int2(0,0),int2(width-1,height-1)),0)).rgb;
+            lo=min(lo,c); hi=max(hi,c);
+        }
+        ref=clamp(ref,lo,hi);
+    }
+    return float4(lerp(col.rgb,ref,w),col.a);
+}
 float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
     if(hasCamera==0 || z<=0 || abs(shift*z)<2) return fresh;
     float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
@@ -153,7 +227,7 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
         [branch] if(hasFlow>0) {
             int2 at=clamp(int2(src*activeSize-jitter),0,int2(activeSize)-1);
             float2 flow=velocity.Load(int3(at,0)).xy*flowScale;
-            flow+=(oldJitter-jitter)*jittered;
+            flow+=(oldJitter-jitter)*jitFlag();
             float2 matchUV=src+flow/activeSize;
             float2 residual=(matchUV-old)*float2(width,height);
             float2 donor=src-float2(residual.x/width,0);
@@ -193,9 +267,16 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
 }
 
 bool isBgFringe(int2 sp, float z) {
-    [unroll] for(int o=-3;o<=3;o++) {
-        if(o==0) continue;
-        if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) return true;
+    // Only the side that opens into a hole. A pixel at x lands at x + shift*z, so a closer
+    // neighbour on the side of sign(shift) moves away from this background pixel and leaves a
+    // disocclusion between them: there the background's AA/DLSS fringe would be stretched into
+    // the hole. A closer neighbour on the other side moves over this pixel and keeps covering
+    // its fringe. Testing both sides replaced valid background with a filled outline on the
+    // covering side too (the red ring around poles, balusters and leaves in the Debug view),
+    // which wobbled as a halo.
+    int dir=shift>=0 ? 1 : -1;
+    [unroll] for(int o=1;o<=3;o++) {
+        if(readSrcZ(sp+int2(dir*o,0))>z*1.08+1e-5) return true;
     }
     return false;
 }
@@ -229,6 +310,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
     // any candidate near a foreground depth cliff in `latest` so AA/DLSS fringe never bleeds in.
     static const int STEPS[24] = {1,2,3,4,6,8,12,16,20,24,32,40,48,64,80,96,128,160,192,256,320,384,448,512};
     float bestZ=2.0;
+    float nearSideZ=0;
     int2 bestSrc=int2(tid.xy);
     int bestSide=1;
     bool found=false;
@@ -257,6 +339,7 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
                     }
                 }
             }
+            nearSideZ=max(nearSideZ,sideZ);
             if(sideZ<bestZ) { bestZ=sideZ; bestSrc=sideSrc; bestSide=side; found=true; }
             break;
         }
@@ -296,51 +379,62 @@ float4 fillDisocclusion(uint3 tid, float2 uv, float2 size, bool skipBridge) {
         if(any(old<0)||any(old>1))old=uv;
     }
 
-    // Prefer the real previous opposite eye only when its 16-tap 2-ring depth strictly confirms
-    // unoccluded background (matching PureDark AFW's guard to reject moving foreground halos).
-    int2 pq0=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
-    float pMaxZ=invZ(priorDepth.Load(int3(pq0,0)));
-    static const int2 RING16[16] = {
-        int2(-2,0), int2(2,0), int2(0,-2), int2(0,2),
-        int2(-2,-2), int2(2,-2), int2(-2,2), int2(2,2),
-        int2(-5,0), int2(5,0), int2(0,-5), int2(0,5),
-        int2(-4,-4), int2(4,-4), int2(-4,4), int2(4,4)
-    };
-    [unroll] for(int k=0;k<16;k++) {
-        int2 pq=clamp(pq0+RING16[k],0,int2(activeSize)-1);
-        pMaxZ=max(pMaxZ,invZ(priorDepth.Load(int3(pq,0))));
-    }
-    if(!found || (pMaxZ<=bestZ*1.02+1e-5 && pMaxZ>=bestZ*0.90)) {
-        if(withFG>0) otherZ[tid.xy]=pMaxZ;
+    // The strip a closer object hides from the newest eye is what this eye saw in its own last
+    // real frame (`prior`). The background there is often not at the side donor's depth (a
+    // railing behind a hand, the floor behind a baluster), so take `prior`'s own depth at the
+    // reprojected spot and reproject once more with it. Accept it if it is clearly behind the
+    // object that opened the hole. If that object (a moving hand) covered the spot in `prior`,
+    // look sideways in `prior` for the nearest background instead of stretching the newest view:
+    // the stretched strip is what flickered as a halo next to hands and balusters.
+    if(found && hasCamera>0) {
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        float3 offset=float3(prevRight.w,prevUp.w,prevBack.w);
+        float2 scale=float2(0.5,-0.5)/extent;
+        float behind=nearSideZ>bestZ*1.1 ? nearSideZ*0.8 : bestZ*1.06+1e-5;
+        float2 pick=float2(-1,-1);
+        float pickZ=0;
+        [loop] for(int k=0;k<7;k++) {
+            float step=k==0 ? 0.0 : (k<3 ? 6.0 : (k<5 ? 16.0 : 32.0));
+            float2 at=old+float2(((k&1)==1 ? step : -step)*float(bestSide)/width,0);
+            int2 pq=clamp(int2(at*activeSize-oldJitter),0,int2(activeSize)-1);
+            float pz=invZ(priorDepth.Load(int3(pq,0)));
+            if(all(at>0) && all(at<1) && pz>0 && pz<=behind) { pick=at; pickZ=pz; break; }
+        }
+        [branch] if(pick.x>=0) {
+            // Refine with `prior`'s own depth once (the donor's depth placed it only roughly).
+            float3 moved2=dir+offset*pickZ/nearZ;
+            float2 at2=0.5+scale*moved2.xy/max(0.1,-moved2.z);
+            int2 pq2=clamp(int2(at2*activeSize-oldJitter),0,int2(activeSize)-1);
+            float pz2=invZ(priorDepth.Load(int3(pq2,0)));
+            if(pick.x==old.x && all(at2>0) && all(at2<1) && pz2>0 && pz2<=behind && abs(pz2-pickZ)<=0.1*pickZ) { pick=at2; pickZ=pz2; }
+            if(withFG>0) otherZ[tid.xy]=pickZ;
+            gPriorFill=true;
+            return prior.SampleLevel(linearClamp,pick,0);
+        }
+    } else if(!found) {
+        if(withFG>0) otherZ[tid.xy]=invZ(priorDepth.Load(int3(clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1),0)));
+        gPriorFill=true;
         return prior.SampleLevel(linearClamp,old,0);
     }
 
-    // Fallback when `prior` is stale: horizontal-continuity despike + edge-preserving
-    // bilateral 3-tap vertical blend (dy = -1, 0, +1) around the clean interior donor.
-    float3 c0=latest.Load(int3(clamp(bestSrc,int2(0,0),int2(width-1,height-1)),0)).rgb;
-    float zTol=max(1e-6,bestZ*0.03);
-    int2 spU=clamp(bestSrc+int2(0,-1),int2(0,0),int2(width-1,height-1));
-    int2 spD=clamp(bestSrc+int2(0, 1),int2(0,0),int2(width-1,height-1));
-    int2 spH=clamp(bestSrc+int2(bestSide*2,0),int2(0,0),int2(width-1,height-1));
-    bool okU=abs(readSrcZ(spU)-bestZ)<=zTol;
-    bool okD=abs(readSrcZ(spD)-bestZ)<=zTol;
-    bool okH=abs(readSrcZ(spH)-bestZ)<=zTol;
-    float3 cU=latest.Load(int3(spU,0)).rgb;
-    float3 cD=latest.Load(int3(spD,0)).rgb;
-    float3 cH=latest.Load(int3(spH,0)).rgb;
-    if(okU && okD) {
-        float3 vAvg=0.5*(cU+cD);
-        float3 dUD=cU-cD;
-        float3 dC=c0-vAvg;
-        float3 dH=okH ? (c0-cH) : float3(0,0,0);
-        if(dot(dC,dC)>max(0.015,dot(dUD,dUD)*4.0) && (!okH || dot(dH,dH)>0.015)) {
-            c0=vAvg;
+    // Fallback when neither eye saw this spot (a moving hand covered it in `prior` too): the
+    // content is unknown either way. A one-column stretch drew sharp streaks that differed from
+    // the real frame every other frame; a soft, depth-gated average of the background beside the
+    // hole (3 columns deep, +-6 rows) is far less visible when it alternates with the real image.
+    float3 acc=0;
+    float wsum=0;
+    float zTol=max(1e-6,bestZ*0.04);
+    [unroll] for(int cx=0;cx<3;cx++) {
+        [unroll] for(int ry=-6;ry<=6;ry+=2) {
+            int2 q=clamp(bestSrc+int2(bestSide*cx*3,ry),int2(0,0),int2(width-1,height-1));
+            if(abs(readSrcZ(q)-bestZ)>zTol) continue;
+            float wt=1.0/(1.0+abs(float(ry))*0.25+float(cx)*0.5);
+            acc+=latest.Load(int3(q,0)).rgb*wt;
+            wsum+=wt;
         }
     }
-    float3 acc=c0*2.0;
-    float wsum=2.0;
-    if(okU) { float3 d=cU-c0; float cw=exp(-dot(d,d)*120.0); acc+=cU*cw; wsum+=cw; }
-    if(okD) { float3 d=cD-c0; float cw=exp(-dot(d,d)*120.0); acc+=cD*cw; wsum+=cw; }
+    if(wsum<=0) { acc=latest.Load(int3(clamp(bestSrc,int2(0,0),int2(width-1,height-1)),0)).rgb; wsum=1; }
     if(withFG>0) otherZ[tid.xy]=bestZ;
     return float4(acc/wsum,1.0);
 }
@@ -350,28 +444,101 @@ void Resolve(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=width || tid.y>=height)return;
     float2 size=float2(width,height);
     float2 uv=(float2(tid.xy)+0.5)/size;
+    // Vehicle cockpit closer than the bypass distance (dashboard, pillars, rear-view and side
+    // mirrors): this eye's own last real view, turned with the head (rotation only), as in
+    // PureDark AFW. Projecting the other eye moves a mirror's contents by the mirror surface's
+    // disparity, so they jumped sideways and back every frame; the eye's own copy does not.
+    [branch] if(debugMode()==1) {
+        outputColor[tid.xy]=latest.Load(int3(tid.xy,0));
+        if(withFG>0) otherZ[tid.xy]=readSrcZ(int2(tid.xy));
+        return;
+    }
+    float cutoffZ=nearCutoff();
+    [branch] if(cutoffZ>0 && hasCamera>0) {
+        float2 old=uv;
+        float3 v=float3((uv*2-1)*float2(extent.x,-extent.y),-1);
+        float3 dir=float3(dot(prevRight.xyz,v),dot(prevUp.xyz,v),dot(prevBack.xyz,v));
+        if(-dir.z>=0.5) {
+            float2 proj=0.5+float2(0.5,-0.5)/extent*dir.xy/(-dir.z);
+            if(all(proj>=0) && all(proj<=1)) old=proj;
+        }
+        static const int2 CUT16[16]={
+            int2(-2,0),int2(2,0),int2(0,-2),int2(0,2),
+            int2(-5,0),int2(5,0),int2(0,-5),int2(0,5),
+            int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4),
+            int2(-8,0),int2(8,0),int2(0,-8),int2(0,8)
+        };
+        int2 q=clamp(int2(old*activeSize-oldJitter),0,int2(activeSize)-1);
+        float zNear=invZ(priorDepth.Load(int3(q,0)));
+        [unroll] for(int k=0;k<16;k++) {
+            int2 pq=clamp(q+CUT16[k],0,int2(activeSize)-1);
+            zNear=max(zNear,invZ(priorDepth.Load(int3(pq,0))));
+        }
+        if(zNear>=cutoffZ) {
+            outputColor[tid.xy]=tint(float4(prior.SampleLevel(linearClamp,old,0).rgb,1),float3(1,1,0));
+            if(withFG>0) otherZ[tid.xy]=zNear;
+            return;
+        }
+    }
+    // Far scenery (trees, palms, wires and poles against the sky) moves less than a few pixels
+    // between the eyes. The depth buffer is coarser than the upscaled color, so a 1-px wire or a
+    // leaf edge mixes its own depth with the sky's: point-splatting then shifted neighbouring
+    // pixels of one wire by different whole pixels, breaking it into dashes and leaving a
+    // flickering fringe around foliage. Where the nearest depth around this pixel shifts by under
+    // 2.5 px, sample the newest view backwards with that one shift: thin detail moves together.
+    {
+        float zMax=0;
+        [unroll] for(int oy=-2;oy<=2;oy+=2) {
+            [unroll] for(int ox=-3;ox<=3;ox+=3) {
+                zMax=max(zMax,readSrcZ(int2(tid.xy)+int2(ox,oy)));
+            }
+        }
+        float d=shift*zMax;
+        // What projects onto this pixel must be far too: a hand or rail closer by lands here
+        // from elsewhere in the newest view, and this path drew the scenery behind over it.
+        uint kNear=winner[tid.xy];
+        float zHere=kNear!=0 ? ((kNear>>14)-1u)/262142.0 : 0.0;
+        [branch] if(abs(d)<2.5 && abs(shift*zHere)<2.5) {
+            // zMax is the nearest depth around here, so sky or water beside a trunk, pole or
+            // branch was moved with that object's shift and jumped up to 2.5 px against the real
+            // frame every other frame: a shimmering band around distant objects. Look up the
+            // depth at the source this shift reaches and shift by that instead (one fixed-point
+            // step), so each surface keeps its own shift; +-1 texel keeps 1-px wires intact.
+            int sx0=int(floor(float(tid.x)+0.5-d));
+            float zs=max(readSrcZ(int2(sx0,int(tid.y))),max(readSrcZ(int2(sx0-1,int(tid.y))),readSrcZ(int2(sx0+1,int(tid.y)))));
+            float d1=shift*zs;
+            float2 fsrc=float2((float(tid.x)+0.5-d1)/size.x,uv.y);
+            outputColor[tid.xy]=tint(settle(uv,zs,fsrc,latest.SampleLevel(linearClamp,fsrc,0),true),float3(0,1,0));
+            if(withFG>0) otherZ[tid.xy]=zs;
+            return;
+        }
+    }
+    // fillDisocclusion is large; it is called from one place only, so the driver compiles one
+    // copy (two inlined copies made CreateComputePipelineState run out of memory).
     uint key=winner[tid.xy];
-    if(key!=0) {
+    bool fringe=false;
+    [branch] if(key!=0) {
         float z=((key>>14)-1u)/262142.0;
         int sx=int(key&16383u);
         int2 sp=int2(sx,int(tid.y));
         // If this winning background pixel sits within 3 px of a closer foreground
         // silhouette cliff in `latest`, skip its AA/DLSS fringe by filling like a hole.
-        if(isBgFringe(sp, z)) {
-            outputColor[tid.xy]=fillDisocclusion(tid,uv,size,true);
+        fringe=isBgFringe(sp, z);
+        [branch] if(!fringe) {
+            // Subpixel inverse shift within the winning source footprint; never bilinearly
+            // filter across a depth discontinuity (prevents detached 1-px ghost hairlines).
+            float sub=clamp(tid.x-float(sx)-shift*z,-0.5,0.5);
+            int nDir=(sub<0) ? -1 : 1;
+            float nz=readSrcZ(sp+int2(nDir,0));
+            if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
+            float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
+            float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
+            outputColor[tid.xy]=settle(uv,z,src,stableEdge(uv,src,z,sampleCol),true);
+            if(withFG>0) otherZ[tid.xy]=z;
             return;
         }
-        // Subpixel inverse shift within the winning source footprint; never bilinearly
-        // filter across a depth discontinuity (prevents detached 1-px ghost hairlines).
-        float sub=clamp(tid.x-float(sx)-shift*z,-0.5,0.5);
-        int nDir=(sub<0) ? -1 : 1;
-        float nz=readSrcZ(sp+int2(nDir,0));
-        if(abs(nz-z)>max(1e-5,0.04*z)) sub=0.0;
-        float2 src=float2((float(sx)+sub+0.5)/size.x,uv.y);
-        float4 sampleCol=(sub==0.0) ? latest.Load(int3(sp,0)) : latest.SampleLevel(linearClamp,src,0);
-        outputColor[tid.xy]=stableEdge(uv,src,z,sampleCol);
-        if(withFG>0) otherZ[tid.xy]=z;
-    } else {
-        outputColor[tid.xy]=fillDisocclusion(tid,uv,size,false);
     }
+    float4 filled=fillDisocclusion(tid,uv,size,fringe);
+    float3 t=fringe ? (gPriorFill ? float3(1,0,1) : float3(1,0,0)) : (gPriorFill ? float3(0,1,1) : float3(0,0,1));
+    outputColor[tid.xy]=tint(filled,t);
 }
