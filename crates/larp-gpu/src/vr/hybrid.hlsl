@@ -235,9 +235,16 @@ float4 stableEdge(float2 uv,float2 src,float z,float4 fresh) {
 }
 
 bool isBgFringe(int2 sp, float z) {
-    [unroll] for(int o=-3;o<=3;o++) {
-        if(o==0) continue;
-        if(readSrcZ(sp+int2(o,0))>z*1.08+1e-5) return true;
+    // Only the side that opens into a hole. A pixel at x lands at x + shift*z, so a closer
+    // neighbour on the side of sign(shift) moves away from this background pixel and leaves a
+    // disocclusion between them: there the background's AA/DLSS fringe would be stretched into
+    // the hole. A closer neighbour on the other side moves over this pixel and keeps covering
+    // its fringe. Testing both sides replaced valid background with a filled outline on the
+    // covering side too (the red ring around poles, balusters and leaves in the Debug view),
+    // which wobbled as a halo.
+    int dir=shift>=0 ? 1 : -1;
+    [unroll] for(int o=1;o<=3;o++) {
+        if(readSrcZ(sp+int2(dir*o,0))>z*1.08+1e-5) return true;
     }
     return false;
 }
