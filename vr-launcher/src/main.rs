@@ -69,6 +69,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_flat_resolution_idx(flat_res_idx);
     ui.set_upscaler(cfg.upscaler);
     ui.set_upscaler_mode(cfg.upscaler_mode);
+    ui.set_upscaler_sharpening(cfg.upscaler_sharpening);
     ui.set_texture_detail(cfg.texture_detail);
     ui.set_texture_distance(cfg.texture_distance);
     ui.set_object_detail_distance(cfg.object_detail_distance);
@@ -120,6 +121,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
         .to_string();
     cfg.upscaler = ui.get_upscaler();
     cfg.upscaler_mode = ui.get_upscaler_mode();
+    cfg.upscaler_sharpening = ui.get_upscaler_sharpening();
     cfg.texture_detail = ui.get_texture_detail();
     cfg.texture_distance = ui.get_texture_distance();
     cfg.object_detail_distance = ui.get_object_detail_distance();

@@ -41,6 +41,7 @@ pub struct LauncherConfig {
     pub flat_resolution: String,
     pub upscaler: i32,      // 0=default, 1=dlss, 2=fsr, 3=off
     pub upscaler_mode: i32, // 0=default, 1=native, 2=ultra quality, 3=quality, 4=balanced, 5=performance, 6=ultra performance
+    pub upscaler_sharpening: i32, // 0=default, 1=off, 2..=11 -> 0.1..=1.0
     pub texture_detail: i32,         // 0=default (full), 1=1 level down, 2=2 levels down
     pub texture_distance: i32,       // 0=default, 1=0.25, 2=0.5, 3=0.75, 4=1, 5=1.5, 6=2, 7=4
     pub object_detail_distance: i32, // 0=default, 1=0.25, 2=0.5, 3=0.75, 4=1, 5=1.5, 6=2, 7=4
@@ -90,6 +91,7 @@ impl Default for LauncherConfig {
             flat_resolution: "2560x1440".to_string(),
             upscaler: 1,
             upscaler_mode: 4,
+            upscaler_sharpening: 0,
             texture_detail: 0,
             texture_distance: 0,
             object_detail_distance: 0,
@@ -270,6 +272,9 @@ const NEURAL_RENDERING: [&str; 3] = ["default", "off", "on"];
 const NEURAL_RENDERING_SCALES: [&str; 5] = ["default", "100%", "75%", "50%", "25%"];
 const TEXTURE_DETAILS: [&str; 3] = ["default", "1 level down", "2 levels down"];
 const TEXTURE_DISTANCES: [&str; 8] = ["default", "0.25", "0.5", "0.75", "1", "1.5", "2", "4"];
+const UPSCALER_SHARPENINGS: [&str; 12] = [
+    "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1",
+];
 const HEAT_HAZES: [&str; 3] = ["default", "off", "on"];
 
 /// VR-tuned adaptation of the PS5 Pro quality preset (from larp-more-better).
@@ -418,6 +423,11 @@ impl LauncherConfig {
                 cfg.upscaler_mode = idx as i32;
             }
         }
+        if let Some(us) = pic.get("upscaler_sharpening") {
+            if let Some(idx) = UPSCALER_SHARPENINGS.iter().position(|x| x.eq_ignore_ascii_case(us.trim())) {
+                cfg.upscaler_sharpening = idx as i32;
+            }
+        }
         if let Some(td) = pic.get("texture_detail") {
             cfg.texture_detail = if td.eq_ignore_ascii_case("1 level down") || td.trim() == "1" {
                 1
@@ -556,6 +566,11 @@ impl LauncherConfig {
             .copied()
             .unwrap_or("balanced")
             .to_string();
+        let upscaler_sharpening = UPSCALER_SHARPENINGS
+            .get(self.upscaler_sharpening as usize)
+            .copied()
+            .unwrap_or("default")
+            .to_string();
         let frame_rate = FRAME_RATES
             .get(self.frame_rate as usize)
             .copied()
@@ -614,6 +629,7 @@ impl LauncherConfig {
             ("resolution", res),
             ("upscaler", upscaler),
             ("upscaler_mode", upscaler_mode),
+            ("upscaler_sharpening", upscaler_sharpening),
             ("texture_detail", tex_detail),
             ("texture_distance_all", tex_distance),
             ("object_detail_distance", obj_distance),
