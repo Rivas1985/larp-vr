@@ -2903,6 +2903,19 @@ fn submit_frame_inner(
 fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: u32) {
     vr_log("vr: starting dedicated OpenXR worker thread");
     tracing::info!("vr: starting dedicated OpenXR worker thread");
+    // Advisory check adapted from VODKA v0.9.0-rc.2 (#4897, #3906): RTSS overlay hooks
+    // can crash when paired with DLSS Frame Generation (`sl.dlss_g`).
+    #[cfg(windows)]
+    if pd_fg_selected() {
+        let rtss_loaded = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("RTSSHooks64.dll")).is_ok()
+        };
+        if rtss_loaded {
+            let msg = "vr: WARNING: RTSSHooks64.dll (RivaTuner Statistics Server) is loaded alongside DLSS Frame Generation; this can cause sl.dlss_g crashes. Disable RTSS hooking for larp.exe if unstable.";
+            vr_log(msg);
+            tracing::warn!("{msg}");
+        }
+    }
 
     // Create a dedicated D3D12 direct command queue for OpenXR so vrcompositor
     // never contends with larp's main graphics queue.
