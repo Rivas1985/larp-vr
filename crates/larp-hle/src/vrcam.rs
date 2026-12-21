@@ -14,7 +14,7 @@
 //!   letting right-hand VR motion controls aim the gun without moving your head camera!
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// RVA of `CViewportGame::PropagateFromCamFrame(camFrame* frame, camBaseCamera* cam, CViewportGame* vp)`.
 const PROPAGATE_CAM_FRAME_RVA: usize = 0x04A2_47E0;
@@ -28,6 +28,7 @@ static ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_FIRST_6DOF: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_AER: AtomicBool = AtomicBool::new(false);
 static AIM_ANCHOR_BASIS: Mutex<Option<[[f32; 4]; 3]>> = Mutex::new(None);
+static AIM_RECENTER_GEN: AtomicU32 = AtomicU32::new(0);
 static AIM_PREV_GTA_YAW: Mutex<Option<f32>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct FpAnchor {
@@ -192,6 +193,98 @@ fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32)
     ])
 }
 
+fn pitched_yaw() -> bool {
+    static PITCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PITCHED.get_or_init(|| std::env::var("LARP_PITCHED_YAW").as_deref() == Ok("1"))
+}
+
+/// On foot, the stick pitches the base camera. Turn around that camera's
+/// up axis, then nod around the turned right axis. Rotating around world Z
+/// instead makes the centre of the scene trace an arc when looking sideways.
+/// The headset's physical roll is already applied in the display warp.
+fn third_person_look(f: &[[f32; 4]; 4], yaw: f32, pitch: f32) -> Option<[[f32; 4]; 3]> {
+    let [fx, fy, fz, _] = f[1];
+    let horizontal = fx.hypot(fy);
+    if horizontal <= 1e-4 || !horizontal.is_finite() || !fz.is_finite() {
+        return None;
+    }
+    let length = horizontal.hypot(fz);
+    let right = [fy / horizontal, -fx / horizontal, 0.0];
+    let forward = [fx / length, fy / length, fz / length];
+    let up = [
+        right[1] * forward[2],
+        -right[0] * forward[2],
+        horizontal / length,
+    ];
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let mut basis = [f[0], f[1], f[2]];
+    for i in 0..3 {
+        let turned = forward[i] * cy - right[i] * sy;
+        basis[0][i] = right[i] * cy + forward[i] * sy;
+        basis[1][i] = turned * cp + up[i] * sp;
+        basis[2][i] = up[i] * cp - turned * sp;
+    }
+    Some(basis)
+}
+
+#[cfg(test)]
+mod third_person_tests {
+    use super::*;
+
+    fn camera(yaw: f32, pitch: f32) -> [[f32; 4]; 4] {
+        let (s, c) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        [
+            [c, s, 0., 11.],
+            [-s * cp, c * cp, sp, 12.],
+            [s * sp, -c * sp, cp, 13.],
+            [3., 5., 8., 21.],
+        ]
+    }
+
+    fn dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+        a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+    }
+
+    #[test]
+    fn third_person_stick_pitch_keeps_horizontal_head_sweep_on_one_scanline() {
+        for heading in [-2.7, 0., 1.8] {
+            for tilt in [-65f32, -35., 0., 35., 65.] {
+                let game = camera(heading, tilt.to_radians());
+                for angle in (-80..=80).step_by(5) {
+                    let yaw = (angle as f32).to_radians();
+                    let [right, forward, up] = third_person_look(&game, yaw, 0.).unwrap();
+                    // Track the point originally straight ahead in the rotated view.
+                    let z = dot(game[1], forward);
+                    assert!((dot(game[1], up) / z).abs() < 1e-5);
+                    assert!((dot(game[1], right) / z - yaw.tan()).abs() < 1e-5);
+                    assert!((dot(up, game[2]) - 1.).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn third_person_yaw_then_nod_is_rigid_and_keeps_title_lanes() {
+        let game = camera(0.7, 0.8);
+        for yaw in [-1.57, -0.5, 0., 0.6, 1.57] {
+            for pitch in [-0.9f32, 0., 0.9] {
+                let basis = third_person_look(&game, yaw, pitch).unwrap();
+                for i in 0..3 {
+                    assert_eq!(basis[i][3], game[i][3]);
+                    assert!((dot(basis[i], basis[i]) - 1.).abs() < 1e-5);
+                    assert!(dot(basis[i], basis[(i+1)%3]).abs() < 1e-5);
+                }
+                assert!((dot(basis[1], game[2]) - pitch.sin()).abs() < 1e-5);
+                assert!((dot(basis[2], game[2]) - pitch.cos()).abs() < 1e-5);
+                assert!(dot(basis[0], game[2]).abs() < 1e-5);
+            }
+        }
+        assert!(third_person_look(&[[0.;4];4], 0., 0.).is_none());
+    }
+}
+
 unsafe extern "C" fn propagate_cam_frame_hook(
     frame: *mut [[f32; 4]; 4],
     cam: *mut u8,
@@ -242,6 +335,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
             (cur_hd, cur_off)
         };
+        // A held trigger can re-enter decoupled aim in the same display tick.
+        // Rebase at the same camera generation as the Synced left/right pair.
+        if larp_gpu::vr::level_recenter() && AIM_RECENTER_GEN.swap(hd.recenter_gen, Ordering::Relaxed) != hd.recenter_gen {
+            *AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
             if in_vehicle {
                 return vehicle_basis(f, hd.yaw, hd.pitch, veh_tilt());
@@ -277,6 +377,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 rot_z(up1, cy, sy),
             ])
         };
+        let mut base_forward = None;
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
             *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
             larp_gpu::vr::set_cam_residual(0.0, 0.0);
@@ -367,12 +468,18 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 // `mousehook` fighting the vehicle's heading).
                 // While aiming in third-person (`third_person_aiming()`), keep `f[0..3]` aligned
                 // with the title's real aim camera so the aiming reticle and bullet trajectory match 100%!
-                if in_vehicle || !larp_gpu::vr::third_person_aiming() {
-                    if let Some(basis) = tp_in_place_basis(f) {
-                        f[0] = basis[0];
-                        f[1] = basis[1];
-                        f[2] = basis[2];
-                    }
+                let basis = if in_vehicle {
+                    tp_in_place_basis(f)
+                } else if larp_gpu::vr::third_person_aiming() {
+                    None
+                } else if pitched_yaw() {
+                    base_forward = Some(f[1]);
+                    third_person_look(f, hd.yaw, hd.pitch)
+                } else {
+                    tp_in_place_basis(f)
+                };
+                if let Some(basis) = basis {
+                    f[..3].copy_from_slice(&basis);
                 }
             } else {
                 // First-Person VR: lock `camFrame[0..3]` directly to exact 1:1 OpenXR head
@@ -447,7 +554,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
         }
 
-        larp_gpu::vr::observe_camera(*f,hd);
+        larp_gpu::vr::observe_camera(*f, hd, base_forward);
 
         // 2. True in-engine 6DoF head position offset along the camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
@@ -512,8 +619,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
         //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
-        let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
-        let eye_bit = if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
+        let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q, hd.local_epoch);
+        let shifted = larp_gpu::vr::aer_next_eye_shift();
+        let eye_bit = if let Some((eye, eye_shift_m)) = shifted {
             let right = f[0];
             for i in 0..3 {
                 let d = right[i] * eye_shift_m;
@@ -534,6 +642,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         let near_val = unsafe { near_ptr.read_unaligned() };
         if near_val.is_finite() && near_val > 0.0 {
             let tagged = f32::from_bits((near_val.to_bits() & !0x7Fu32) | ((pose_tag & 0x3Fu32) << 1) | eye_bit);
+            if shifted.is_some() {
+                larp_gpu::xr::record_camera(tagged, hd.recenter_gen);
+            }
             unsafe { near_ptr.write_unaligned(tagged) };
         }
 

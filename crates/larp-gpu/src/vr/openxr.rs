@@ -76,7 +76,7 @@ const XR_TYPE_SPACE_LOCATION: i32 = 42;
 const XR_TYPE_EVENT_DATA_BUFFER: i32 = 16;
 const XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: i32 = 17;
 const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
-const XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: i32 = 25;
+const XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: i32 = 40;
 const XR_TYPE_SESSION_BEGIN_INFO: i32 = 10;
 const XR_TYPE_FRAME_WAIT_INFO: i32 = 33;
 const XR_TYPE_FRAME_STATE: i32 = 44;
@@ -313,6 +313,44 @@ struct XrEventDataSessionStateChanged {
     session: XrSession,
     state: i32,
     time: XrTime,
+}
+
+#[repr(C)]
+struct XrEventDataReferenceSpaceChangePending {
+    ty: i32,
+    next: *const c_void,
+    session: XrSession,
+    referenceSpaceType: i32,
+    changeTime: XrTime,
+    poseValid: XrBool32,
+    poseInPreviousSpace: XrPosef,
+}
+
+/// OpenXR announces changes ahead of time. Only LOCAL affects our projection space.
+#[derive(Default)]
+struct LocalChanges(Vec<XrTime>);
+
+impl LocalChanges {
+    fn schedule(&mut self, active_session: bool, space: i32, at: XrTime) -> bool {
+        if !active_session || space != XR_REFERENCE_SPACE_TYPE_LOCAL {
+            return false;
+        }
+        self.0.push(at);
+        true
+    }
+
+    fn prepare_views(&self, display_time: XrTime, cache: &mut Option<([XrView; 2], std::time::Instant)>) -> bool {
+        let due = self.0.iter().any(|&at| at <= display_time);
+        if due {
+            // Cached views are relative to the old origin, even on a partial tracking dropout.
+            *cache = None;
+        }
+        due
+    }
+
+    fn acknowledge(&mut self, display_time: XrTime) {
+        self.0.retain(|&at| at > display_time);
+    }
 }
 
 #[repr(C)]
@@ -582,7 +620,7 @@ struct XrSpaceLocation {
 
 // Function pointer typedefs
 type PfnVoid = unsafe extern "system" fn();
-type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
+pub(super) type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
 type PfnCreateInstance = unsafe extern "system" fn(*const XrInstanceCreateInfo, *mut XrInstance) -> XrResult;
 type PfnDestroyInstance = unsafe extern "system" fn(XrInstance) -> XrResult;
 type PfnGetSystem = unsafe extern "system" fn(XrInstance, *const XrSystemGetInfo, *mut XrSystemId) -> XrResult;
@@ -782,15 +820,32 @@ fn exe_dir() -> Option<PathBuf> {
     path.parent().map(PathBuf::from)
 }
 
-fn load_openxr_library() -> Result<(HMODULE, PathBuf), String> {
+fn system_loader_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (0 < len && len < buffer.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+fn openxr_loader_candidates(
+    override_path: Option<&str>,
+    directory: Option<PathBuf>,
+    system: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("LARP_OPENXR_LOADER") {
+    if let Some(p) = override_path {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             candidates.push(PathBuf::from(trimmed));
         }
     }
-    if let Some(dir) = exe_dir() {
+    if let Some(dir) = directory {
+        candidates.push(dir.join("openxr_loader.dll"));
+    }
+    // A bare filename may resolve to the rejected app-local DLL again.
+    if let Some(dir) = system {
         candidates.push(dir.join("openxr_loader.dll"));
     }
     candidates.push(PathBuf::from("openxr_loader.dll"));
@@ -799,12 +854,49 @@ fn load_openxr_library() -> Result<(HMODULE, PathBuf), String> {
     ));
     candidates.push(PathBuf::from(r"C:\Program Files\Steam\steamapps\common\SteamVR\bin\win64\openxr_loader.dll"));
 
+    candidates
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    #[test]
+    fn standalone_loader_precedes_system_search_and_respects_explicit_override() {
+        let root = PathBuf::from(r"C:\VR standalone");
+        let local = root.join("openxr_loader.dll");
+        let system_dir = PathBuf::from(r"C:\Windows\System32");
+        let system = system_dir.join("openxr_loader.dll");
+        let search = PathBuf::from("openxr_loader.dll");
+        let override_path = r"D:\Custom loader\openxr_loader.dll";
+        let paths = openxr_loader_candidates(Some(" "), Some(root.clone()), Some(system_dir.clone()));
+        assert_eq!(&paths[..2], &[local.clone(), system.clone()]);
+        let paths = openxr_loader_candidates(Some(override_path), Some(root), Some(system_dir));
+        assert_eq!(&paths[..4], &[PathBuf::from(override_path), local, system, search.clone()]);
+        assert_eq!(openxr_loader_candidates(None, None, None)[0], search);
+    }
+}
+
+fn load_openxr_library() -> Result<(HMODULE, PathBuf, PfnGetInstanceProcAddr), String> {
+    if super::proton::enabled() {
+        let (module, get_proc) = super::proton::runtime()?;
+        return Ok((module, PathBuf::from(super::proton::BRIDGE), get_proc));
+    }
+    let override_path = std::env::var("LARP_OPENXR_LOADER").ok();
     let mut tried = Vec::new();
-    for path in candidates {
+    for path in openxr_loader_candidates(override_path.as_deref(), exe_dir(), system_loader_directory()) {
         let w = wide_null(path.as_os_str());
         let h = unsafe { LoadLibraryW(w.as_ptr()) };
         if !h.is_null() {
-            return Ok((h, path));
+            // Reject incomplete app-local loaders before trying the system runtime.
+            unsafe {
+                if let Some(sym) = GetProcAddress(h, b"xrGetInstanceProcAddr\0".as_ptr()) {
+                    let get_proc: PfnGetInstanceProcAddr = std::mem::transmute(sym);
+                    return Ok((h, path, get_proc));
+                }
+                FreeLibrary(h);
+            }
+            tried.push(format!("{} (missing xrGetInstanceProcAddr)", path.display()));
+            continue;
         }
         tried.push(path.display().to_string());
     }
@@ -833,6 +925,11 @@ pub struct AcquiredFrame {
     pub views: [XrView; 2],
     pub orientation_valid: bool,
     pub position_valid: bool,
+    /// Validity reported by xrLocateViews before substituting a cached pose.
+    pub(super) raw_orientation_valid: bool,
+    pub(super) raw_position_valid: bool,
+    /// First acquired frame in a new LOCAL reference space.
+    pub(super) space_changed: bool,
     pub image_indices: [u32; 2],
 }
 
@@ -933,6 +1030,7 @@ pub struct OpenXrSession {
     pub session_state: i32,
     pub session_running: bool,
     pub exit_requested: bool,
+    local_changes: LocalChanges,
     /// Last known-good eye views and when they were captured, used to bridge
     /// brief OpenXR focus/tracking dropouts (< 2 s) without black flashes or pose snaps.
     last_valid_views: Option<([XrView; 2], std::time::Instant)>,
@@ -941,19 +1039,77 @@ pub struct OpenXrSession {
 // SAFETY: OpenXR handles are thread-safe when synchronized by our mutex in `vr::mod`.
 unsafe impl Send for OpenXrSession {}
 
-impl OpenXrSession {
-    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
-        let (module, loaded_path) = load_openxr_library()?;
-        tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
+fn stereo_views(fns: &Functions, instance: XrInstance, system: XrSystemId) -> Result<[XrViewConfigurationView; 2], String> {
+    let mut views = [XrViewConfigurationView {
+        ty: XR_TYPE_VIEW_CONFIGURATION_VIEW,
+        next: ptr::null_mut(),
+        recommendedImageRectWidth: 0,
+        maxImageRectWidth: 0,
+        recommendedImageRectHeight: 0,
+        maxImageRectHeight: 0,
+        recommendedSwapchainSampleCount: 1,
+        maxSwapchainSampleCount: 1,
+    }; 2];
+    let mut count = 0;
+    // SAFETY: PRIMARY_STEREO has two views. The runtime receives the exact
+    // array capacity, and both output headers are initialized.
+    let r = unsafe {
+        (fns.enum_view_configs)(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+            views.len() as u32, &mut count, views.as_mut_ptr())
+    };
+    if !xr_succeeded(r) || count != views.len() as u32 {
+        return Err(format!("xrEnumerateViewConfigurationViews failed (XrResult={r}, count={count})"));
+    }
+    Ok(views)
+}
 
-        let get_proc: PfnGetInstanceProcAddr = unsafe {
-            let sym = GetProcAddress(module, b"xrGetInstanceProcAddr\0".as_ptr());
-            let Some(f) = sym else {
-                FreeLibrary(module);
-                return Err("openxr_loader.dll does not export xrGetInstanceProcAddr".into());
-            };
-            std::mem::transmute(f)
-        };
+fn common_extent(views: [(u32, u32, u32, u32); 2]) -> Result<(u32, u32), String> {
+    // Alternating eyes share one scene buffer. Both recommendations have
+    // to fit without exceeding the limits of either view.
+    let [(w, h, mw, mh), (x, y, mx, my)] = views;
+    let extent = (w.max(x), h.max(y));
+    if w.min(x) == 0 || h.min(y) == 0 || extent.0 > mw.min(mx) || extent.1 > mh.min(my) {
+        return Err(format!("incompatible OpenXR stereo extents {views:?}"));
+    }
+    Ok(extent)
+}
+
+/// Query the game output before device creation. The normal VR worker starts
+/// after the first Present, too late to change the title's render targets.
+pub fn recommended_size() -> Result<(u32, u32), String> {
+    let (module, instance, system, fns, _) = OpenXrSession::connect()?;
+    let views = stereo_views(&fns, instance, system);
+    // SAFETY: the query created no session or children. Retire the instance
+    // before unloading its function pointers, also on enumeration failure.
+    unsafe {
+        (fns.destroy_instance)(instance);
+        FreeLibrary(module);
+    }
+    common_extent(views?.map(|v| (
+        v.recommendedImageRectWidth, v.recommendedImageRectHeight, v.maxImageRectWidth, v.maxImageRectHeight,
+    )))
+}
+
+#[cfg(test)]
+mod recommended_size_tests {
+    use super::common_extent;
+
+    #[test]
+    fn one_render_size_for_both_real_eyes() {
+        let eye = (2856, 2440, 4096, 4096);
+        assert_eq!(common_extent([eye, eye]), Ok((2856, 2440)));
+        assert_eq!(common_extent([eye, (2900, 2420, 4096, 4096)]), Ok((2900, 2440)));
+        assert!(common_extent([eye, (0, 2440, 4096, 4096)]).is_err());
+        assert!(common_extent([eye, (2800, 2440, 2800, 4096)]).is_err());
+    }
+}
+
+impl OpenXrSession {
+    // Both the pre-launch query and the actual session must use the same
+    // loader, application identity, extension negotiation and HMD.
+    fn connect() -> Result<(HMODULE, XrInstance, XrSystemId, Functions, bool), String> {
+        let (module, loaded_path, get_proc) = load_openxr_library()?;
+        tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
 
         let create_instance: PfnCreateInstance =
             unsafe { load_proc(get_proc, XR_NULL_HANDLE, c"xrCreateInstance") }.inspect_err(|_| unsafe {
@@ -1006,10 +1162,6 @@ impl OpenXrSession {
             unsafe { FreeLibrary(module) };
             return Err(format!("xrCreateInstance failed (XrResult={r}); is SteamVR / OpenXR runtime running?"));
         }
-        if eye_gaze_ext {
-            super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
-        }
-
         let load_all = || -> Result<Functions, String> {
             unsafe {
                 Ok(Functions {
@@ -1056,7 +1208,12 @@ impl OpenXrSession {
         let fns = match load_all() {
             Ok(f) => f,
             Err(e) => {
-                unsafe { FreeLibrary(module) };
+                unsafe {
+                    if let Ok(destroy) = load_proc::<PfnDestroyInstance>(get_proc, instance, c"xrDestroyInstance") {
+                        destroy(instance);
+                    }
+                    FreeLibrary(module);
+                }
                 return Err(e);
             }
         };
@@ -1076,6 +1233,14 @@ impl OpenXrSession {
             return Err(format!("xrGetSystem(HMD) failed (XrResult={r}); no VR headset detected"));
         }
 
+        Ok((module, instance, system_id, fns, eye_gaze_ext))
+    }
+
+    pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
+        let (module, instance, system_id, fns, eye_gaze_ext) = Self::connect()?;
+        if eye_gaze_ext {
+            super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
+        }
         // OpenXR spec mandates calling xrGetD3D12GraphicsRequirementsKHR before xrCreateSession.
         let mut reqs = XrGraphicsRequirementsD3D12KHR {
             ty: XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR,
@@ -1382,6 +1547,7 @@ impl OpenXrSession {
             session_state: XR_SESSION_STATE_UNKNOWN,
             session_running: false,
             exit_requested: false,
+            local_changes: LocalChanges::default(),
             last_valid_views: None,
         })
     }
@@ -1401,6 +1567,9 @@ impl OpenXrSession {
             match ev.ty {
                 XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED => {
                     let changed = unsafe { &*ptr::from_ref(&ev).cast::<XrEventDataSessionStateChanged>() };
+                    if super::level_recenter() && changed.session != self.session {
+                        continue;
+                    }
                     self.session_state = changed.state;
                     super::vr_log(&format!("vr: OpenXR session state -> {}", changed.state));
                     tracing::info!(state = changed.state, "vr: OpenXR session state changed");
@@ -1421,9 +1590,15 @@ impl OpenXrSession {
                                 tracing::warn!(result = br, "vr: xrBeginSession failed");
                             }
                         }
-                        XR_SESSION_STATE_STOPPING if self.session_running => {
-                            let _ = unsafe { (self.fns.end_session)(self.session) };
-                            self.session_running = false;
+                        XR_SESSION_STATE_STOPPING => {
+                            if super::level_recenter() {
+                                self.local_changes = LocalChanges::default();
+                                self.last_valid_views = None;
+                            }
+                            if self.session_running {
+                                let _ = unsafe { (self.fns.end_session)(self.session) };
+                                self.session_running = false;
+                            }
                         }
                         XR_SESSION_STATE_EXITING | XR_SESSION_STATE_LOSS_PENDING => {
                             self.exit_requested = true;
@@ -1431,9 +1606,18 @@ impl OpenXrSession {
                         _ => {}
                     }
                 }
-                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING => {
-                    super::vr_log("vr: OpenXR recenter detected (REFERENCE_SPACE_CHANGE_PENDING)");
-                    super::recenter();
+                // Keep the previous numeric trigger in legacy mode. Only the
+                // correctly typed event (40) may be read as a change payload.
+                25 if !super::level_recenter() => super::recenter(),
+                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING if super::level_recenter() => {
+                    let change = unsafe { &*ptr::from_ref(&ev).cast::<XrEventDataReferenceSpaceChangePending>() };
+                    if self.local_changes.schedule(
+                        self.session_running && change.session == self.session,
+                        change.referenceSpaceType,
+                        change.changeTime,
+                    ) {
+                        super::vr_log(&format!("vr: LOCAL space change pending at {}", change.changeTime));
+                    }
                 }
                 XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING => {
                     self.exit_requested = true;
@@ -1527,6 +1711,7 @@ impl OpenXrSession {
         let locate_ok = xr_succeeded(r) && view_count >= 2;
         let raw_orient_valid = locate_ok && (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
         let raw_pos_valid = locate_ok && (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+        let space_changed = self.local_changes.prepare_views(frame_state.predictedDisplayTime, &mut self.last_valid_views);
         let Some((views, orientation_valid, position_valid)) = resolve_dropout_views(
             &mut self.last_valid_views,
             locate_ok,
@@ -1565,6 +1750,10 @@ impl OpenXrSession {
             }
         }
 
+        // Keep the notification pending if locating views or acquiring an eye failed.
+        if space_changed {
+            self.local_changes.acknowledge(frame_state.predictedDisplayTime);
+        }
         Ok(Some(AcquiredFrame {
             predicted_display_time: frame_state.predictedDisplayTime,
             predicted_display_period: frame_state.predictedDisplayPeriod,
@@ -1572,6 +1761,9 @@ impl OpenXrSession {
             views,
             orientation_valid,
             position_valid,
+            raw_orientation_valid: raw_orient_valid,
+            raw_position_valid: raw_pos_valid,
+            space_changed,
             image_indices: indices,
         }))
     }
@@ -2460,6 +2652,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_changes_coalesce_only_due_events_for_running_session() {
+        let mut changes = LocalChanges::default();
+        let mut cache = None;
+        assert!(!changes.schedule(false, XR_REFERENCE_SPACE_TYPE_LOCAL, 1));
+        assert!(!changes.schedule(true, 3, 1)); // STAGE
+        for at in [70, 30, 30, 29] {
+            assert!(changes.schedule(true, XR_REFERENCE_SPACE_TYPE_LOCAL, at));
+        }
+        assert!(!changes.prepare_views(28, &mut cache));
+        assert!(changes.prepare_views(30, &mut cache));
+        changes.acknowledge(30);
+        assert!(!changes.prepare_views(31, &mut cache));
+        assert!(changes.prepare_views(70, &mut cache));
+        changes.acknowledge(70);
+        assert!(!changes.prepare_views(71, &mut cache));
+    }
+
+    #[test]
+    fn local_change_drops_old_pose_and_survives_failed_acquisition() {
+        let mut changes = LocalChanges::default();
+        changes.schedule(true, XR_REFERENCE_SPACE_TYPE_LOCAL, 100);
+        let now = std::time::Instant::now();
+        let views = [XrView::default(); 2];
+        let mut cache = Some((views, now));
+        assert!(!changes.prepare_views(99, &mut cache));
+        assert!(cache.is_some());
+        assert!(changes.prepare_views(100, &mut cache));
+        assert!(resolve_dropout_views(&mut cache, false, views, false, false, now).is_none());
+        assert!(changes.prepare_views(101, &mut cache));
+        let (_, orient, pos) = resolve_dropout_views(&mut cache, true, views, true, false, now).unwrap();
+        assert!(orient && !pos);
+        changes.acknowledge(101);
+        assert!(!changes.prepare_views(102, &mut cache));
+    }
+
+    #[test]
     fn wait_overlaps_preparation_without_issuing_extra_frames() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static READY: AtomicU64 = AtomicU64::new(0);
@@ -2501,6 +2729,13 @@ mod tests {
         assert_eq!(size_of::<XrGraphicsBindingD3D12KHR>(), 32);
         assert_eq!(size_of::<XrSwapchainImageD3D12KHR>(), 24);
         assert_eq!(size_of::<XrEventDataBuffer>(), 4016);
+        assert_eq!(XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING, 40);
+        assert_eq!(size_of::<XrEventDataReferenceSpaceChangePending>(), 72);
+        assert_eq!(align_of::<XrEventDataReferenceSpaceChangePending>(), align_of::<XrEventDataBuffer>());
+        assert_eq!(std::mem::offset_of!(XrEventDataReferenceSpaceChangePending, session), 16);
+        assert_eq!(std::mem::offset_of!(XrEventDataReferenceSpaceChangePending, referenceSpaceType), 24);
+        assert_eq!(std::mem::offset_of!(XrEventDataReferenceSpaceChangePending, changeTime), 32);
+        assert_eq!(std::mem::offset_of!(XrEventDataReferenceSpaceChangePending, poseInPreviousSpace), 44);
         assert_eq!(size_of::<XrActionStateBoolean>(), 40);
         assert_eq!(size_of::<XrActionStateFloat>(), 40);
         assert_eq!(size_of::<XrActionStateVector2f>(), 48);

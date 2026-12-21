@@ -491,6 +491,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3456x3200", size(3456, 3200)),
             c("3264x3024", size(3264, 3024)),
             c("3072x2848", size(3072, 2848)),
+            c("2880x2672", size(2880, 2672)),
             c("2688x2496", size(2688, 2496)),
             c("2304x2144", size(2304, 2144)),
             c("1920x1776", size(1920, 1776)),
@@ -1146,6 +1147,15 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn balanced_plus_vr_preset_round_trips_between_adjacent_sizes() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(def.choices.windows(3).any(|trio| {
+            trio[0].text == "3072x2848" && trio[1].text == "2880x2672" && trio[2].text == "2688x2496"
+        }));
+        assert_eq!(output_choice("2880x2672"), Some((2880, 2672)));
     }
 
     #[test]

@@ -140,12 +140,27 @@ export component MainWindow inherits Window {
     // VR Settings
     in-out property <int> display-mode: 0;
     in-out property <int> stereo-mode: 5;
-    in-out property <int> dlss-fg-mult: 0; // 0=2x (fps_lock=1), 1=3x (fps_lock=2)
+    in-out property <int> nonlinear-outer: 0; // 0=Mild (3/4), 1=Strong (1/2), 2=Extreme (1/4)
+    in-out property <int> nonlinear-grid: 0;  // 0=Columns (X only), 1=2D Grid (9-tile)
+    in-out property <bool> nonlinear-gaze: false;
+    in-out property <int> reconstruction-framework: 0;
+    private property <bool> aer-reconstruction: root.stereo-mode == 2 || root.stereo-mode == 5;
+    private property <bool> aer-osr: root.aer-reconstruction && root.reconstruction-framework == 1;
+    in-out property <int> framegen-backend-idx: 1; // OFA, DLSS
+    in-out property <int> framegen-multiplier-idx: 0; // 2x, 3x, 4x
+    in-out property <int> ofa-resolution-idx: 1;
+    in-out property <int> dlss-fg-mult: 0; // Kestrel Hybrid
     in-out property <int> vfov: 80;
     in-out property <int> sharpness-pct: 40;
     in-out property <int> skeletal-ik: 1;
     in-out property <bool> motion-controls: true;
     in-out property <int> foveated-dlss-pct: 0; // 0 = Off (writes 100), 20..95 = box size %
+    in-out property <int> foveal-scale-index: 0;
+    in-out property <bool> foveated-gi: false;
+    in-out property <bool> nonlinear-gi: false;
+    in-out property <bool> clarity-lod: false;
+    in-out property <bool> clarity-history: false;
+    in-out property <bool> clarity-periphery: false;
     in-out property <bool> cheeky-periph-dlaa: false;
     in-out property <int> vrs-mode: 0;
     in-out property <int> adaptive-lod: 2;
@@ -155,16 +170,21 @@ export component MainWindow inherits Window {
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
+    in-out property <bool> rt-per-eye: false;
+    private property <bool> show-rt-per-eye: root.stereo-mode == 2 || root.stereo-mode == 3 || root.stereo-mode == 5;
     in-out property <int> console-profile: 0;
     in-out property <int> perf-overlay: 1;
     in-out property <int> ipd-tenths: 630; // 63.0 mm
     in-out property <bool> roomstep: true;
     in-out property <int> veh-tilt-pct: 100;
+    in-out property <bool> level-recenter: false;
+    in-out property <bool> pitched-yaw: false;
+    in-out property <bool> osr-cabin: false;
     in-out property <bool> pose-export: false;
     in-out property <bool> skip-intro: true;
 
     // Graphics & Advanced
-    in-out property <int> vr-resolution-idx: 6;
+    in-out property <int> vr-resolution-idx: 7;
     in-out property <int> flat-resolution-idx: 3;
     in-out property <int> upscaler: 1;
     in-out property <int> upscaler-mode: 4;
@@ -348,7 +368,7 @@ export component MainWindow inherits Window {
                                 spacing: 6px;
                                 ActionButton {
                                     width: 108px;
-                                    label: root.has-puredark ? "AFW ✓" : "Install AFW";
+                                    label: root.has-puredark ? "AFW âœ“" : "Install AFW";
                                     fill: root.has-puredark ? Theme.green-fill : Theme.panel-alt;
                                     border: root.has-puredark ? Theme.green-border : Theme.stroke;
                                     label-color: root.has-puredark ? Theme.green : Theme.text;
@@ -359,7 +379,7 @@ export component MainWindow inherits Window {
                                     width: root.kerosene-update-available ? 124px : 104px;
                                     label: !root.has-kerosene ? "Kerosene"
                                         : root.kerosene-update-available ? "Update Kerosene"
-                                        : "Kerosene ✓";
+                                        : "Kerosene âœ“";
                                     fill: root.kerosene-update-available ? Theme.amber
                                         : root.has-kerosene ? Theme.green-fill : Theme.panel-alt;
                                     hover-fill: root.kerosene-update-available ? Theme.amber-hover : Theme.hover;
@@ -451,20 +471,67 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Stereo Projection Mode";
-                            subtitle: "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
+                            subtitle: root.stereo-mode == 8 ? "Experimental. Requires DLSS, Cheeky box (20-85%; 35% uses custom lighting pass), VRS off and default foveal scale." : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
                             ComboBox {
-                                width: 250px;
+                                width: 310px;
                                 model: [
                                     "Parallel (Depth 3D)",
                                     "Converged (Depth 3D)",
-                                    "AER + PureDark AFW",
+                                    "AER + Reconstruction",
                                     "Synced Stereo (Non-AER)",
                                     "Mono (2D VR)",
-                                    "AER + PureDark AFW + DLSS FG",
+                                    "AER + Reconstruction + FrameGen",
                                     "Kestrel Hybrid",
-                                    "Kestrel Hybrid + DLSS FG"
+                                    "Kestrel Hybrid + DLSS FG",
+                                    "Nonlinear AFW + DLSS FG"
                                 ];
                                 current-index <=> root.stereo-mode;
+                            }
+                        }
+
+                        if root.aer-reconstruction : SettingRow {
+                            title: "Reconstruction Framework";
+                            subtitle: root.aer-osr
+                                ? "OSR uses both eyes and motion vectors to reconstruct the missing view."
+                                : "AFW reconstructs the missing view with the PureDark plugin.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["AFW", "OSR"];
+                                current-index <=> root.reconstruction-framework;
+                            }
+                        }
+
+                        if root.stereo-mode == 5 : SettingRow {
+                            title: "Frame Generation";
+                            subtitle: "Generates intermediate frames after stereo reconstruction.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["OFA", "DLSS FrameGen"];
+                                current-index <=> root.framegen-backend-idx;
+                            }
+                        }
+
+                        if root.stereo-mode == 5 : SettingRow {
+                            title: "Multiplier";
+                            subtitle: root.framegen-backend-idx == 1
+                                ? "DLSS supports 2x. The 3x option requires an RTX 50 series GPU."
+                                : "2x, 3x and 4x add one, two or three frames per rendered frame.";
+                            ComboBox {
+                                width: 310px;
+                                model: root.framegen-backend-idx == 1
+                                    ? ["2x", "3x (RTX 50)"]
+                                    : ["2x", "3x", "4x"];
+                                current-index <=> root.framegen-multiplier-idx;
+                            }
+                        }
+
+                        if root.stereo-mode == 5 && root.framegen-backend-idx == 0 : SettingRow {
+                            title: "OFA Resolution";
+                            subtitle: "Optical flow uses the Medium preset.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["25%", "50%"];
+                                current-index <=> root.ofa-resolution-idx;
                             }
                         }
 
@@ -484,13 +551,42 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if root.stereo-mode == 5 || root.stereo-mode == 7 : SettingRow {
+                        if root.stereo-mode == 7 || root.stereo-mode == 8 : SettingRow {
                             title: "DLSS Framegen";
                             subtitle: "Selects 2x (1/2 headset refresh) or 3x (1/3 headset refresh, RTX 50) DLSS Frame Generation.";
                             ComboBox {
                                 width: 250px;
                                 model: ["2x (Recommended)", "3x (RTX 50)"];
                                 current-index <=> root.dlss-fg-mult;
+                            }
+                        }
+
+                        if root.stereo-mode == 8 : SettingRow {
+                            title: "Nonlinear Outer Density";
+                            subtitle: "How aggressively to lower resolution outside the fovea. Mild (3/4) keeps the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Mild (3/4 Outer)", "Strong (1/2 Outer)", "Extreme (1/4, Exp.)"];
+                                current-index <=> root.nonlinear-outer;
+                            }
+                        }
+
+                        if root.stereo-mode == 8 : SettingRow {
+                            title: "Nonlinear Grid Layout";
+                            subtitle: "Columns warps horizontally only (faster). 2D Grid prioritizes resolution in both X and Y (9-tile broadcast).";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Columns (X Only)", "2D Grid (9-Tile)"];
+                                current-index <=> root.nonlinear-grid;
+                            }
+                        }
+
+                        if root.stereo-mode == 8 : SettingRow {
+                            title: "Nonlinear Gaze Tracking";
+                            subtitle: "Shifts the high-resolution fovea band toward OpenXR eye gaze (up to ±1/8 screen).";
+                            CheckBox {
+                                text: root.nonlinear-gaze ? "On (Eye-Tracked)" : "Off (Centered)";
+                                checked <=> root.nonlinear-gaze;
                             }
                         }
 
@@ -556,7 +652,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Disable AFW Up Close (On Foot)";
                             subtitle: "Keeps real eye image inside this distance for close-up hands/weapons in PureDark AFW.";
                             ComboBox {
@@ -566,7 +662,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Disable AFW in Vehicle (Cockpit & Mirrors)";
                             subtitle: "Independent 1.35 m real-eye bypass only while driving (keeps interior & mirrors stable without affecting on-foot).";
                             CheckBox {
@@ -575,7 +671,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.aer-osr : SettingRow {
                             title: "Mirror & Reflection Fix (Experimental)";
                             subtitle: "PureDark AFW & Kestrel Hybrid. Keeps mirrors, windshields, and reflections from jumping sideways in the reconstructed eye.";
                             ComboBox {
@@ -608,6 +704,61 @@ export component MainWindow inherits Window {
                                 changed(v) => {
                                     root.foveated-dlss-pct = v < 10 ? 0 : Math.max(20, Math.round(v));
                                 }
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Foveal Render Scale";
+                            subtitle: "Minimum Cheeky DLSS input scale. Higher settings render the entire scene at higher resolution and use more VRAM.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Off (Use DLSS Mode)", "67% (Quality)", "77%", "85%", "100% (Native)"];
+                                current-index <=> root.foveal-scale-index;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Foveated GI";
+                            subtitle: "Shares diffuse lighting samples on smooth surfaces outside the Cheeky box. Works with VRS off.";
+                            CheckBox {
+                                text: root.foveated-gi ? "On" : "Off";
+                                checked <=> root.foveated-gi;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Nonlinear GI Projection (Experimental)";
+                            subtitle: "Varies probe lighting resolution around the Cheeky box. Overrides Foveated GI. Geometry stays at one resolution.";
+                            CheckBox {
+                                text: root.nonlinear-gi ? "On" : "Off";
+                                checked <=> root.nonlinear-gi;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Texture LOD Clarity";
+                            subtitle: root.mip-bias == 0 ? "Uses finer textures on angled surfaces. May increase shimmer." : "Inactive with your current MIP bias. Select Auto-Soft in Graphics & Advanced to use this option.";
+                            CheckBox {
+                                text: root.clarity-lod ? "On" : "Off";
+                                checked <=> root.clarity-lod;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Cheeky Gaze Stability";
+                            subtitle: "Keeps the DLSS box steady during small eye movements to preserve detail.";
+                            CheckBox {
+                                text: root.clarity-history ? "On" : "Off";
+                                checked <=> root.clarity-history;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Cheeky Peripheral Detail";
+                            subtitle: "Preserves edges outside the Cheeky box while filtering isolated bright pixels.";
+                            CheckBox {
+                                text: root.clarity-periphery ? "On" : "Off";
+                                checked <=> root.clarity-periphery;
                             }
                         }
 
@@ -647,6 +798,30 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        if root.stereo-mode != 8 : SettingRow {
+                            title: "Level recenter";
+                            subtitle: "Use horizontal heading when recentering to avoid locking in head tilt.";
+                            CheckBox {
+                                text: root.level-recenter ? "On" : "Off";
+                                checked <=> root.level-recenter;
+                            }
+                        }
+                        if root.stereo-mode != 8 : SettingRow {
+                            title: "Third-person view rotation";
+                            subtitle: "Turn relative to the pitched game camera on foot.";
+                            CheckBox {
+                                text: root.pitched-yaw ? "On" : "Off";
+                                checked <=> root.pitched-yaw;
+                            }
+                        }
+                        if root.aer-osr : SettingRow {
+                            title: "OSR cabin correction";
+                            subtitle: "Compensate for dashboard motion in first-person vehicles with OSR.";
+                            CheckBox {
+                                text: root.osr-cabin ? "On" : "Off";
+                                checked <=> root.osr-cabin;
+                            }
+                        }
                         SettingRow {
                             title: "External Mod Pose Export";
                             subtitle: "Sets LARP_VR_POSE_EXPORT=1 to publish Local\\LarpVrPose1 for external mods.";
@@ -670,7 +845,7 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "VR Output Resolution";
-                            subtitle: "Used when clicking Launch in VR. OpenXR swapchain auto-matches 1:1.";
+                            subtitle: "Auto uses the headset's recommended resolution per eye at startup.";
                             ComboBox {
                                 width: 250px;
                                 model: [
@@ -680,6 +855,7 @@ export component MainWindow inherits Window {
                                     "1920x1776 (VR Performance)",
                                     "2304x2144 (VR Medium)",
                                     "2688x2496 (VR Balanced)",
+                                    "2880x2672 (VR Balanced+)",
                                     "3072x2848 (VR High)",
                                     "3264x3024 (VR High+)",
                                     "3456x3200 (VR Ultra)",
@@ -689,7 +865,8 @@ export component MainWindow inherits Window {
                                     "4608x4256 (VR SS 4.6K)",
                                     "4992x4608 (VR SS 5.0K)",
                                     "5376x4960 (VR SS 5.4K)",
-                                    "5760x5312 (VR Extreme 5.8K)"
+                                    "5760x5312 (VR Extreme 5.8K)",
+                                    "Auto (OpenXR headset)"
                                 ];
                                 current-index <=> root.vr-resolution-idx;
                             }
@@ -825,6 +1002,15 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        if root.show-rt-per-eye : SettingRow {
+                            title: "FIX RT GI and Reflection flickering";
+                            subtitle: "Keeps separate histories for each eye and automatically disables Deferred Command Lists for this VR mode.";
+                            CheckBox {
+                                text: root.rt-per-eye ? "On" : "Off";
+                                checked <=> root.rt-per-eye;
+                            }
+                        }
+
                         SettingRow {
                             title: "Console Profile";
                             subtitle: "PS5 Pro (VR-Tuned) runs Series X with higher textures, water, hair & shadows (no heavy RR/ultra BVH/RT shadows).";
@@ -928,7 +1114,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.show-rt-per-eye || !root.rt-per-eye : SettingRow {
                             title: "Deferred Command Lists (LARP_DEFER_LISTS)";
                             subtitle: "Off can eliminate micro-stuttering and improve frame pacing in VR.";
                             ComboBox {

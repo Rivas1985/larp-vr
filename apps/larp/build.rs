@@ -36,9 +36,42 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            stage_vr_components();
+        }
     }
     replacements();
     build_id();
+}
+
+/// Keep local x64 builds self-contained, including custom CARGO_TARGET_DIRs.
+fn stage_vr_components() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let bin = out.ancestors().nth(3).expect("Cargo profile directory");
+    let package = Path::new("../../vr-package");
+    let stage = |source: PathBuf, file: &str| {
+        println!("cargo:rerun-if-changed={}", source.display());
+        let target = bin.join(file);
+        if file == "RealVR.ini" && target.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+        if std::fs::read(&target).ok().as_ref() != Some(&bytes) {
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap_or_else(|e| panic!("{}: {e}", target.display()));
+            std::fs::write(&target, bytes).unwrap_or_else(|e| panic!("{}: {e}", target.display()));
+        }
+    };
+    for file in ["ofxr_osr.dll", "RealVR.ini"] {
+        stage(package.join("osr").join(file), file);
+    }
+
+    let fg = package.join("framegen");
+    if !fg.join("ofxr_ofa.dll").is_file() {
+        println!("cargo:rerun-if-changed={}", fg.display());
+        println!("cargo:warning=ofxr_ofa.dll missing, skipping OFA staging");
+        return;
+    }
+    stage(fg.join("ofxr_ofa.dll"), "ofxr_ofa.dll");
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
@@ -80,27 +113,9 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
-fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
-        return named.into();
-    }
-    #[cfg(windows)]
-    {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|version| version.path().join("x64").join("dxc.exe"))
-            .filter(|exe| exe.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return newest;
-        }
-    }
-    "dxc".into()
-}
+#[path = "../../shaders/dxc.rs"]
+mod compiler;
+use compiler::dxc;
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.

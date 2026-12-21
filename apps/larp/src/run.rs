@@ -175,6 +175,7 @@ pub fn run(
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    larp_gpu::vr::proton::prepare();
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -572,6 +573,10 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
 ///   GI ghosting, but makes RT shadows grainy).
 fn apply_vr_history_fix(build: &larp_game::KnownBuild, base: usize) {
     if !larp_gpu::vr::active() {
+        return;
+    }
+    if larp_gpu::xr::enabled_at_launch() {
+        println!("dlss           VR RT history: per-eye GI and reflections, original accumulation lengths, deferred command lists off");
         return;
     }
     let mode = larp_gpu::vr::rt_history_fix();

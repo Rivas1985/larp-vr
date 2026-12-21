@@ -98,6 +98,7 @@ use crate::object::This;
 const MOST_GENERATED: u32 = 3;
 
 pub(crate) mod afw;
+mod optical_pacing;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -297,6 +298,7 @@ fn unavailable_status(why: &str) -> String {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::vr::active() && crate::vr::afw_fg_selected() {
+        if let Some(status) = crate::vr::framegen::status() { return status; }
         return afw::status().into();
     }
     if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
@@ -360,7 +362,7 @@ fn fsr_version() -> String {
 /// generated ones fill the lock's refreshes exactly (1/2 -> 2x, 1/3 -> 3x).
 fn asked() -> u32 {
     if crate::vr::active() && (!crate::vr::stereo_true() || crate::vr::screen_view()) && crate::vr::ofxr_allow_dlssfg() {
-        match crate::vr::fps_lock_mode() {
+        match crate::vr::presentation_lock_mode() {
             1 => return 1,
             2 => return 2,
             _ => {}
@@ -1355,6 +1357,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    pub(crate) fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1377,9 +1383,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1398,7 +1404,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1624,7 +1630,7 @@ struct Presenting {
     /// Direct NGX DLSS-G per-eye feature slots for VR (so Left and Right eyes keep independent history).
     vr_ngx_features: [Option<Arc<NgxDlssFeature>>; 2],
     vr_eye_earlier: [Option<View>; 2],
-    vr_eye_poses: [Option<([f32; 4], [f32; 4])>; 2],
+    vr_eye_poses: [Option<(u32, [f32; 4], [f32; 4])>; 2],
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     warp_field: Option<crate::framewarp::field::Field>,
@@ -1822,8 +1828,8 @@ impl Presenting {
                 (age, frac)
             }
         };
-        let exact_q = self.vr_eye_poses[eye].map(|(qp, qc)| {
-            if matches!(shown, Shown::Kept) {
+        let exact_q = self.vr_eye_poses[eye].map(|(space, qp, qc)| {
+            let pose = if matches!(shown, Shown::Kept) {
                 qc
             } else {
                 // When the head is nearly still (< 0.12 deg between real frames), lock the
@@ -1835,7 +1841,8 @@ impl Presenting {
                 } else {
                     crate::vr::nlerp_pose(qp, qc, fg_frac)
                 }
-            }
+            };
+            (space, pose)
         });
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
             let entered = Instant::now();
@@ -2447,8 +2454,8 @@ pub(crate) fn present(
     {
         side.release_images();
     }
-    // VR FPS lock (OXFR-style pacing), with or without frame generation: when the game renders
-    // faster than `refresh / N` (N = 2 or 3, F10 -> VR Adv), pace real presents to exact
+    // VR FPS lock, with or without frame generation: when the game renders
+    // faster than `refresh / N` (N = 2, 3 or 4), pace real presents to exact
     // `N * display_period` of the headset's live refresh BEFORE locking `PRESENTING`, so
     // `pacer()` can flip the generated frames on the refresh grid with no pulldown judder.
     static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2466,7 +2473,16 @@ pub(crate) fn present(
     } else {
         crate::vr::fps_lock_headset_frames()
     };
-    if let (Some(frames), Some(lock_period)) = (synced, crate::vr::fps_lock_period()) {
+    let lock_period = crate::vr::fps_lock_period();
+    if let Some(period) = lock_period
+        && crate::vr::pd_fg_selected() && crate::vr::framegen::backend() != 0 && !crate::vr::screen_view()
+    {
+        // A late optical worker may complete several xrWaitFrame calls close
+        // together. Its wakeups alone cannot limit the real frame rate.
+        LAST_HEADSET_SEQ.store(0, Relaxed);
+        *held(&LAST_VR_FG_BEAT) = None;
+        optical_pacing::pace(period, synced);
+    } else if let (Some(frames), Some(lock_period)) = (synced, lock_period) {
         let last = LAST_HEADSET_SEQ.load(Relaxed);
         let now_seq = crate::vr::headset_frame_seq();
         // Late (or first) frames resync instead of hurrying to catch up.
@@ -2477,7 +2493,7 @@ pub(crate) fn present(
         };
         LAST_HEADSET_SEQ.store(reached, Relaxed);
         *LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    } else if let Some(lock_period) = crate::vr::fps_lock_period() {
+    } else if let Some(lock_period) = lock_period {
         LAST_HEADSET_SEQ.store(0, Relaxed);
         let beat_period = lock_period;
         let deadline = {
@@ -2620,6 +2636,7 @@ pub(crate) fn present(
     };
     let reset = p.anew[eye] || inputs.reset || earlier_view.is_none();
     if crate::vr::active() {
+        let space = crate::vr::local_epoch();
         let qc = crate::vr::lookup_near_pose(view.near);
         let qp = if reset {
             qc
@@ -2630,7 +2647,7 @@ pub(crate) fn present(
                 .or(qc)
         };
         p.vr_eye_poses[eye] = match (qp, qc) {
-            (Some(a), Some(b)) => Some((a, b)),
+            (Some(a), Some(b)) => Some((space, a, b)),
             _ => None,
         };
     } else {
