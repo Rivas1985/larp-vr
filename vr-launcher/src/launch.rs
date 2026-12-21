@@ -99,6 +99,12 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
     };
     cmd.env("LARP_DLSS_PRESET", dlss_preset);
 
+    // Enable mimalloc 2 MB Large OS Pages on systems with > 16 GiB RAM (safe fallback if
+    // SeLockMemoryPrivilege is not granted; adapted from larp-more-better v0.8.0).
+    if system_ram_gb() > 16 && std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_none() {
+        cmd.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
+    }
+
     if cfg.skip_intro {
         cmd.arg("--").arg("-skipToIIS");
     }
@@ -127,4 +133,44 @@ pub fn run_puredark_installer(cfg: &LauncherConfig) -> Result<()> {
 
 pub fn open_path_in_explorer(path: &std::path::Path) {
     let _ = Command::new("explorer").arg(path).spawn();
+}
+
+#[cfg(windows)]
+fn system_ram_gb() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+        ms.ull_total_phys / (1024 * 1024 * 1024)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn system_ram_gb() -> u64 {
+    0
 }
