@@ -340,6 +340,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "AER + PureDark AFW + DLSS FG".into(),
             "Kestrel Hybrid".into(),
             "Kestrel Hybrid + DLSS FG".into(),
+            "Nonlinear AFW + DLSS FG (Restart)".into(),
         ],
         VrRow::OfxrMode => vec![
             "Auto (DLSS-FG)".into(),
@@ -463,7 +464,13 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
             let Some(real_idx) = s.opts[o].wanted else { return default_pos };
             indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
-        VrRow::StereoMode => (vr::stereo_mode() as usize).min(7),
+        VrRow::StereoMode => {
+            if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
+                8
+            } else {
+                (vr::stereo_mode() as usize).min(7)
+            }
+        }
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::AdaptiveLod => vr::adaptive_lod() as usize,
         VrRow::PacingTrace => vr::pacing_trace() as usize,
@@ -507,6 +514,48 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
     }
 }
 
+fn launcher_env_ini_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("larp").join("launcher_env.ini")
+}
+
+fn launcher_nonlinear_flag() -> bool {
+    let Ok(text) = std::fs::read_to_string(launcher_env_ini_path()) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((k, v)) = line.split_once('=') else { return false };
+        k.trim().eq_ignore_ascii_case("nonlinear_renderer") && v.trim() == "1"
+    })
+}
+
+fn set_launcher_nonlinear_flag(on: bool) {
+    let path = launcher_env_ini_path();
+    let val = if on { "1" } else { "0" };
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in existing.lines() {
+        if let Some((k, _)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("nonlinear_renderer")
+        {
+            lines.push(format!("nonlinear_renderer = {val}"));
+            found = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        lines.push(format!("nonlinear_renderer = {val}"));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+}
+
 fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
     use larp_gpu::vr;
     match r {
@@ -539,7 +588,16 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             }
             return;
         }
-        VrRow::StereoMode => vr::set_stereo_mode(idx as u32),
+        VrRow::StereoMode => {
+            if idx == 8 {
+                vr::set_stereo_mode(5);
+                set_launcher_nonlinear_flag(true);
+                s.menu.note = Some("Nonlinear AFW saved — restart from the launcher to apply.".to_owned());
+            } else {
+                set_launcher_nonlinear_flag(false);
+                vr::set_stereo_mode(idx as u32);
+            }
+        }
         VrRow::OfxrMode => {
             vr::set_ofxr_mode(idx as u32);
             // When DLSS-FG is enabled in VR settings (modes 0..=2), also enable DLSS
