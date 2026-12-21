@@ -24,7 +24,7 @@ function Copy-NonlinearRuntime([string]$Package, [string]$Destination) {
         }
         if (!$Destination) { return }
         foreach ($entry in $archive.Entries) {
-            if ($entry.FullName -notmatch '^nonlinear/(larp\.exe|bindings\.ini|D3D12/(D3D12Core|d3d12SDKLayers)\.dll|(gs-cache|lights|shader-replace|shader-replace/nvidia-od)/[a-z0-9_.-]+\.(hlsl|hlsli|dxil|key|cbvs|srvs|tsrvs|tuavs|views|interface|md))$') { continue }
+            if ($entry.FullName -ne "bindings.ini" -and $entry.FullName -notmatch '^nonlinear/(larp\.exe|dxc\.exe|dxcompiler\.dll|dxil\.dll|bindings\.ini|D3D12/(D3D12Core|d3d12SDKLayers)\.dll|(gs-cache|lights|shader-replace|shader-replace/nvidia-od)/[a-z0-9_.-]+\.(hlsl|hlsli|dxil|key|cbvs|srvs|tsrvs|tuavs|views|interface|md))$') { continue }
             $path = Join-Path $Destination $entry.FullName
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
@@ -65,6 +65,7 @@ Copy-Item (Join-Path $repo "vr-package\Launch-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Install-Over-LarpCity.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Uninstall-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "VR-README.md") $stage -Force
+Copy-Item (Join-Path $PSScriptRoot "RELEASE-NOTES.md") $stage -Force
 
 Copy-Item (Join-Path $repo "vr-package\Install-PureDark-AFW.cmd") $stage -Force
 Copy-Item (Join-Path $repo "LICENSE") $stage -Force

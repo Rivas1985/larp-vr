@@ -1614,21 +1614,25 @@ impl FrameModes {
     }
 }
 
-/// Clamps an OpenXR eye FOV tightly to the rendered game frustum (`tw`, `th`, plus a 0.5°
-/// margin for micro head roll) intersected with the headset's real FOV so ~100% of swapchain
-/// pixels map 1:1 onto the sharp game image on a single opaque OpenXR projection layer.
-fn tighten_fov(eye: openxr::XrFovf, tw: f32, th: f32) -> openxr::XrFovf {
-    let margin = 0.5_f32.to_radians();
-    let max_h = (tw.atan() + margin).min(1.45);
-    let max_v = (th.atan() + margin).min(1.45);
-    let left = eye.angleLeft.max(-max_h);
-    let right = eye.angleRight.min(max_h);
-    let up = eye.angleUp.min(max_v);
-    let down = eye.angleDown.max(-max_v);
-    if left < right - 0.1 && down < up - 0.1 {
-        openxr::XrFovf { angleLeft: left, angleRight: right, angleUp: up, angleDown: down }
-    } else {
-        eye
+// Keep each eye's optical center in the same asymmetric frustum passed to
+// xrEndFrame. The game camera bounds (tw, th) only control source sampling.
+fn native_eye_tangents(fov: openxr::XrFovf) -> [f32; 4] {
+    [-fov.angleLeft.tan(), fov.angleRight.tan(), fov.angleUp.tan(), -fov.angleDown.tan()]
+}
+
+#[test]
+fn native_eye_centers_preserve_asymmetric_headset_views() {
+    let eye = |left: f32, right: f32| openxr::XrFovf {
+        angleLeft: -left.atan(), angleRight: right.atan(),
+        angleUp: 1.2_f32.atan(), angleDown: -0.9_f32.atan(),
+    };
+    for (view, center) in [
+        (eye(1.3, 0.8), 1.3 / 2.1), (eye(0.8, 1.3), 0.8 / 2.1),
+        (eye(0.05, 0.95), 0.05), (eye(-0.1, 1.1), -0.1),
+    ] {
+        let [left, right, top, bottom] = native_eye_tangents(view);
+        assert!((left / (left + right) - center).abs() < 1e-6);
+        assert!((top - 1.2).abs() < 1e-6 && (bottom - 0.9).abs() < 1e-6);
     }
 }
 
@@ -3028,7 +3032,17 @@ fn submit_frame_inner(
 // Dedicated OpenXR + Stereo compute worker thread
 // ---------------------------------------------------------------------------
 
+fn release_vr_input() {
+    *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = VrControllerState::default();
+    set_kerosene_menu_open(false);
+}
+
 fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: u32) {
+    struct ReleaseOnExit;
+    impl Drop for ReleaseOnExit {
+        fn drop(&mut self) { release_vr_input(); }
+    }
+    let _release = ReleaseOnExit;
     vr_log("vr: starting dedicated OpenXR worker thread");
     tracing::info!("vr: starting dedicated OpenXR worker thread");
     // Advisory check adapted from VODKA v0.9.0-rc.2 (#4897, #3906): RTSS overlay hooks
@@ -3210,6 +3224,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut aim_shift_cur: f32 = 0.0;
     let mut aim_shift_ms: u64 = 0;
     let mut warp_cache_hits: u64 = 0;
+    let mut last_actions = None;
     let mut kerosene = kerosene_overlay::KeroseneOverlayState::default();
 
     loop {
@@ -3279,12 +3294,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 f
             }
             Ok(None) => {
+                // No renderable XR frame. Do not leave a held trigger or stick latched.
+                release_vr_input();
+                last_actions = None;
                 if prep_started { post.interrupt(); discarded += 1; }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
                 if prep_started { post.interrupt(); discarded += 1; }
+                release_vr_input();
+                last_actions = None;
                 vr_log(&format!("vr: OpenXR begin_frame failed: {e}"));
                 tracing::warn!(error = %e, "vr: OpenXR begin_frame failed");
                 std::thread::sleep(Duration::from_millis(50));
@@ -3299,6 +3319,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let work = (pacing_trace()!=0).then(std::time::Instant::now);
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
+        if last_actions != Some(cs.active) {
+            vr_log(&format!("vr: controller activity={} XR state={} frame={}",
+                cs.active, xr.session_state, FRAMES_SUBMITTED.load(Ordering::Relaxed)));
+            last_actions = Some(cs.active);
+        }
         *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
         if pose_export::enabled() {
             let hands = xr.locate_hands(frame.predicted_display_time);
@@ -4274,7 +4299,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let mut atw_render_q = head_q;
-        let mut submit_fovs = [frame.views[0].fov, frame.views[1].fov];
+        let submit_fovs = [frame.views[0].fov, frame.views[1].fov];
         let mut midpoint_q = None;
         let mut submitted_pair = None;
         if let Some((color, color_r, ui_tex, format, src_w, src_h, depth_snap, live_fov_rad, copy_val, pose_ms_l, pose_ms_r, stamped_l, stamped_r, dt_game_ms, asw_l, asw_r, asw_stale)) = src_snap {
@@ -4405,22 +4430,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let fscale = fov_scale();
             let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
 
-            if head_on && !overlay_open && modes.display == 0 {
-                submit_fovs = [
-                    tighten_fov(frame.views[0].fov, tw, th),
-                    tighten_fov(frame.views[1].fov, tw, th),
-                ];
-            }
-            let fl = submit_fovs[0];
-            let fr = submit_fovs[1];
-            let out_l = (-fl.angleLeft).tan().abs().max(0.1);
-            let in_l = fl.angleRight.tan().abs().max(0.1);
-            let top_l = fl.angleUp.tan().abs().max(0.1);
-            let bot_l = (-fl.angleDown).tan().abs().max(0.1);
-            let in_r = (-fr.angleLeft).tan().abs().max(0.1);
-            let out_r = fr.angleRight.tan().abs().max(0.1);
-            let top_r = fr.angleUp.tan().abs().max(0.1);
-            let bot_r = (-fr.angleDown).tan().abs().max(0.1);
+            let [out_l, in_l, top_l, bot_l] = native_eye_tangents(submit_fovs[0]);
+            let [in_r, out_r, top_r, bot_r] = native_eye_tangents(submit_fovs[1]);
 
             let dx = frame.views[1].pose.position.x - frame.views[0].pose.position.x;
             let dy = frame.views[1].pose.position.y - frame.views[0].pose.position.y;

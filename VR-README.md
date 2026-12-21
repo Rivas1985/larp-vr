@@ -12,9 +12,9 @@ Select **Auto (OpenXR headset)** under **VR Output Resolution**, or **Auto (Open
 
 The fixed sizes, flat mode and upscaler setting are independent. An explicit `LARP_RESOLUTION` takes precedence for the current launch.
 
-## Update from v0.9.7
+## Updating to v0.9.30
 
-Close LARP. Move the old **shader-replace** folder outside the installation. Extract **larp-vr-v0.9.8-update-from-v0.9.7-win64.zip** over your v0.9.7 folder and keep the existing D3D12, dlss and fsr folders. Use the standalone archive for older versions.
+Close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full standalone ZIP over your installation. Keep your existing shader cache and PureDark plugin. See [release notes](https://github.com/egaliTechnology/larp-vr/releases/tag/v0.9.30) for the new mode names.
 
 Lucia tracking has been tested with simulated alternate skeletons. In-game confirmation is pending. Hybrid can still show judder in some interiors.
 

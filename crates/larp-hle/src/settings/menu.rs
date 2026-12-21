@@ -34,7 +34,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub(crate) const PAD_BACK: u32 = 0x400;
 pub(crate) const BACK_PADS: usize = 5;
 pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
-const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+pub(crate) const VR_BACK: u32 = SCRIPT_BACK << 1;
+const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | VR_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BackPads {
@@ -2429,6 +2430,19 @@ mod tests {
             assert!(!poll(&mut s, 0, false, &[]));
             assert!(!poll(&mut s, BACK, true, &[0x1b]));
         }
+    }
+
+    #[test]
+    fn vr_back_closes_and_releases_other_input_before_timeout() {
+        let mut s = open_menu();
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, VR_BACK, false, &[]));
+        assert!(!s.menu.open);
+        assert!(!poll(&mut s, VR_BACK | UP, false, &[]));
+        assert_eq!(s.menu.swallow.as_ref().unwrap().sources, VR_BACK);
+        assert!(!poll(&mut s, UP, false, &[]));
+        assert!(s.menu.swallow.is_none());
+        assert!(!poll(&mut s, VR_BACK, false, &[]));
     }
 
     #[test]

@@ -368,7 +368,7 @@ export component MainWindow inherits Window {
                                 spacing: 6px;
                                 ActionButton {
                                     width: 108px;
-                                    label: root.has-puredark ? "AFW âœ“" : "Install AFW";
+                                    label: root.has-puredark ? "AFW ✓" : "Install AFW";
                                     fill: root.has-puredark ? Theme.green-fill : Theme.panel-alt;
                                     border: root.has-puredark ? Theme.green-border : Theme.stroke;
                                     label-color: root.has-puredark ? Theme.green : Theme.text;
@@ -379,7 +379,7 @@ export component MainWindow inherits Window {
                                     width: root.kerosene-update-available ? 124px : 104px;
                                     label: !root.has-kerosene ? "Kerosene"
                                         : root.kerosene-update-available ? "Update Kerosene"
-                                        : "Kerosene âœ“";
+                                        : "Kerosene ✓";
                                     fill: root.kerosene-update-available ? Theme.amber
                                         : root.has-kerosene ? Theme.green-fill : Theme.panel-alt;
                                     hover-fill: root.kerosene-update-available ? Theme.amber-hover : Theme.hover;
