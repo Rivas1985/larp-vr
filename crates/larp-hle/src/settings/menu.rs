@@ -153,6 +153,9 @@ enum VrRow {
     ConsoleProfile,
     Resolution,
     StereoMode,
+    NonlinearOuter,
+    NonlinearGrid,
+    NonlinearGaze,
     OfxrMode,
     AdaptiveLod,
     PacingTrace,
@@ -196,6 +199,9 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::FirstPerson,
     VrRow::DisplayMode,
     VrRow::StereoMode,
+    VrRow::NonlinearOuter,
+    VrRow::NonlinearGrid,
+    VrRow::NonlinearGaze,
     VrRow::OfxrMode,
     VrRow::FgHalfLock,
     VrRow::Fov,
@@ -266,6 +272,7 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .copied()
         .filter(|row| match row {
             VrRow::OfxrMode => !aer,
+            VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
             VrRow::FgHalfLock => fg_on,
             VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw || hybrid,
             VrRow::HybridReflect => pd_afw || hybrid,
@@ -341,6 +348,19 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Kestrel Hybrid".into(),
             "Kestrel Hybrid + DLSS FG".into(),
             "Nonlinear AFW + DLSS FG (Restart)".into(),
+        ],
+        VrRow::NonlinearOuter => vec![
+            "Mild (3/4 Outer)".into(),
+            "Strong (1/2 Outer)".into(),
+            "Extreme (1/4, Exp.)".into(),
+        ],
+        VrRow::NonlinearGrid => vec![
+            "Columns (X Only)".into(),
+            "2D Grid (9-Tile)".into(),
+        ],
+        VrRow::NonlinearGaze => vec![
+            "Off (Centered)".into(),
+            "On (Eye-Tracked)".into(),
         ],
         VrRow::OfxrMode => vec![
             "Auto (DLSS-FG)".into(),
@@ -472,6 +492,9 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
             }
         }
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
+        VrRow::NonlinearOuter => launcher_env_i32("nonlinear_outer", 0).clamp(0, 2) as usize,
+        VrRow::NonlinearGrid => launcher_env_i32("nonlinear_grid", 0).clamp(0, 1) as usize,
+        VrRow::NonlinearGaze => usize::from(launcher_env_i32("nonlinear_gaze", 0) != 0),
         VrRow::AdaptiveLod => vr::adaptive_lod() as usize,
         VrRow::PacingTrace => vr::pacing_trace() as usize,
         VrRow::HudFollow => vr::hud_follow() as usize,
@@ -521,39 +544,48 @@ fn launcher_env_ini_path() -> std::path::PathBuf {
     base.join("larp").join("launcher_env.ini")
 }
 
-fn launcher_nonlinear_flag() -> bool {
+fn launcher_env_i32(key: &str, default: i32) -> i32 {
     let Ok(text) = std::fs::read_to_string(launcher_env_ini_path()) else {
-        return false;
+        return default;
     };
-    text.lines().any(|line| {
-        let Some((k, v)) = line.split_once('=') else { return false };
-        k.trim().eq_ignore_ascii_case("nonlinear_renderer") && v.trim() == "1"
-    })
+    text.lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(key).then(|| v.trim().parse::<i32>().ok())?
+        })
+        .unwrap_or(default)
 }
 
-fn set_launcher_nonlinear_flag(on: bool) {
+fn set_launcher_env_val(key: &str, val: &str) {
     let path = launcher_env_ini_path();
-    let val = if on { "1" } else { "0" };
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     let mut found = false;
     for line in existing.lines() {
         if let Some((k, _)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case("nonlinear_renderer")
+            && k.trim().eq_ignore_ascii_case(key)
         {
-            lines.push(format!("nonlinear_renderer = {val}"));
+            lines.push(format!("{key} = {val}"));
             found = true;
         } else {
             lines.push(line.to_string());
         }
     }
     if !found {
-        lines.push(format!("nonlinear_renderer = {val}"));
+        lines.push(format!("{key} = {val}"));
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+}
+
+fn launcher_nonlinear_flag() -> bool {
+    launcher_env_i32("nonlinear_renderer", 0) == 1
+}
+
+fn set_launcher_nonlinear_flag(on: bool) {
+    set_launcher_env_val("nonlinear_renderer", if on { "1" } else { "0" });
 }
 
 fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
@@ -597,6 +629,21 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 set_launcher_nonlinear_flag(false);
                 vr::set_stereo_mode(idx as u32);
             }
+        }
+        VrRow::NonlinearOuter => {
+            let v = idx.min(2).to_string();
+            set_launcher_env_val("nonlinear_outer", &v);
+            s.menu.note = Some("Nonlinear outer density saved — restart from the launcher to apply.".to_owned());
+        }
+        VrRow::NonlinearGrid => {
+            let v = idx.min(1).to_string();
+            set_launcher_env_val("nonlinear_grid", &v);
+            s.menu.note = Some("Nonlinear grid layout saved — restart from the launcher to apply.".to_owned());
+        }
+        VrRow::NonlinearGaze => {
+            let v = usize::from(idx != 0).to_string();
+            set_launcher_env_val("nonlinear_gaze", &v);
+            s.menu.note = Some("Nonlinear gaze tracking saved — restart from the launcher to apply.".to_owned());
         }
         VrRow::OfxrMode => {
             vr::set_ofxr_mode(idx as u32);
@@ -731,6 +778,9 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "Kestrel Hybrid projects the newest eye over the previous opposite eye using depth. DLSS FG adds intermediate pairs to Hybrid or PureDark AFW."),
+        VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
+        VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
+        VrRow::NonlinearGaze => ("Nonlinear Gaze Tracking", "Restart from launcher. Shifts the high-res fovea band toward OpenXR eye gaze (up to +/-1/8 screen)."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono. With a DLSS-FG choice, Depth 3D and Mono generate 2x at FPS Lock 1/2 and 3x at 1/3."),
         VrRow::AdaptiveLod => ("Adaptive LOD", "Adjust grass and small objects to sustain the real frame rate. Uses the headset refresh and FPS divider. Manual graphics overrides win."),
         VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing gaps and VR CPU work every five seconds."),
