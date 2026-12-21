@@ -1032,7 +1032,9 @@ fn picture_page(key: &str) -> usize {
     match key {
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
+        | "aim_vignette" | "dark_edges" | "lens_flare" | "screen_overlay" | "heat_haze"
+        | "nofilter_vignette" | "nofilter_color" | "nofilter_grain" | "nofilter_lens"
+        | "weather_fix" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
@@ -2231,7 +2233,9 @@ mod tests {
         ]));
         for key in [
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
+            "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "heat_haze",
+            "nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens",
+            "weather_fix", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
             "panel_scale", "perf_alerts",
         ] {
@@ -3110,6 +3114,61 @@ mod tests {
     }
 
     #[test]
+    fn hdr_fx_controls_persist_and_only_live_groups_change_this_run() {
+        use crate::settings::{
+            NOFILTER_HOOK_OTHER_CODE, NOFILTER_HOOK_PLACED, nofilter_mask, options_for_mode, ours_status,
+            set_nofilter_hook,
+        };
+        use larp_game::settings::NOFILTER_ALL;
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-visuals-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\n; keep\nrain_fix = off\n[other]\ncustom = keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = options_for_mode(&s.path, &s.file, true);
+        let index = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let startup = ["vignette", "depth_of_field", "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "weather_fix"];
+        for key in startup {
+            let i = index(&s, key);
+            assert!(!hidden_in_vr(key) && on_page(&s, HDR_FX_PAGE).contains(&i));
+            assert!(matches!(s.opts[i].when(true), When::Start(_)));
+            let choice = Some(usize::from(key == "weather_fix"));
+            change(&mut s, i, choice);
+            assert_eq!(s.opts[i].running, None);
+            assert_eq!(s.opts[i].wanted, choice);
+        }
+        let groups = ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"];
+        let first = index(&s, groups[0]);
+        set_nofilter_hook(NOFILTER_HOOK_OTHER_CODE);
+        assert!(matches!(s.opts[first].when(true), When::Start(_)));
+        assert!(ours_status(s.opts[first].def).contains("VISE"));
+        set_nofilter_hook(NOFILTER_HOOK_PLACED);
+        for key in groups {
+            let i = index(&s, key);
+            assert!(!hidden_in_vr(key) && on_page(&s, HDR_FX_PAGE).contains(&i));
+            assert_eq!(s.opts[i].when(false), When::Now);
+            change(&mut s, i, Some(1));
+            assert_eq!(s.opts[i].running, Some(1));
+        }
+        assert_eq!(nofilter_mask(), NOFILTER_ALL);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep") && saved.contains("rain_fix = off") && saved.contains("custom = keep"));
+        let reread = options_for_mode(&s.path, &file::File::parse(&saved), true);
+        for key in startup.into_iter().chain(groups) {
+            let i = index(&s, key);
+            assert_eq!(reread[i].running, s.opts[i].wanted, "{key}");
+        }
+        for (i, key) in groups.into_iter().enumerate() {
+            let idx = index(&s, key);
+            change(&mut s, idx, None);
+            assert_eq!(nofilter_mask(), NOFILTER_ALL & !((1 << (i + 1)) - 1));
+        }
+        set_nofilter_hook(crate::settings::NOFILTER_HOOK_NONE);
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
     fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
         let mut s = open_menu();
         s.path = std::env::temp_dir().join(format!("larp-rain-menu-{}.ini", std::process::id()));
@@ -3177,7 +3236,7 @@ mod tests {
     /// panel's rows for it, and each label fits before the value's column.
     #[test]
     fn the_screen_effects_help_fits_the_panel() {
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "lens_flare", "screen_overlay", "heat_haze"] {
             let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
             let about = wrap(def.about, (COLUMNS - 2) as usize);
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");

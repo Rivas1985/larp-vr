@@ -227,6 +227,21 @@ Set `LARP_VR_POSE_EXPORT=1` to publish the headset and controller poses every he
 
 **Quest button prompts:** set `LARP_PROMPTS=quest` (or **Prompts → Meta Quest** in the launcher's controls, `Prompts = quest` in `bindings.ini`) to draw Touch controller buttons in the game's on-screen prompts in place of the Xbox pictures: the grips read **LG** / **RG**, and the direction pad shows arrows round a **T** (right thumbrest + left stick). A/B/X/Y, triggers, sticks and Menu keep the game's pictures. Keyboard and PlayStation prompts still switch in automatically as in `auto`.
 
+## Visual effects in F10
+
+Open **F10 → HDR & FX** to change the picture for this title. Existing settings keep their values. Use **Default** to restore each control independently.
+
+| Controls | To match the removal or fix in FUNK | When it takes effect |
+| --- | --- | --- |
+| Vignette, Depth of field, Lens flare, Dark screen edges, Screen overlay, Aim and speed vignette | Off | Next game start |
+| Weather Fix override (F10) | On | Next game start |
+| Rain Fix override (F10) | On | Live |
+| No filter — vignette, colour filter, film grain, lens effects | On | Live |
+
+Weather and rain follow the launcher on **Default**. No filter neutralizes individual timecycle groups. Its vignette affects the scene gradients separately from the final Vignette pass and the VR comfort vignette. Lens effects targets distortion and chromatic aberration. Lens flare uses the photo mode modifier. Screen overlay targets the scene composite and leaves the HUD controls alone. VR already bypasses depth of field. Restore Dark screen edges if square artifacts appear.
+
+The title hooks target build **1.0.2.1**. F10 reports when another mod such as VISE owns the timecycle update. In that case the No filter choices are saved and can take effect on a compatible launch. The updated shader translator may rebuild cached shaders on first launch.
+
 ## Troubleshooting & Logs
 - **VR debug log:** `%LOCALAPPDATA%\larp\vr.log`
 - **Saved VR settings:** `%LOCALAPPDATA%\larp\vr_settings.ini`
