@@ -4213,6 +4213,8 @@ mod neural_rendering {
 ///   Pass 0's cache at the identical timestamp (`dt = 0`).
 mod stereo_mvec {
     mod cabin;
+    #[cfg(test)]
+    mod recovery_gpu;
     use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -4233,7 +4235,7 @@ cbuffer PC : register(b0) {
     uint depth_inverted;
     uint alternating;
     uint history_valid;
-    uint _pad2;
+    float recovery_limit; // reversed Z, zero disables local recovery
     float2 history_offset;
 };
 
@@ -4252,6 +4254,26 @@ float2 project_uv(float4 c, float2 fallback_uv, out float out_d) {
     float2 ndc = c.xy * inv_w;
     out_d = c.z * inv_w;
     return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+// An object travelling with the camera can fail the static-world Z
+// prediction even where both measured intervals follow the same surface.
+// Require local support in BOTH renders before accepting that history.
+// Keep the original depth test for every successful world reprojection.
+bool local_support(int2 p, float z, float2 flow, float4 old, float2 size, float2 scale) {
+    bool ok = false;
+    if (all(p >= 0) && all(p < int2(size))) {
+        float d = src_depth.Load(int3(p, 0));
+        float2 mv = src_aux.Load(int3(p, 0)).xy * scale;
+        float2 at = float2(p) + 0.5 + mv + history_offset;
+        if (abs(d-z) <= 0.04 * z && all(abs(mv-flow) <= 1.5)
+            && all(at >= 0) && all(at < size)) {
+            float4 prior = prev_flow.Load(int3(int2(at), 0));
+            ok = prior.w > 0.5 && abs(prior.z-old.z) <= 0.04 * old.z
+                && abs(prior.z-d) <= 0.04 * d && all(abs(prior.xy-old.xy) <= 1.5);
+        }
+    }
+    return ok;
 }
 
 [RootSignature(RS)]
@@ -4310,7 +4332,22 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
                     }
                 }
             }
-            if (old.w > 0.5 && abs(old.z - d_wrong) <= tolerance) {
+            bool matched = old.w > 0.5 && abs(old.z - d_wrong) <= tolerance;
+            // A failed 2x2 search leaves the actual nearest sample in old.
+            // Never replace a missing vector or bridge two different depths.
+            [branch] if (!matched && d > 0 && d < recovery_limit && old.w > 0.5
+                    && abs(old.z-d) <= 0.04 * d) {
+                float2 end = prev - history_offset + old.xy;
+                if (all(end >= 0) && all(end < ren_sz)) {
+                    int2 q = int2(p);
+                    bool h = local_support(q+int2(-1,0),d,mv_game_px,old,ren_sz,mv_scale)
+                          || local_support(q+int2( 1,0),d,mv_game_px,old,ren_sz,mv_scale);
+                    bool v = local_support(q+int2(0,-1),d,mv_game_px,old,ren_sz,mv_scale)
+                          || local_support(q+int2(0, 1),d,mv_game_px,old,ren_sz,mv_scale);
+                    matched = h && v;
+                }
+            }
+            if (matched) {
                 float2 combined = mv_game_px + old.xy;
                 if (all(isfinite(combined)) && all(abs(combined) < ren_sz)) {
                     mv_fixed_px = combined;
@@ -4452,7 +4489,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         depth_inverted: u32,
         alternating: u32,
         history_valid: u32,
-        _pad2: u32,
+        recovery_limit: f32,
         history_offset: [f32; 2],
     }
 
@@ -4800,6 +4837,18 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
 
         let mv_scale_x = if scale[0] == 0.0 { 1.0 } else { scale[0] };
         let mv_scale_y = if scale[1] == 0.0 { 1.0 } else { scale[1] };
+        // The cabin estimator already handles near surfaces with its
+        // own cross-eye occlusion model. The live option extends only the
+        // local correspondence test, leaving that region unchanged.
+        let recovery_limit = if afw && depth_inverted && composed.is_some()
+            && crate::vr::aer_motion_recovery()
+            && matches!(crate::vr::stereo_mode(), 2 | 5 | 8) && !crate::vr::screen_view()
+            && !crate::vr::in_cutscene()
+        {
+            if cabin_ready { cabin::limit(&curr_view) } else { 1.0 }
+        } else {
+            0.0
+        };
         let pc = Constants {
             m_true,
             m_aux,
@@ -4810,7 +4859,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             depth_inverted: u32::from(depth_inverted),
             alternating: u32::from(afw),
             history_valid: u32::from(history_valid),
-            _pad2: 0,
+            recovery_limit,
             history_offset,
         };
 

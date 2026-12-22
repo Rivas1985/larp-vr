@@ -132,6 +132,7 @@ static OSR_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Legacy AFW settings (5/6) migrate to Auto. AER selects reconstruction independently.
 static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
+static AER_MOTION_RECOVERY: AtomicBool = AtomicBool::new(true);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Synced Sequential Stereo (Non-AER): `0` = Left eye (live sim tick), `1` = Right eye (frozen sim tick `dt = 0`).
 static SYNCED_PASS: AtomicU32 = AtomicU32::new(0);
@@ -1182,6 +1183,7 @@ pub fn save_settings() {
          alternate_resolution = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
+         aer_motion_recovery = {}\n\
          hfov = {}\n\
          vfov = {}\n\
          display_mode = {}\n\
@@ -1240,6 +1242,7 @@ pub fn save_settings() {
         framegen::alternate_resolution(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
+        u8::from(aer_motion_recovery()),
         hfov_clamp_deg(),
         vfov_clamp_deg(),
         display_mode(),
@@ -1329,6 +1332,7 @@ fn load_saved_settings() {
             }
             "ofxr_mode" => if let Ok(n) = val.parse::<u32>() { set_ofxr_mode(n); loaded += 1; },
             "swap_aer_eyes" => { set_aer_swap_eyes(b); loaded += 1; }
+            "aer_motion_recovery" => { set_aer_motion_recovery(b); loaded += 1; }
             "hfov" => { /* always kept on Auto (0) matching vertical FOV 1:1 */ }
             "vfov" => if let Ok(n) = val.parse::<u32>() { set_vfov_clamp_deg(n); loaded += 1; },
             "display_mode" => if let Ok(n) = val.parse::<u32>() { set_display_mode(n); loaded += 1; },
@@ -1848,6 +1852,12 @@ pub fn aer_swap_eyes() -> bool {
 }
 pub fn set_aer_swap_eyes(swap: bool) {
     AER_SWAP_EYES.store(swap, Ordering::Relaxed);
+}
+pub fn aer_motion_recovery() -> bool {
+    AER_MOTION_RECOVERY.load(Ordering::Relaxed)
+}
+pub fn set_aer_motion_recovery(on: bool) {
+    AER_MOTION_RECOVERY.store(on, Ordering::Relaxed);
 }
 pub fn set_stereo_converged(on: bool) {
     STEREO_MODE.store(u32::from(on), Ordering::Relaxed);
