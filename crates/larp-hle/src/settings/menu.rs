@@ -159,7 +159,7 @@ const VR_ALTERNATE_OUTPUTS: &[(&str, u32, bool)] = &[
 const ALTERNATE_AER_INDEX: usize = 8;
 const NONLINEAR_INDEX: usize = ALTERNATE_AER_INDEX + 1;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VrRow {
     FirstPerson,
     DisplayMode,
@@ -205,6 +205,7 @@ enum VrRow {
     AimEye,
     HandMarkers,
     DpadMod,
+    WeaponCalibration,
     WeaponForward,
     WeaponUp,
     WeaponRight,
@@ -212,6 +213,7 @@ enum VrRow {
     WeaponYaw,
     WeaponRoll,
     WeaponReset,
+    WeaponSave,
     Recenter,
     WorldScale,
     HudScale,
@@ -245,13 +247,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::AimEye,
     VrRow::HandMarkers,
     VrRow::DpadMod,
-    VrRow::WeaponForward,
-    VrRow::WeaponUp,
-    VrRow::WeaponRight,
-    VrRow::WeaponPitch,
-    VrRow::WeaponYaw,
-    VrRow::WeaponRoll,
-    VrRow::WeaponReset,
+    VrRow::WeaponCalibration,
     VrRow::Recenter,
     VrRow::AfwNear,
     VrRow::AfwNearVeh,
@@ -287,24 +283,62 @@ const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::PacingTrace,
 ];
 
-/// LarpCity VR weapon calibration rows: (field, step). Millimetres for the first three,
-/// degrees for the rest; the range is `vr::WEAPON_CALIB_LIMITS[field]`.
-fn weapon_field(r: VrRow) -> Option<(usize, i32)> {
+/// The Weapon Calibration submenu, opened from its row on the VR page.
+const WEAPON_ROWS: &[VrRow] = &[
+    VrRow::WeaponForward,
+    VrRow::WeaponUp,
+    VrRow::WeaponRight,
+    VrRow::WeaponPitch,
+    VrRow::WeaponYaw,
+    VrRow::WeaponRoll,
+    VrRow::WeaponReset,
+    VrRow::WeaponSave,
+];
+
+const NO_WEAPON: &str = "Hold a weapon in your right hand first.";
+
+/// The calibration field a submenu row edits: millimetres for the first three, then degrees,
+/// up to `vr::WEAPON_CALIB_LIMITS[field]` either way.
+fn weapon_field(r: VrRow) -> Option<usize> {
     Some(match r {
-        VrRow::WeaponForward => (0, 2),
-        VrRow::WeaponUp => (1, 2),
-        VrRow::WeaponRight => (2, 2),
-        VrRow::WeaponPitch => (3, 1),
-        VrRow::WeaponYaw => (4, 1),
-        VrRow::WeaponRoll => (5, 2),
+        VrRow::WeaponForward => 0,
+        VrRow::WeaponUp => 1,
+        VrRow::WeaponRight => 2,
+        VrRow::WeaponPitch => 3,
+        VrRow::WeaponYaw => 4,
+        VrRow::WeaponRoll => 5,
         _ => return None,
     })
 }
 
-fn weapon_choices(field: usize, step: i32) -> Vec<String> {
+fn weapon_choices(field: usize) -> Vec<String> {
     let lim = larp_gpu::vr::WEAPON_CALIB_LIMITS[field];
     let unit = if field < 3 { "mm" } else { "deg" };
-    (-lim / step..=lim / step).map(|i| format!("{:+} {unit}", i * step)).collect()
+    (-lim..=lim).map(|v| if v == 0 { format!("0 {unit}") } else { format!("{v:+} {unit}") }).collect()
+}
+
+/// The rows of a VR page as the menu shows them now, the open submenu's in their place.
+fn vr_rows_shown(s: &State, page: usize) -> Vec<VrRow> {
+    if page == VR_PAGE && s.menu.weapon_menu.is_some() { WEAPON_ROWS.to_vec() } else { vr_rows_for(page) }
+}
+
+fn open_weapon_menu(s: &mut State) {
+    s.menu.weapon_menu = Some((s.menu.cursor[VR_PAGE], s.menu.top[VR_PAGE]));
+    s.menu.cursor[VR_PAGE] = 0;
+    s.menu.top[VR_PAGE] = 0;
+}
+
+/// Leaves the submenu, back on the VR page's row that opened it. A value still being
+/// chosen returns to what it was.
+fn leave_weapon_menu(s: &mut State) {
+    if let Some((id, calib)) = s.menu.weapon_edit.take() {
+        larp_gpu::vr::set_weapon_calib(id, calib);
+    }
+    if let Some((cursor, top)) = s.menu.weapon_menu.take() {
+        overlay::hide_in_view();
+        s.menu.cursor[VR_PAGE] = cursor;
+        s.menu.top[VR_PAGE] = top;
+    }
 }
 
 fn fg_option_selected() -> bool {
@@ -556,10 +590,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::HandMarkers => vec!["Off".into(), "On".into()],
         VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
+        VrRow::WeaponCalibration => vec!["Open >".into()],
         VrRow::WeaponReset => vec!["Reset This Weapon".into()],
+        VrRow::WeaponSave => vec![if larp_gpu::vr::weapon_calib_unsaved() { "Save (unsaved changes)" } else { "Saved" }.into()],
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
-            let (field, step) = weapon_field(r).unwrap();
-            weapon_choices(field, step)
+            weapon_field(r).map(weapon_choices).unwrap_or_default()
         }
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) }).collect(),
@@ -646,11 +681,11 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
         VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
         VrRow::Recenter => 0,
-        VrRow::WeaponReset => 0,
+        VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
-            let (field, step) = weapon_field(r).unwrap();
-            let lim = vr::WEAPON_CALIB_LIMITS[field];
-            ((vr::current_calib_field(field) + lim) / step).max(0) as usize
+            weapon_field(r).map_or(0, |f| {
+                (i32::from(vr::weapon_calib(vr::current_weapon())[f]) + vr::WEAPON_CALIB_LIMITS[f]) as usize
+            })
         }
         VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
         VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
@@ -922,18 +957,27 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HandMarkers => vr::set_hand_markers(idx != 0),
         VrRow::DpadMod => vr::set_dpad_mod_mode(idx as u32),
         VrRow::Recenter => vr::recenter(),
+        VrRow::WeaponCalibration => open_weapon_menu(s),
         VrRow::WeaponReset => {
-            s.menu.note = Some(if vr::reset_current_calib() {
-                "This weapon's calibration was reset."
-            } else {
-                "Hold a weapon in your right hand first."
-            }.to_owned());
+            let id = vr::current_weapon();
+            vr::set_weapon_calib(id, [0; vr::WEAPON_CALIB_FIELDS]);
+            s.menu.note = Some(if id == 0 { NO_WEAPON } else { "Weapon reset. Use Save to keep it." }.to_owned());
+        }
+        VrRow::WeaponSave => {
+            s.menu.note = Some(match vr::save_weapon_calib() {
+                Ok((n, 0)) => format!("Saved {n} weapons to weapon_calibration.ini, beside larp.exe."),
+                Ok((n, lost)) => format!("Saved {n} weapons. {lost} not identified: kept until you quit."),
+                Err(e) => format!("Could not save weapon_calibration.ini ({e})."),
+            });
         }
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
-            let (field, step) = weapon_field(r).unwrap();
-            let lim = vr::WEAPON_CALIB_LIMITS[field];
-            if !vr::set_current_calib_field(field, idx as i32 * step - lim) {
-                s.menu.note = Some("Hold a weapon in your right hand first.".to_owned());
+            // The weapon this edit began on, even if another is drawn meanwhile.
+            let id = s.menu.weapon_edit.map_or_else(vr::current_weapon, |(id, _)| id);
+            if let Some(f) = weapon_field(r) {
+                let mut calib = vr::weapon_calib(id);
+                let lim = vr::WEAPON_CALIB_LIMITS[f];
+                calib[f] = (idx as i32 - lim).clamp(-lim, lim) as i16;
+                vr::set_weapon_calib(id, calib);
             }
         }
         VrRow::WorldScale => vr::set_world_scale(VR_SCALE_STEPS[idx.min(VR_SCALE_STEPS.len() - 1)]),
@@ -952,7 +996,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             crate::modesty::set_enabled(on);
         }
     }
-    if !matches!(r, VrRow::Recenter | VrRow::WeaponReset) && weapon_field(r).is_none() {
+    if !matches!(r, VrRow::Recenter | VrRow::WeaponCalibration) && !WEAPON_ROWS.contains(&r) {
         vr::save_settings();
     }
 }
@@ -986,13 +1030,15 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
         VrRow::HybridReflect => ("Mirror & reflection fix", "PureDark AFW and Kestrel Hybrid. Keeps mirrors, windshields, reflections, and highlights from jumping sideways in the reconstructed eye by matching them to that eye's own last view. Debug tints fixed pixels magenta and unmatched pixels cyan."),
         VrRow::HybridDebug => ("Kestrel debug view", "Diagnosis of halos in Kestrel Hybrid. No reconstruction: both eyes show the newest real view (flat, no 3D); a halo that stays comes from the upscaler or the game, not Kestrel. Color paths: red/blue = fringe/hole stretched from the side, magenta/cyan = fringe/hole from this eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass; untinted = direct projection."),
-        VrRow::WeaponForward => ("Weapon: Forward", "Calibrates the weapon in your right hand: moves it along the forearm (+ = away from the wrist). Hold the weapon while adjusting; it changes live and is saved for this weapon model only."),
-        VrRow::WeaponUp => ("Weapon: Up", "Moves the weapon in your right hand up or down relative to the hand (+ = toward the back of the hand). Saved for this weapon model only."),
-        VrRow::WeaponRight => ("Weapon: Right", "Moves the weapon in your right hand sideways (+ = to the right). Saved for this weapon model only."),
-        VrRow::WeaponPitch => ("Weapon: Pitch", "Tilts the muzzle of the weapon in your right hand (+ = up). Saved for this weapon model only."),
-        VrRow::WeaponYaw => ("Weapon: Yaw", "Turns the muzzle of the weapon in your right hand left or right (+ = right). Saved for this weapon model only."),
-        VrRow::WeaponRoll => ("Weapon: Roll", "Rolls the weapon in your right hand around the barrel (+ = clockwise seen from behind). Saved for this weapon model only."),
-        VrRow::WeaponReset => ("Weapon: Reset", "Clears the calibration of the weapon in your right hand, back to the default grip."),
+        VrRow::WeaponCalibration => ("Weapon Calibration", "Adjust how each weapon sits in your right hand. Hold the weapon, then open this menu. Every weapon model keeps its own values."),
+        VrRow::WeaponForward => ("Forward / Back", "Moves the weapon along your forearm (+ = away from the wrist). It moves live while you choose."),
+        VrRow::WeaponUp => ("Up / Down", "Moves the weapon up or down relative to your hand (+ = up)."),
+        VrRow::WeaponRight => ("Left / Right", "Moves the weapon sideways relative to your hand (+ = right)."),
+        VrRow::WeaponPitch => ("Pitch", "Tilts the muzzle (+ = up)."),
+        VrRow::WeaponYaw => ("Yaw", "Turns the muzzle left or right (+ = right)."),
+        VrRow::WeaponRoll => ("Roll", "Rolls the weapon around its barrel (+ = clockwise seen from behind)."),
+        VrRow::WeaponReset => ("Reset", "Returns the weapon in your hand to the default grip. Use Save to keep it that way."),
+        VrRow::WeaponSave => ("Save", "Writes weapon_calibration.ini beside larp.exe; it loads when the game starts. To share it, others copy the file into their own mod folder."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
         VrRow::FgBackend => ("Frame Generation", "Generates intermediate frames after stereo reconstruction."),
@@ -1139,8 +1185,12 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
-    /// LarpCity VR: the weapon calibration value before a live edit, restored on BACK.
-    weapon_orig: Option<usize>,
+    /// While Weapon Calibration is open: the VR page's cursor and top to return to.
+    weapon_menu: Option<(usize, usize)>,
+    /// The weapon in hand when the submenu was last drawn.
+    weapon_seen: u32,
+    /// The weapon being adjusted live and its calibration before, restored on BACK.
+    weapon_edit: Option<(u32, [i16; larp_gpu::vr::WEAPON_CALIB_FIELDS])>,
 }
 
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
@@ -1379,6 +1429,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if s.menu.weapon_menu.is_some() && s.menu.weapon_seen != larp_gpu::vr::current_weapon() {
+        show(s);
     } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
         // The `Limiter:` row follows the advisor's samples (twice a
         // second at most, only when its text changed).
@@ -1394,6 +1446,7 @@ fn close(s: &mut State) {
 fn close_with(s: &mut State, sources: u32) {
     fov::cancel(s);
     s.menu.slider = None;
+    leave_weapon_menu(s);
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
@@ -1659,34 +1712,33 @@ fn act_on_controls(s: &mut State, act: u32) {
 }
 
 fn act_on_vr(s: &mut State, page: usize, act: u32) {
-    let vr_rows = vr_rows_for(page);
+    let vr_rows = vr_rows_shown(s, page);
     let at = s.menu.cursor[page].min(vr_rows.len().saturating_sub(1));
     let row = vr_rows[at];
+    let submenu = page == VR_PAGE && s.menu.weapon_menu.is_some();
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = vr_choices(s, row).len().max(1);
-        let live = weapon_field(row).is_some();
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+        let step = if act & (UP | LEFT) != 0 {
+            Some((e + n - 1) % n)
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            Some((e + 1) % n)
+        } else {
+            None
+        };
+        if let Some(to) = step {
+            s.menu.edit = Some(to);
+            if submenu {
+                vr_apply(s, row, to);
+            }
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             vr_apply(s, row, e);
+            s.menu.weapon_edit = None;
         } else if act & BACK != 0 {
             s.menu.edit = None;
-            if live {
-                // Weapon calibration previews live; BACK restores the value it had.
-                if let Some(orig) = s.menu.weapon_orig.take() {
-                    vr_apply(s, row, orig);
-                }
-            }
-        }
-        if live {
-            if let Some(e) = s.menu.edit.filter(|_| act & (UP | LEFT | DOWN | RIGHT) != 0) {
-                vr_apply(s, row, e);
-            } else if act & CONFIRM != 0 {
-                s.menu.weapon_orig = None;
+            if let Some((id, calib)) = s.menu.weapon_edit.take() {
+                larp_gpu::vr::set_weapon_calib(id, calib);
             }
         }
         return;
@@ -1695,12 +1747,16 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
         s.menu.cursor[page] = (at + vr_rows.len() - 1) % vr_rows.len();
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % vr_rows.len();
+    } else if submenu && act & (LEFT | RIGHT) != 0 {
+        // Left and Right adjust a value here once it is opened; the shoulders change tab.
     } else if act & (LEFT | PREV_PAGE) != 0 {
+        leave_weapon_menu(s);
         s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        leave_weapon_menu(s);
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        if matches!(row, VrRow::WeaponReset) {
+        if matches!(row, VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave) {
             vr_apply(s, row, 0);
         } else if matches!(row, VrRow::Recenter) {
             larp_gpu::vr::recenter();
@@ -1709,14 +1765,26 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
             } else {
                 "VR view recentered."
             }.to_owned());
+        } else if weapon_field(row).is_some() {
+            let id = larp_gpu::vr::current_weapon();
+            if id == 0 {
+                s.menu.note = Some(NO_WEAPON.to_owned());
+            } else {
+                s.menu.weapon_edit = Some((id, larp_gpu::vr::weapon_calib(id)));
+                s.menu.edit = Some(vr_current_idx(s, row));
+            }
         } else {
-            let idx = vr_current_idx(s, row);
-            s.menu.weapon_orig = weapon_field(row).map(|_| idx);
-            s.menu.edit = Some(idx);
+            s.menu.edit = Some(vr_current_idx(s, row));
         }
     } else if act & BACK != 0 {
-        close(s);
-        return;
+        if !submenu {
+            close(s);
+            return;
+        }
+        leave_weapon_menu(s);
+        if larp_gpu::vr::weapon_calib_unsaved() {
+            s.menu.note = Some("Weapon changes are not saved yet: they last until you quit.".to_owned());
+        }
     }
     let page = s.menu.page;
     let at = s.menu.cursor[page];
@@ -2100,12 +2168,19 @@ fn vr_when(item: VrRow) -> (&'static str, Tone) {
 }
 
 fn show_vr(s: &State, page: usize) {
-    let vr_rows = vr_rows_for(page);
+    let vr_rows = vr_rows_shown(s, page);
+    let submenu = page == VR_PAGE && s.menu.weapon_menu.is_some();
     let at = s.menu.cursor[page].min(vr_rows.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
-    let subtitle = if page == VR_ADV_PAGE {
+    let subtitle = if submenu {
+        if larp_gpu::vr::current_weapon() == 0 {
+            "Weapon Calibration: no weapon in your right hand"
+        } else {
+            "Weapon Calibration: adjusting the weapon in your hand"
+        }
+    } else if page == VR_ADV_PAGE {
         "Advanced PCVR settings (auto-saved to vr_settings.ini)."
     } else {
         "Live PCVR settings (auto-saved to vr_settings.ini)."
@@ -2118,7 +2193,7 @@ fn show_vr(s: &State, page: usize) {
         ],
     ));
     rows.push(rule());
-    for slot in 0..VISIBLE {
+    for slot in 0..if submenu { WEAPON_ROWS.len() } else { VISIBLE } {
         let Some(&item) = vr_rows.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
@@ -2149,22 +2224,37 @@ fn show_vr(s: &State, page: usize) {
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let note = s.menu.note.as_deref().unwrap_or("Settings marked restart take effect the next time you launch the game.");
+    let note = s.menu.note.as_deref().unwrap_or(if submenu {
+        "Each weapon keeps its own values. Use Save to keep them for next time."
+    } else {
+        "Settings marked restart take effect the next time you launch the game."
+    });
     rows.push(row(Band::Plain, vec![span(1, note, Tone::Now)]));
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else if submenu {
+        "Up/Down move   A/Enter select   B/Esc back to VR menu   F10 hide"
     } else {
         "Up/Down move  Left/Right tab  A/Enter edit  B/Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    let panel = Panel { columns: COLUMNS, rows };
+    if submenu && larp_gpu::vr::active() {
+        // The middle panel would switch the headset to the flat menu screen and stop the
+        // hands, leaving no weapon to calibrate.
+        overlay::show_in_view(panel);
+        overlay::hide();
+    } else {
+        overlay::show(panel);
+    }
 }
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
     s.menu.limiter_seen = advisor::generation();
+    s.menu.weapon_seen = larp_gpu::vr::current_weapon();
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);

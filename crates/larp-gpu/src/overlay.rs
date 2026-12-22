@@ -155,6 +155,8 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// Over the live 3D view in the headset only ([`show_in_view`]).
+    View = 3,
 }
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
@@ -178,7 +180,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -220,6 +222,18 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Shows `panel` over the live 3D view in the headset, above its centre. Unlike [`show`] it
+/// is not a menu to the VR path (`menu_shown` stays false), so head and hands stay tracked:
+/// weapon calibration needs to see the weapon move while a value is chosen.
+pub fn show_in_view(panel: Panel) {
+    put(Place::View, panel);
+}
+
+/// Shows no panel over the live view from the next present on.
+pub fn hide_in_view() {
+    take_away(Place::View);
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
@@ -1049,7 +1063,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1166,7 +1180,7 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = [Place::Corner, Place::Top]
+        let buffers: Vec<ID3D12Resource> = [Place::Corner, Place::Top, Place::View]
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, true))
@@ -1201,6 +1215,12 @@ mod copy {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
+                }
+                Place::View => {
+                    // 45% of the view's width: readable, and the weapon below stays in sight.
+                    let (w, h) = size(panel, &Look::menu(1));
+                    let s = (0.45 * width as f32 / w as f32).min(0.6 * height as f32 / h as f32).max(0.5);
+                    (raster(panel, Look { scale: s, ..Look::menu(1) }), 0)
                 }
                 Place::Corner | Place::Top => {
                     let look = corner_look(panel, Output::new(place, width, height, format))?;
@@ -1267,7 +1287,7 @@ mod copy {
             match place {
                 Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
                 Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-                Place::Top => ((width - f.Width) / 2, inset),
+                Place::Top | Place::View => ((width - f.Width) / 2, inset),
             }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1306,6 +1326,7 @@ mod copy {
             }
             Place::Top => ((output.0.saturating_sub(panel.0)) / 2, (inset + pad_y).min(max_y)),
             Place::Middle => ((output.0.saturating_sub(panel.0)) / 2, (output.1.saturating_sub(panel.1)) / 2),
+            Place::View => (max_x / 2, ((output.1 as f32 * 0.14) as u32).min(max_y)),
         }
     }
 
