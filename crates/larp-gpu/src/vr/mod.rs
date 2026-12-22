@@ -509,14 +509,15 @@ pub fn dpad_mod_mode() -> u32 {
 }
 
 pub fn set_dpad_mod_mode(v: u32) {
-    VR_DPAD_MOD.store(v.min(2), Ordering::Relaxed);
+    VR_DPAD_MOD.store(v.min(3), Ordering::Relaxed);
 }
 
 pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> bool {
     match dpad_mod_mode() {
         0 => right_thumbrest,
         1 => a_touch && b_touch,
-        _ => right_thumbrest || (a_touch && b_touch),
+        2 => right_thumbrest || (a_touch && b_touch),
+        _ => false,
     }
 }
 
@@ -1022,6 +1023,13 @@ static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     right_stick_click: false,
     right_thumbrest: false,
     menu: false,
+    view: false,
+    left_bumper: false,
+    right_bumper: false,
+    dpad_up: false,
+    dpad_down: false,
+    dpad_left: false,
+    dpad_right: false,
     left_pos: XrVector3f { x: 0.0, y: 0.0, z: 0.0 },
     grips:[None;2],
     left_pos_valid: false,
