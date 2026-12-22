@@ -1,5 +1,5 @@
 //! Use the two raw AER fields while both are available on the producer.
-//! Only Hybrid receives the result. DLSS-SR still uses the original field.
+//! DLSS SR and Alternate Hybrid share one cabin-corrected field.
 use super::*;
 use crate::host::{HostList, transition, uav_barrier_for};
 use std::sync::Arc;
@@ -67,7 +67,7 @@ pub(super) fn record(
     let pipe = PIPELINE.get_or_init(|| {
         let result = Pipeline::new(device, pass);
         if result.is_none() {
-            crate::vr::log_msg("vr: Alternate Hybrid cabin shader unavailable, keeping regular SR motion");
+            crate::vr::log_msg("vr: AER cabin shader unavailable, keeping regular SR motion");
         }
         result
     }).as_ref()?;
@@ -119,7 +119,7 @@ pub(super) fn record(
     let n = COUNT.fetch_add(1, Relaxed);
     if n % 600 == 0 {
         crate::vr::log_msg(&format!(
-            "vr: Alternate Hybrid cabin guide recorded #{} ({}x{}, first person, scale={scale:.2})",
+            "vr: AER cabin motion recorded for SR #{} ({}x{}, first person, scale={scale:.2})",
             n + 1, pc.ren_w, pc.ren_h,
         ));
     }
