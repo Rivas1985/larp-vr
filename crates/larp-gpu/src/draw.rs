@@ -12667,10 +12667,6 @@ struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<String, u64>>>);
 static SPLIT_BY: [SplitCounts; crate::list::RECORDING_SHARDS] =
     [const { SplitCounts(std::sync::Mutex::new(None)) }; crate::list::RECORDING_SHARDS];
 
-/// Diagnostics: an indirect dispatch of a program with a group base,
-/// executed as made by its count's bound (`exempt`), or split (`split`,
-/// its pipeline).
-#[cfg(feature = "diagnostics")]
 /// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
 /// and instances the distant window culling dispatch wrote (#3340). Ported
 /// from VODKA v0.9.0 (#4360 by @BUZZARDGTA, the barrier's design by @Obuk0).
@@ -12695,6 +12691,10 @@ fn window_fence_enabled() -> bool {
     })
 }
 
+/// Diagnostics: an indirect dispatch of a program with a group base,
+/// executed as made by its count's bound (`exempt`), or split (`split`,
+/// its pipeline).
+#[cfg(feature = "diagnostics")]
 fn note_based(exempt: Option<crate::indirect::Bound>, split: Option<&crate::pipeline::host::HostPipeline>) {
     if let Some(b) = exempt {
         BASED[b as usize].fetch_add(1, Ordering::Relaxed);
