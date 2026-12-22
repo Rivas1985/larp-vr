@@ -1744,6 +1744,10 @@ const HYBRID:u32=6;
 const HYBRID_FG:u32=7;
 const ALTERNATE_AER: u32 = 8;
 pub fn alternate_selected() -> bool { stereo_mode() == ALTERNATE_AER }
+pub(crate) fn aer_cabin_view() -> bool {
+    matches!(stereo_mode(), 2 | AFW_FG_STEREO | ALTERNATE_AER)
+        && in_vehicle() && !third_person_active() && !in_cutscene() && !screen_view()
+}
 pub fn hybrid_selected()->bool { matches!(stereo_mode(),HYBRID|HYBRID_FG) }
 /// Both post-reconstruction modes share the per-eye generator and cadence.
 pub(crate) fn pd_fg_selected() -> bool {
@@ -2398,6 +2402,9 @@ pub(crate) struct DepthSnapshot {
 type CopyPool = Mutex<Vec<Arc<ID3D12Resource>>>;
 static VR_DEPTH_RING: CopyPool = Mutex::new(Vec::new());
 static VR_MOTION_RING: CopyPool = Mutex::new(Vec::new());
+// Raw AFW/OSR copies and writable SR guides can have different formats.
+// They coexist on the same frame and must not evict each other's slots.
+static VR_CABIN_RING: CopyPool = Mutex::new(Vec::new());
 
 pub(crate) fn afw_enabled() -> bool {
     stereo_aer() && !alternate_selected() && crate::dlssfg::generated_each() == 0
@@ -2507,7 +2514,11 @@ pub(crate) fn lease_vr_copy(
             stereo::motion_format(other).unwrap_or(other),
         other => other,
     };
-    let pool = if motion { &VR_MOTION_RING } else { &VR_DEPTH_RING };
+    let pool = match (motion, writable) {
+        (true, true) => &VR_CABIN_RING,
+        (true, false) => &VR_MOTION_RING,
+        (false, _) => &VR_DEPTH_RING,
+    };
     let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
     // Two six-frame queues plus in-flight work. Skip under pressure instead of
     // overwriting an input still being sampled on another command queue.

@@ -2123,8 +2123,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let alternate = !alternate_flat && crate::vr::active() && crate::vr::alternate_selected();
         let fallback_eye = if alternate { (planes[0].min(planes[1]).to_bits() & 1) as usize } else { 0 };
         let afw = alternate || crate::vr::active() && crate::vr::afw_enabled();
-        let mut same_eye_guide = None;
-        let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
+        let (eye, sr_vectors_hold, same_eye_guide) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv, composed)) = stereo_mvec::fix(
                     list,
@@ -2141,17 +2140,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     ctx.flags & FFX_MV_JITTERED != 0,
                     ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 ) {
-                    if alternate { same_eye_guide = composed; }
-                    let ptr = fixed_mv.as_raw();
-                    (cam_eye, ptr, Some(fixed_mv))
+                    (cam_eye, Some(fixed_mv), composed)
                 } else {
-                    (fallback_eye, vectors, None)
+                    (fallback_eye, None, None)
                 }
             } else {
-                (fallback_eye, vectors, None)
+                (fallback_eye, None, None)
             }
         } else {
-            (fallback_eye, vectors, None)
+            (fallback_eye, None, None)
         };
         if let Some(ref hold) = sr_vectors_hold {
             list.keep(hold);
@@ -2290,7 +2287,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // CheekyFoveated Peripheral DLAA: run a lightweight 1/2-scale per-eye DLAA pass on
             // the full frame so the peripheral region outside the fovea box is temporally
             // anti-aliased instead of raw jittered/noisy bilinear pixels.
-            let sr_vectors_res = sr_vectors_hold.as_ref().or(vectors_res.as_ref());
+            // The producer holds the cabin lease through GPU completion.
+            // Use one field for the centre and periphery, keeping the base
+            // stereo ring available to the independent FG path below.
+            let sr_vectors_res = sr_vectors_hold.as_ref()
+                .map(|base| stereo_mvec::sr_input(base, same_eye_guide.as_ref()))
+                .or(vectors_res.as_ref());
+            let sr_vectors = sr_vectors_res.map_or(vectors, Interface::as_raw);
             let mut periph_dlaa_out: Option<(ID3D12Resource, foveated::FoveatedRect)> = None;
             if let (Some(r), Some(cres), Some(dres), Some(mvres), Some(ores)) =
                 (fov_rect, color_res.as_ref(), depth_res.as_ref(), sr_vectors_res, dlss_out_res)
@@ -2481,7 +2484,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
                 crop_only,
                 alternate_flat,
-                same_eye_guide,
+                same_eye_guide.filter(|_| alternate),
             );
         }
     });
@@ -4662,6 +4665,13 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
             && (camera_near.to_bits() ^ render_near.to_bits()) & 0x7f == 0
     }
 
+    pub(super) fn sr_input<'a>(
+        base: &'a ID3D12Resource,
+        guide: Option<&'a crate::dlssfg::AlternateGuide>,
+    ) -> &'a ID3D12Resource {
+        guide.and_then(|g| g.cabin.as_deref()).unwrap_or(base)
+    }
+
     pub(super) fn fix(
         host_list: &crate::host::HostList,
         depth_res: &ID3D12Resource,
@@ -4778,8 +4788,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         let stamp = exportable.then_some((cam.near.to_bits() & 0x7f) as u8);
         let composed = if history_valid && exportable { prior.and_then(|p| p.4) } else { None };
         let cabin = afw && stamp.is_some() && depth_inverted
-            && crate::vr::alternate_selected() && crate::vr::framegen::alternate_hybrid()
-            && crate::vr::in_vehicle() && !crate::vr::third_person_active() && !crate::vr::in_cutscene();
+            && crate::vr::aer_cabin_view();
         st.cabin_frames = cabin::advance(st.cabin_frames, cabin, composed.is_some());
         let cabin_ready = st.cabin_frames == 3;
         if afw {
