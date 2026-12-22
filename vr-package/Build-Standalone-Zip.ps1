@@ -1,8 +1,9 @@
 param(
-    [string]$Version = "v0.9.18",
+    [string]$Version = "v0.9.31",
     [string]$OutDir = "dist",
     [switch]$IncludeOpenXRLoader,
-    [string]$NonlinearPackage
+    [string]$NonlinearPackage,
+    [string]$NonlinearBuild
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -13,7 +14,7 @@ if ($IncludeOpenXRLoader -and -not (Test-Path -LiteralPath $loader -PathType Lea
 $stage = Join-Path $repo "$OutDir\larp-vr-$Version-standalone"
 $zipPath = Join-Path $repo "$OutDir\larp-vr-$Version-standalone-win64.zip"
 
-# The trusted dual-executable release supplies the unchanged nonlinear runtime.
+# Carry forward the verified runtime assets, then overlay a matched EXE and lighting set.
 function Copy-NonlinearRuntime([string]$Package, [string]$Destination) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Package).Path)
@@ -42,6 +43,23 @@ if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 if ($NonlinearPackage) { Copy-NonlinearRuntime $NonlinearPackage $stage }
+if ($NonlinearBuild) {
+    if (!$NonlinearPackage) { throw "Specify a base archive for the nonlinear runtime assets" }
+    $dst = Join-Path $stage 'nonlinear'
+    $lights = Join-Path $NonlinearBuild 'lights'
+    $keys = @(Get-ChildItem (Join-Path $dst 'lights') -File -Filter '*.key')
+    if (!$keys.Count) { throw 'Missing lighting keys in base archive' }
+    foreach ($key in $keys) {
+        $srcKey = Join-Path $lights $key.Name
+        $bytes = [IO.File]::ReadAllBytes((Resolve-Path $srcKey).Path)
+        if ($bytes.Length -ne 28 -or [Text.Encoding]::ASCII.GetString($bytes,24,4) -ne 'MR02') {
+            throw "Expected a dynamic lighting key for $($key.Name)"
+        }
+        Copy-Item -LiteralPath $srcKey -Destination $key.FullName -Force
+        Copy-Item -LiteralPath (Join-Path $lights ($key.BaseName + '.dxil')) -Destination $key.DirectoryName -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $NonlinearBuild 'larp.exe') -Destination $dst -Force
+}
 
 # Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force

@@ -1,38 +1,34 @@
-## LARP VR v0.9.30
+## LARP VR v0.9.31
 
-This release adds OSR reconstruction and NVIDIA Optical Flow frame generation to the standard renderer. Existing PureDark AFW profiles keep AFW selected.
+**Special thanks to Tigermaster (@tig3rmast3r)** for Alternate AER, OSR improvements, DLSS motion recovery, dashboard stabilization and the new scene controls (#30–#34). Thanks to **@McFredward** for Steam Frame controller support and the D-pad changes (#36).
+
+## What to try
+
+- **Alternate AER (OFXR)** is a new standard-renderer option. Under **AER Output**, choose **OFA 1x**, **OFA 2x**, **Hybrid 1x** or **Hybrid 2x**. OFA uses NVIDIA Optical Flow. Hybrid adds game motion vectors when available. Both support 25% and 50% flow resolution on compatible hardware. This mode handles its own interpolation and bypasses AFW, OSR and DLSS Frame Generation.
+- **OSR** improves handling of moving silhouettes, head rotation and cockpit edges.
+- **F10 → VR → AER motion recovery** can restore same-eye motion on moving surfaces with DLSS Super Resolution. **DLSS cabin motion** targets dashboard movement while steering. Both start off for existing AFW and OSR profiles. Alternate AER uses the cabin correction automatically.
+- **F10 → HDR & FX** adds scene effects, vignette, weather, rain and filter controls. Default follows the existing settings. Restart after first enabling a No filter group. Subsequent filter adjustments work live while the feature is active. These controls adapt work from [FUNK](https://github.com/funkyraptorzz/funk-larp).
+- **Steam Frame controllers** gain native OpenXR bindings when the runtime exposes the profile. Under **F10 → VR → D-Pad Modifier**, choose **Off (Physical D-Pad)** for a dedicated pad or **Thumbrest (Idle Right Stick)** to avoid touch shortcuts while turning. Existing touch choices remain available.
+
+## Nonlinear AFW + DLSS FG
+
+Both executables are included. Select **Nonlinear AFW + DLSS FG** in the launcher and restart the game to apply changes. The experimental renderer requires DLSS, a Cheeky region of 20–85%, VRS off and the regular Foveal Render Scale off.
+
+- **Nonlinear Center Supersampling** offers 100% (default), 125%, 150% and 175%. It raises the center input resolution up to the output and rendering limits. Higher settings can cost more GPU time.
+- **Nonlinear Outer Density** controls peripheral sampling. For quarter-density edges, choose **Extreme**, **Columns** and a Cheeky region of at least 35%. Other layouts or smaller regions use half density with Extreme.
+- Updated lighting shaders follow the projection and gaze position. Changes to hair visibility and reduced-resolution rendering address alignment during movement. Some lighting and hair artifacts may remain.
 
 ## Where to find PureDark AFW
-
-The launcher and F10 menu now group AFW and OSR under **Reconstruction**. To keep the previous rendering methods, use these settings.
 
 | Previous mode | Stereo Projection Mode | Reconstruction Framework | Frame Generation |
 | --- | --- | --- | --- |
 | AER + PureDark AFW | AER + Reconstruction | AFW | Off |
 | AER + PureDark AFW + DLSS FG | AER + Reconstruction + FrameGen | AFW | DLSS FrameGen |
 
-Use **Install AFW** in the launcher if you need the separate PureDark plugin. **AFW ✓** means it is installed.
+Use **Install AFW** in the launcher for the separate PureDark plugin. **AFW ✓** means it is installed. OSR is included in the full download.
 
-**Nonlinear AFW + DLSS FG** remains a separate experimental launcher option. Both executables are included. Restart from the launcher to switch into or out of nonlinear rendering. The new OSR, OFA and per-eye history options apply to the standard renderer.
+## Install or update
 
-## Rendering options
+Download **larp-vr-v0.9.31-standalone-win64.zip**, extract the entire archive and open **LarpVRLauncher.exe**. Select your own Game folder. For a manual update, close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full ZIP over the existing installation. Keep your saves, shader cache, mods and PureDark plugin. The launcher download alone does not update the renderers or providers.
 
-- **OSR** reconstructs the missing eye without requiring the PureDark plugin. Switch between AFW and OSR in **F10 → VR → Reconstruction Framework**. Close the menu and allow a few frames for the new history to build. An optional cabin correction is available for first-person driving.
-- **OFA** uses NVIDIA Optical Flow on supported GPUs. Choose 2×, 3× or 4× and 25% or 50% input resolution. DLSS FrameGen remains available at 2× or 3×. DLSS 3× requires a supported RTX 50 series GPU.
-- **Per-eye lighting history** separates global illumination and reflections for AER and synced stereo. This optional setting disables deferred command lists while active and requires a restart.
-- **Auto (OpenXR headset)** uses the headset’s recommended resolution at startup and falls back to 2688×2496 if unavailable. There is also a fixed 2880×2672 Balanced+ preset. The launcher preserves resolution changes made in F10.
-
-## Stereo alignment and controls
-
-- Standard rendering modes now use the individual left and right fields of view reported by OpenXR to address excessive horizontal separation in the scene and menus. This follows the same approach as nonlinear rendering.
-- Fixed cases where buttons or sticks could stay blocked after closing F10. The menu recognizes the VR B button, releasing a modifier no longer sends an unintended X press, and interrupted OpenXR frames clear stale input.
-- Added optional level recentering and third-person rotation adjustments for players who use stick pitch.
-- Restored launcher installation checkmarks, added custom data and log paths, and improved OpenXR loader checks. Experimental [Proton OpenXR instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.30/linux/README.md) are available for Linux users.
-
-## Installation
-
-Download **larp-vr-v0.9.30-standalone-win64.zip**, extract the entire archive, run **LarpVRLauncher.exe**, and select your own Game folder. The separate launcher download is for existing installations. To update manually, close the game and launcher first. Back up any customized bindings.ini or RealVR.ini before extracting over your existing folder. Keep your shader cache, mods and PureDark plugin.
-
-Thanks to @CeleryMan3, @tig3rmast3r and @goingafk for contributions adapted from #8, #17–#27 and #29.
-
-[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.29...v0.9.30)
+[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.30...v0.9.31) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.31/vr-package/NONLINEAR.md)

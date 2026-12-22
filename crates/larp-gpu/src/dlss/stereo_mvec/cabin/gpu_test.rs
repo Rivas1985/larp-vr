@@ -137,6 +137,12 @@ fn check_motion(step: f32, z: f32, local: f32) {
             crate::vr::set_third_person_active(n == 6);
             crate::vr::set_in_cutscene(n == 16);
             crate::vr::framegen::set_alternate_mode(if n < 6 { 1 } else { 2 }, n < 6);
+            if n == 12 || n == 17 {
+                crate::vr::set_aer_cabin_sr(false);
+                assert!(!crate::vr::aer_cabin_view());
+                crate::vr::set_aer_cabin_sr(true);
+                assert!(crate::vr::aer_cabin_view());
+            }
             let cam = camera().unwrap();
             let result = fix(
                 &cmds, &depth, &mv[(n & 1) as usize], [width, height], [1., 1.], [cam.near, cam.far],

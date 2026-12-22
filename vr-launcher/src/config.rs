@@ -532,9 +532,13 @@ fn regular_preferences(app: &Path) -> HashMap<String, String> {
     let mut vr = parse_ini_map(&app.join("vr_settings.ini"));
     let env = parse_ini_map(&app.join("launcher_env.ini"));
     if env.get("regular_preferences_parked").is_some_and(|s| s == "1") {
+        // Only the regular renderer understands Off and Idle Right Stick.
+        if let Some(value) = env.get("dpad_mod").filter(|v| matches!(v.as_str(), "3" | "4")) {
+            vr.insert("dpad_mod".into(), value.clone());
+        }
         for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend",
                     "framegen_multiplier", "ofa_resolution", "alternate_output",
-                    "alternate_hybrid", "alternate_resolution"] {
+                    "alternate_hybrid", "alternate_resolution", "aer_motion_recovery", "aer_cabin_sr"] {
             if let Some(value) = env.get(key) {
                 vr.insert(key.into(), value.clone());
             }
@@ -831,6 +835,10 @@ impl LauncherConfig {
         let prev_env = parse_ini_map(&env_path);
         // The legacy Nonlinear F10 writer can drop unknown VR keys. Restore
         // them before clearing the parked flag, even when returning via AFW.
+        // Read the latest F10 settings before either executable writes the shared file.
+        let regular = regular_preferences(&app_dir);
+        let saved_flag = |key: &str| i32::from(regular.get(key).is_some_and(|s| s == "1")).to_string();
+        let dpad = regular.get("dpad_mod").cloned().unwrap_or_default();
         let restore_alternate = !nonlinear
             && prev_env.get("regular_preferences_parked").is_some_and(|v| v == "1");
         let active_fg = if nonlinear { FrameGeneration::default() } else { self.framegen };
@@ -881,6 +889,13 @@ impl LauncherConfig {
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
                 ("world_scale", format!("{:.2}", self.world_scale)),
         ];
+        if restore_alternate && matches!(dpad.as_str(), "3" | "4") { vr_updates.push(("dpad_mod", dpad.clone())); }
+        if restore_alternate {
+            vr_updates.extend([
+                ("aer_motion_recovery", saved_flag("aer_motion_recovery")),
+                ("aer_cabin_sr", saved_flag("aer_cabin_sr")),
+            ]);
+        }
         if self.stereo_mode == ALTERNATE_AER_INDEX || restore_alternate {
             vr_updates.extend([
                 ("alternate_output", self.alternate.output.to_string()),
@@ -993,6 +1008,9 @@ impl LauncherConfig {
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
                 ("graphics_preset", "0".to_string()),
                 ("regular_preferences_parked", i32::from(nonlinear).to_string()),
+                ("dpad_mod", dpad),
+                ("aer_motion_recovery", saved_flag("aer_motion_recovery")),
+                ("aer_cabin_sr", saved_flag("aer_cabin_sr")),
                 ("rt_per_eye", i32::from(self.rt_per_eye).to_string()),
                 ("reconstruction_framework", self.reconstruction_framework.to_string()),
                 ("framegen_backend", self.framegen.backend.to_string()),
@@ -1164,16 +1182,17 @@ mod tests {
         let mut cfg = LauncherConfig::load();
         cfg.install_dir = root;
         cfg.game_dir.clear();
+        update_ini_preserving(&path, None, &[("dpad_mod", "4".into()), ("aer_motion_recovery", "1".into()), ("aer_cabin_sr", "1".into())]).unwrap();
         let hybrid = AlternateAer::from_indices(3, 0); // Hybrid 2x, 25%
         cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, cfg.framegen, 1, hybrid);
         cfg.save().unwrap();
         cfg.sync_vr_preferences(8, 0, cfg.framegen, 1, hybrid);
         cfg.save().unwrap();
 
-        // Simulate the legacy F10 writer dropping the three unrecognized keys.
+        // Simulate the legacy F10 writer dropping unrecognized keys.
         let original = fs::read_to_string(&path).unwrap();
         let filtered = original.lines()
-            .filter(|line| !line.trim_start().starts_with("alternate_"))
+            .filter(|line| !line.trim_start().starts_with("alternate_") && !line.trim_start().starts_with("aer_") && !line.trim_start().starts_with("dpad_mod"))
             .collect::<Vec<_>>().join("
 ");
         fs::write(&path, filtered).unwrap();
@@ -1189,6 +1208,9 @@ mod tests {
         assert_eq!(ini["alternate_output"], "2");
         assert_eq!(ini["alternate_hybrid"], "1");
         assert_eq!(ini["alternate_resolution"], "25");
+        assert_eq!(ini["aer_motion_recovery"], "1");
+        assert_eq!(ini["aer_cabin_sr"], "1");
+        assert_eq!(ini["dpad_mod"], "4");
         let regular = LauncherConfig::load();
         assert_eq!(regular.stereo_mode, 5);
         assert_eq!(regular.alternate, hybrid);

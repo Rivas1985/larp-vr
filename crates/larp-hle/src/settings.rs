@@ -87,7 +87,11 @@ impl Opt {
             When::Now if matches!(self.def.target, Target::NoFilter(_))
                 && NOFILTER_HOOK.load(Ordering::Relaxed) != NOFILTER_HOOK_PLACED =>
             {
-                When::Start("the timecycle hook is unavailable in this run")
+                if NOFILTER_HOOK.load(Ordering::Relaxed) == NOFILTER_HOOK_DORMANT {
+                    When::Start("first activation of No filter requires a restart")
+                } else {
+                    When::Start("the timecycle hook is unavailable in this run")
+                }
             }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -170,6 +174,8 @@ pub const NOFILTER_HOOK_NONE: u8 = 0;
 pub const NOFILTER_HOOK_PLACED: u8 = 1;
 /// VISE or another modification owns the timecycle update.
 pub const NOFILTER_HOOK_OTHER_CODE: u8 = 2;
+/// Supported build launched with all No filter groups disabled.
+pub const NOFILTER_HOOK_DORMANT: u8 = 3;
 
 /// The nofilter groups to hold at neutral this frame.
 pub fn nofilter_mask() -> u8 {
@@ -456,6 +462,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::NoFilter(_) => match NOFILTER_HOOK.load(Ordering::Relaxed) {
             NOFILTER_HOOK_PLACED => String::new(),
+            NOFILTER_HOOK_DORMANT => "Enable a group and restart once. Then all groups change live.".into(),
             NOFILTER_HOOK_OTHER_CODE => "Timecycle unavailable. Check for VISE or another mod.".into(),
             _ => "No filter unavailable. Requires the timecycle hook for build 1.0.2.1.".into(),
         },

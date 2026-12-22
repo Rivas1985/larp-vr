@@ -12,15 +12,15 @@ Select **Auto (OpenXR headset)** under **VR Output Resolution**, or **Auto (Open
 
 The fixed sizes, flat mode and upscaler setting are independent. An explicit `LARP_RESOLUTION` takes precedence for the current launch.
 
-## Updating to v0.9.30
+## Updating to v0.9.31
 
-Close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full standalone ZIP over your installation. Keep your existing shader cache and PureDark plugin. See [release notes](https://github.com/egaliTechnology/larp-vr/releases/tag/v0.9.30) for the new mode names.
+Close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full standalone ZIP over your installation. Keep your existing shader cache and PureDark plugin. See [release notes](https://github.com/egaliTechnology/larp-vr/releases/tag/v0.9.31) for the new mode names.
 
 Lucia tracking has been tested with simulated alternate skeletons. In-game confirmation is pending. Hybrid can still show judder in some interiors.
 
 ## AER reconstruction
 
-The launcher still runs Nonlinear AFW + DLSS FG from its separate executable. To carry that build forward, pass `-NonlinearPackage` with the path to a trusted dual-executable release ZIP when running `Build-Standalone-Zip.ps1`. Select regular AER to use OSR, OFA or per-eye histories. The launcher remembers those choices while the nonlinear executable runs.
+The launcher still runs Nonlinear AFW + DLSS FG from its separate executable. See [Nonlinear settings and build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.31/vr-package/NONLINEAR.md) for center supersampling and packaging. Select regular AER to use OSR, OFA or per-eye histories. The launcher remembers those choices while the nonlinear executable runs.
 
 The launcher's optional **OSR cabin correction** applies to first-person vehicles. Enable it before launch or set `LARP_OSR_CABIN=1`. Level recenter and third-person rotation are independent startup options. All three default to off.
 
@@ -28,13 +28,13 @@ In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + R
 
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
 
-**F10 → VR → AER motion recovery** is an experimental live setting for AFW, OSR and Alternate AER with DLSS Super Resolution. It starts on. Toggle it in a fixed scene while following a moving object. The renderer retries same-eye motion only where the usual camera reprojection failed, both raw vectors exist, and neighbouring pixels agree in depth and motion. The first-person cabin correction stays independent. Compare the outline of the object and the background as they separate. The switch leaves the native AFW and OSR inputs unchanged.
+**F10 → VR → AER motion recovery** is an experimental live setting for AFW, OSR and Alternate AER with DLSS Super Resolution. It starts off. Toggle it in a fixed scene while following a moving object. The renderer retries same-eye motion only where the usual camera reprojection failed, both raw vectors exist, and neighbouring pixels agree in depth and motion. The first-person cabin correction stays independent. Compare the outline of the object and the background as they separate. The switch leaves the native AFW and OSR inputs unchanged.
 
 For **Alternate AER (OFXR)** (mode 8), select **AER Output** on the VR page of the launcher or in F10. The simulation advances on every eye render. Each eye has its own optical flow history. The runtime keeps the real eye at the target time, fills the other eye from its previous and next real images, and adds the HUD afterward. This requires one later eye render to complete the stereo image. The headset receives each eye's render orientation for timewarp.
 
 - **OFA 1x** and **Hybrid 1x** complete one stereo image per game frame. Existing profiles keep their OFA selection.
 - **Hybrid** uses the corrected motion field from DLSS Super Resolution. Each vector already spans two successive renders of the same eye. The shader tests agreement between the two warped colours and uses NVIDIA optical flow where agreement is poor. It shares one optical-flow calculation across all output samples and skips depth search. The HUD is composed separately.
-- In first-person vehicles, DLSS Super Resolution checks nearby interior motion separately from the scenery in Alternate AER and AER with AFW or OSR. After three compatible renders, the correction covers surfaces within 1.35 m at the selected world scale. During turns the renderer estimates motion relative to the cabin when the observed vectors support it. Nearby surfaces with good correspondence retain their measured motion even if the overall fit is weak. Alternate Hybrid uses the same result for interpolation.
+- For first-person driving, **F10 → VR → DLSS cabin motion** enables a separate DLSS Super Resolution correction for nearby interiors. It starts off in AFW and OSR and runs automatically in Alternate AER. The launcher’s OSR cabin correction controls a separate reconstruction step. After three compatible renders, the correction covers surfaces within 1.35 m at the selected world scale. During turns the renderer estimates motion relative to the cabin when the observed vectors support it. Nearby surfaces with good correspondence retain their measured motion even if the overall fit is weak. Alternate Hybrid uses the same result for interpolation.
 - To compare during play, open **F10 → VR → AER Output** and keep the same OFA Resolution. After a change, allow a few real frames for the histories to fill. The performance overlay distinguishes **Hybrid AER** from **OFA fallback**. The runtime checks both the DLSS recording order and the actual presentation sequence across all three eye renders. Missing or unverified motion, another upscaler without corrected vectors, or an older provider can cause fallback. The VR log counts guided and optical-only input submissions.
 - **OFA 2x** and **Hybrid 2x** also insert an intermediate stereo image. The two eyes use matching quarter and three-quarter samples from consecutive intervals. The mixed image uses a half-step sample and the other eye's real image. Every sample comes directly from real input images.
 - **OFA Resolution** controls the Medium flow calculation at 25% or 50%. Both eyes keep their full output dimensions. Use the bundled `ofxr_ofa.dll` with its single-eye entry point. AFW, OSR and DLSS Frame Generation are bypassed. DLSS Super Resolution remains independently available.
@@ -250,7 +250,9 @@ Open **F10 → HDR & FX** to change the picture for this title. Existing setting
 | Vignette, Depth of field, Lens flare, Dark screen edges, Screen overlay, Aim and speed vignette | Off | Next game start |
 | Weather Fix override (F10) | On | Next game start |
 | Rain Fix override (F10) | On | Live |
-| No filter — vignette, colour filter, film grain, lens effects | On | Live |
+| No filter — vignette, colour filter, film grain, lens effects | On | Restart after first enabling a group, then live |
+
+When all four No filter groups are off at launch, the game’s timecycle update stays untouched. Enable a group in F10 and restart to activate live controls for all four groups.
 
 Weather and rain follow the launcher on **Default**. No filter neutralizes individual timecycle groups. Its vignette affects the scene gradients separately from the final Vignette pass and the VR comfort vignette. Lens effects targets distortion and chromatic aberration. Lens flare uses the photo mode modifier. Screen overlay targets the scene composite and leaves the HUD controls alone. VR already bypasses depth of field. Restore Dark screen edges if square artifacts appear.
 

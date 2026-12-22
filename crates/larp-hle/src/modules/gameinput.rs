@@ -580,8 +580,7 @@ fn sampled_menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool,
         const CHORD_VR_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
         const CHORD_VR_MENU_ALT: u32 = VIEW | MENU; // DualSense Create+Options / Xbox View+Menu (never touches L1/LB!)
         const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
-        let vr_rstick_busy = vr.right_x.abs() > 0.12 || vr.right_y.abs() > 0.12;
-        let vr_mod = vr.active && !vr_rstick_busy && larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
+        let vr_mod = larp_gpu::vr::dpad_mod_active(&vr);
         let vr_both = vr.active && vr.left_grip && vr.right_grip;
         if (vr_mod && vr.x)
             || (vr_both && vr.x)
@@ -2994,11 +2993,7 @@ mod host {
             return None;
         }
         let mut buttons = 0u32;
-        let right_stick_busy = vr.right_x.abs() > 0.12 || vr.right_y.abs() > 0.12;
-        let has_native_dpad = vr.dpad_up || vr.dpad_down || vr.dpad_left || vr.dpad_right;
-        let thumbrest_mod = !right_stick_busy
-            && !has_native_dpad
-            && larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
+        let thumbrest_mod = larp_gpu::vr::dpad_mod_active(&vr);
         let both_grips = vr.left_grip && vr.right_grip;
         if vr.a && !both_grips {
             buttons |= A;
@@ -3104,7 +3099,7 @@ mod host {
             static LAST_TOGGLE: std::sync::Mutex<Option<std::time::Instant>> =
                 std::sync::Mutex::new(None);
 
-            let chord = vr.right_grip && !vr.left_grip && (buttons & LEFT) != 0;
+            let chord = (vr.right_grip || vr.right_bumper) && !(vr.left_grip || vr.left_bumper) && (buttons & LEFT) != 0;
             if chord {
                 buttons &= !LEFT;
                 if !KEROSENE_CHORD.swap(true, std::sync::atomic::Ordering::AcqRel) {

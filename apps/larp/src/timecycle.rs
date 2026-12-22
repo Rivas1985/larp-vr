@@ -1,6 +1,6 @@
 //! Native NoFilter, ported from funkyraptorzz/funk-larp (apps/larp/src/timecycle.rs).
-//! All four groups default to off. Install the update hook before starting
-//! the title so F10 can enable and disable them from the next frame.
+//! All four groups default to off. Install the update hook only when at least
+//! one group is enabled at launch. After installation F10 can edit all groups live.
 //!
 //! How (game build 1.0.2.1): each frame the title copies the weather's
 //! timecycle values into one array of floats, one per variable, then
@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::rain::mapped;
 use larp_game::settings::{NOFILTER_COLOR, NOFILTER_GRAIN, NOFILTER_LENS, NOFILTER_VIGNETTE, ScreenEffect};
-use larp_hle::settings::{NOFILTER_HOOK_OTHER_CODE, NOFILTER_HOOK_PLACED, set_nofilter_hook};
+use larp_hle::settings::{NOFILTER_HOOK_DORMANT, NOFILTER_HOOK_OTHER_CODE, NOFILTER_HOOK_PLACED, set_nofilter_hook};
 
 /// Build 1.0.2.1 (`larp_game::KNOWN_BUILDS`), the one VISE's patterns are for.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -190,6 +190,12 @@ pub(super) fn install(blake3_hex: &str, image: &larp_loader::LoadedImage) {
     if crate::mods::vise_loaded() {
         set_nofilter_hook(NOFILTER_HOOK_OTHER_CODE);
         tracing::info!("nofilter: VISE is loaded, leaving timecycle overrides to it");
+        return;
+    }
+    // Leave the update site untouched for default profiles and lens-flare-only
+    // users. A first F10 opt-in is saved for the next launch.
+    if mask == 0 {
+        set_nofilter_hook(NOFILTER_HOOK_DORMANT);
         return;
     }
     let base = image.base();

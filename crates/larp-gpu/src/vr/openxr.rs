@@ -2091,6 +2091,9 @@ impl OpenXrSession {
             }
         };
         let get_b = |action: XrAction| -> bool {
+            if action == XR_NULL_HANDLE {
+                return false;
+            }
             let gi = XrActionStateGetInfo { ty: XR_TYPE_ACTION_STATE_GET_INFO, next: ptr::null(), action, subactionPath: XR_NULL_PATH };
             let mut st = XrActionStateBoolean {
                 ty: XR_TYPE_ACTION_STATE_BOOLEAN,
@@ -2416,6 +2419,15 @@ fn init_controller_actions(
         } else {
             (XR_NULL_HANDLE, XR_NULL_HANDLE)
         };
+        // Allocate mandatory actions first. A limited action budget or an
+        // unavailable Frame profile must never disable the Touch fallback.
+        let frame_button = |name: &[u8], label: &[u8]| {
+            if frame_ctrl_ext {
+                make_action(name, label, XR_ACTION_TYPE_BOOLEAN_INPUT).unwrap_or(XR_NULL_HANDLE)
+            } else {
+                XR_NULL_HANDLE
+            }
+        };
         let a = ControllerActions {
             set,
             left_stick: make_action(b"left_stick", b"Left Stick", XR_ACTION_TYPE_VECTOR2F_INPUT)?,
@@ -2434,13 +2446,15 @@ fn init_controller_actions(
             btn_x: make_action(b"btn_x", b"X Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_y: make_action(b"btn_y", b"Y Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_menu: make_action(b"btn_menu", b"Menu Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            btn_view: make_action(b"btn_view", b"View Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            left_bumper: make_action(b"left_bumper", b"Left Bumper (LB)", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            right_bumper: make_action(b"right_bumper", b"Right Bumper (RB)", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            dpad_up: make_action(b"dpad_up", b"D-Pad Up", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            dpad_down: make_action(b"dpad_down", b"D-Pad Down", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            dpad_left: make_action(b"dpad_left", b"D-Pad Left", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
-            dpad_right: make_action(b"dpad_right", b"D-Pad Right", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            left_haptic: make_action(b"left_haptic", b"Left Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
+            right_haptic: make_action(b"right_haptic", b"Right Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
+            btn_view: frame_button(b"btn_view", b"View Button"),
+            left_bumper: frame_button(b"left_bumper", b"Left Bumper (LB)"),
+            right_bumper: frame_button(b"right_bumper", b"Right Bumper (RB)"),
+            dpad_up: frame_button(b"dpad_up", b"D-Pad Up"),
+            dpad_down: frame_button(b"dpad_down", b"D-Pad Down"),
+            dpad_left: frame_button(b"dpad_left", b"D-Pad Left"),
+            dpad_right: frame_button(b"dpad_right", b"D-Pad Right"),
             left_pose,
             right_pose,
             left_space,
@@ -2451,8 +2465,6 @@ fn init_controller_actions(
             glove_space,
             eye_gaze_pose,
             eye_gaze_space,
-            left_haptic: make_action(b"left_haptic", b"Left Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
-            right_haptic: make_action(b"right_haptic", b"Right Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
             haptic_active: [false; 2],
             haptic_last_amp: [0.0; 2],
             haptic_last_ms: [0; 2],
@@ -2495,7 +2507,12 @@ fn init_controller_actions(
         // left 4-way D-Pad, right A/B/X/Y, left View, right Menu, and LB/RB bumpers.
         // Deliberately omits `right_thumbrest` so brushing the capacitive thumbrest while using
         // the thumbsticks NEVER hijacks Left Stick into D-Pad / Smartphone!
-        if frame_ctrl_ext {
+        let frame_ready = [a.btn_view, a.left_bumper, a.right_bumper, a.dpad_up,
+            a.dpad_down, a.dpad_left, a.dpad_right].iter().all(|&action| action != XR_NULL_HANDLE);
+        if frame_ctrl_ext && !frame_ready {
+            super::vr_log("vr: Frame actions unavailable, retaining legacy controller profiles");
+        }
+        if frame_ready {
             let make_frame = |grip_l: &'static str, grip_r: &'static str| -> Vec<(XrAction, &'static str)> {
                 vec![
                     (a.left_stick, "/user/hand/left/input/thumbstick"),

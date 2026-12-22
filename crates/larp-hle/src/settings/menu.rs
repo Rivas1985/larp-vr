@@ -168,6 +168,7 @@ enum VrRow {
     StereoMode,
     ReconstructionFramework,
     AlternateOutput,
+    AerCabinSr,
     AerMotionRecovery,
     NonlinearOuter,
     NonlinearGrid,
@@ -227,6 +228,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::FgBackend,
     VrRow::FgHalfLock,
     VrRow::OfaResolution,
+    VrRow::AerCabinSr,
     VrRow::AerMotionRecovery,
     VrRow::Fov,
     VrRow::Sharpening,
@@ -307,6 +309,7 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .filter(|row| match row {
             VrRow::ReconstructionFramework => reconstruction,
             VrRow::AlternateOutput => alternate,
+            VrRow::AerCabinSr => reconstruction,
             VrRow::AerMotionRecovery => reconstruction || alternate,
             VrRow::OfxrMode => !aer,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
@@ -489,7 +492,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "GI Only (No Refl / RT Shadows)".into(),
             "Off (All RT Disabled)".into(),
         ],
-        VrRow::AerMotionRecovery | VrRow::RtPerEye => vec!["Off".into(), "On".into()],
+        VrRow::AerCabinSr | VrRow::AerMotionRecovery | VrRow::RtPerEye => vec!["Off".into(), "On".into()],
         VrRow::RtHistoryFix => vec![
             "Off (Game Default)".into(),
             "Reflections Only (Keep GI History)".into(),
@@ -517,7 +520,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::MotionControls => vec!["Off".into(), "On (Gun Aim with LT)".into()],
         VrRow::AimEye => vec!["Off (Both Eyes)".into(), "Right Eye".into(), "Left Eye".into()],
         VrRow::HandMarkers => vec!["Off".into(), "On".into()],
-        VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into()],
+        VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) }).collect(),
@@ -588,6 +591,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::RtPerEye => usize::from(vr::rt_per_eye()),
+        VrRow::AerCabinSr => usize::from(vr::aer_cabin_sr()),
         VrRow::AerMotionRecovery => usize::from(vr::aer_motion_recovery()),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
         VrRow::RtReflHistory => larp_gpu::vr::RT_REFL_HISTORY_STEPS
@@ -601,7 +605,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::MotionControls => usize::from(vr::motion_controls()),
         VrRow::AimEye => (vr::aim_eye() as usize).min(2),
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
-        VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(3),
+        VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
         VrRow::Recenter => 0,
         VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
         VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
@@ -767,6 +771,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HudFollow => vr::set_hud_follow(idx as u32),
         VrRow::CameraPrediction => vr::set_camera_prediction(idx as u32),
         VrRow::AfwNear => vr::set_afw_near(idx as u32),
+        VrRow::AerCabinSr => vr::set_aer_cabin_sr(idx != 0),
         VrRow::AerMotionRecovery => vr::set_aer_motion_recovery(idx != 0),
         VrRow::AfwNearVeh => vr::set_afw_near_veh(idx as u32),
         VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
@@ -906,6 +911,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         }),
         VrRow::StereoMode => ("Stereo Projection", "AER alternates eyes. Select AFW or OSR under Reconstruction Framework. FrameGen adds intermediate stereo pairs."),
         VrRow::AlternateOutput => ("AER Output", "1x fills the missing eye. 2x also inserts an intermediate stereo pair."),
+        VrRow::AerCabinSr => ("DLSS cabin motion", "Correct nearby cockpit motion in DLSS Super Resolution for AFW and OSR. Independent of OSR cabin correction."),
         VrRow::AerMotionRecovery => ("AER motion recovery", "Recover rejected DLSS motion when nearby pixels agree across both frames. The cabin correction stays independent."),
         VrRow::ReconstructionFramework => ("Reconstruction Framework", "Switch between AFW and OSR during play. Reconstruction history warms up again. FrameGen settings stay the same."),
         VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
@@ -947,7 +953,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::AimEye => ("Aiming Eye", "Depth 3D, first person: while you hold LT to aim, this eye sees the game's own camera so iron sights and red dots line up with the target (like aiming with your dominant eye)."),
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
         VrRow::MotionControls => ("Controller Aim (LT)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
-        VrRow::DpadMod => ("D-Pad Modifier", "Controls Left Stick D-Pad hijack (use Off / A+B Touch on Steam Frame with physical D-Pad)."),
+        VrRow::DpadMod => ("D-Pad Modifier", "Use Off for a physical D-Pad. Idle Right Stick prevents accidental D-Pad input while turning on Touch controllers."),
         VrRow::Recenter if larp_gpu::vr::level_recenter() => ("Recenter VR View", "Set position and forward direction while keeping the horizon level. F8, LB+RB+Y or both grips + Y."),
         VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also D-Pad Modifier + Y or LB+RB+Y)."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
@@ -3029,9 +3035,16 @@ mod tests {
         let legacy = env::var("LARP_TEST_ALTERNATE_PHASE").unwrap() == "legacy";
         if legacy {
             assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 7);
-            assert!(vr::aer_motion_recovery());
+            assert!(!vr::aer_motion_recovery());
+            assert!(!vr::aer_cabin_sr());
             for mode in 0..=8 {
                 vr::set_stereo_mode(mode);
+                let cabin = vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AerCabinSr));
+                assert_eq!(cabin, matches!(mode, 2 | 5), "mode {mode}");
+                if mode == 5 {
+                    vr_apply(&mut s, VrRow::AerCabinSr, 1);
+                    assert_eq!(vr_current_idx(&s, VrRow::AerCabinSr), 1);
+                }
                 let visible = vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AerMotionRecovery));
                 assert_eq!(visible, matches!(mode, 2 | 5 | 8), "mode {mode}");
             }
@@ -3068,12 +3081,13 @@ mod tests {
                 assert_eq!(vr_current_idx(&s, VrRow::AerMotionRecovery), idx);
             }
         }
+        assert!(vr::aer_cabin_sr());
         assert!(vr::aer_motion_recovery());
         assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), 3);
         assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 0);
         let saved = fs::read_to_string(std::path::PathBuf::from(root).join("larp/vr_settings.ini")).unwrap();
         for entry in ["stereo_mode = 8", "alternate_output = 2", "alternate_hybrid = 1", "alternate_resolution = 25",
-            "framegen_multiplier = 3", "ofa_resolution = 50", "ofxr_mode = 2", "aer_motion_recovery = 1"] {
+            "framegen_multiplier = 3", "ofa_resolution = 50", "ofxr_mode = 2", "aer_motion_recovery = 1", "aer_cabin_sr = 1"] {
             assert!(saved.lines().any(|line| line == entry), "missing {entry}");
         }
     }

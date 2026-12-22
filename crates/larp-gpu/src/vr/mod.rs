@@ -132,7 +132,8 @@ static OSR_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Legacy AFW settings (5/6) migrate to Auto. AER selects reconstruction independently.
 static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
-static AER_MOTION_RECOVERY: AtomicBool = AtomicBool::new(true);
+static AER_MOTION_RECOVERY: AtomicBool = AtomicBool::new(false);
+static AER_CABIN_SR: AtomicBool = AtomicBool::new(false);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Synced Sequential Stereo (Non-AER): `0` = Left eye (live sim tick), `1` = Right eye (frozen sim tick `dt = 0`).
 static SYNCED_PASS: AtomicU32 = AtomicU32::new(0);
@@ -509,16 +510,50 @@ pub fn dpad_mod_mode() -> u32 {
 }
 
 pub fn set_dpad_mod_mode(v: u32) {
-    VR_DPAD_MOD.store(v.min(3), Ordering::Relaxed);
+    VR_DPAD_MOD.store(v.min(4), Ordering::Relaxed);
 }
 
-pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> bool {
-    match dpad_mod_mode() {
-        0 => right_thumbrest,
-        1 => a_touch && b_touch,
-        2 => right_thumbrest || (a_touch && b_touch),
+pub fn dpad_mod_active(vr: &VrControllerState) -> bool {
+    dpad_modifier(dpad_mod_mode(), vr)
+}
+
+// Resolve menu shortcuts and emulated gamepad input with the same rule.
+// Existing Touch profiles keep their behavior while turning.
+fn dpad_modifier(mode: u32, vr: &VrControllerState) -> bool {
+    if !vr.active || vr.dpad_up || vr.dpad_down || vr.dpad_left || vr.dpad_right {
+        return false;
+    }
+    let ab = vr.a_touch && vr.b_touch;
+    match mode {
+        0 => vr.right_thumbrest,
+        1 => ab,
+        2 => vr.right_thumbrest || ab,
+        4 => vr.right_thumbrest && vr.right_x.abs() <= 0.12 && vr.right_y.abs() <= 0.12,
         _ => false,
     }
+}
+
+#[test]
+fn physical_dpad_and_optional_turn_guard_preserve_touch_modes() {
+    let mut vr = VrControllerState::default();
+    vr.active = true;
+    vr.right_thumbrest = true;
+    vr.right_x = -0.5;
+    assert!(dpad_modifier(0, &vr));
+    assert!(!dpad_modifier(1, &vr));
+    assert!(dpad_modifier(2, &vr));
+    assert!(!dpad_modifier(3, &vr));
+    assert!(!dpad_modifier(4, &vr));
+    vr.right_x = 0.0;
+    assert!(dpad_modifier(4, &vr));
+    vr.right_y = 0.13;
+    assert!(!dpad_modifier(4, &vr));
+    vr.right_y = 0.0;
+    vr.a_touch = true;
+    vr.b_touch = true;
+    assert!(dpad_modifier(1, &vr));
+    vr.dpad_up = true;
+    assert!((0..=4).all(|mode| !dpad_modifier(mode, &vr)));
 }
 
 pub fn fps_lock_mode() -> u32 {
@@ -1191,6 +1226,7 @@ pub fn save_settings() {
          alternate_resolution = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
+         aer_cabin_sr = {}\n\
          aer_motion_recovery = {}\n\
          hfov = {}\n\
          vfov = {}\n\
@@ -1250,6 +1286,7 @@ pub fn save_settings() {
         framegen::alternate_resolution(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
+        u8::from(aer_cabin_sr()),
         u8::from(aer_motion_recovery()),
         hfov_clamp_deg(),
         vfov_clamp_deg(),
@@ -1340,6 +1377,7 @@ fn load_saved_settings() {
             }
             "ofxr_mode" => if let Ok(n) = val.parse::<u32>() { set_ofxr_mode(n); loaded += 1; },
             "swap_aer_eyes" => { set_aer_swap_eyes(b); loaded += 1; }
+            "aer_cabin_sr" => { set_aer_cabin_sr(b); loaded += 1; }
             "aer_motion_recovery" => { set_aer_motion_recovery(b); loaded += 1; }
             "hfov" => { /* always kept on Auto (0) matching vertical FOV 1:1 */ }
             "vfov" => if let Ok(n) = val.parse::<u32>() { set_vfov_clamp_deg(n); loaded += 1; },
@@ -1752,8 +1790,15 @@ const HYBRID:u32=6;
 const HYBRID_FG:u32=7;
 const ALTERNATE_AER: u32 = 8;
 pub fn alternate_selected() -> bool { stereo_mode() == ALTERNATE_AER }
+pub fn aer_cabin_sr() -> bool {
+    AER_CABIN_SR.load(Ordering::Relaxed)
+}
+pub fn set_aer_cabin_sr(on: bool) {
+    AER_CABIN_SR.store(on, Ordering::Relaxed);
+}
 pub(crate) fn aer_cabin_view() -> bool {
-    matches!(stereo_mode(), 2 | AFW_FG_STEREO | ALTERNATE_AER)
+    let mode = stereo_mode();
+    (mode == ALTERNATE_AER || (matches!(mode, 2 | AFW_FG_STEREO) && aer_cabin_sr()))
         && in_vehicle() && !third_person_active() && !in_cutscene() && !screen_view()
 }
 pub fn hybrid_selected()->bool { matches!(stereo_mode(),HYBRID|HYBRID_FG) }
