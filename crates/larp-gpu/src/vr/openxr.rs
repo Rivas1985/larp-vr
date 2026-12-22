@@ -955,6 +955,13 @@ pub struct VrControllerState {
     pub right_stick_click: bool,
     pub right_thumbrest: bool,
     pub menu: bool,
+    pub view: bool,
+    pub left_bumper: bool,
+    pub right_bumper: bool,
+    pub dpad_up: bool,
+    pub dpad_down: bool,
+    pub dpad_left: bool,
+    pub dpad_right: bool,
     /// Validated left and right grip poses, independent of the right aim ray.
     pub grips: [Option<XrPosef>; 2],
     pub left_pos: XrVector3f,
@@ -995,6 +1002,13 @@ struct ControllerActions {
     btn_x: XrAction,
     btn_y: XrAction,
     btn_menu: XrAction,
+    btn_view: XrAction,
+    left_bumper: XrAction,
+    right_bumper: XrAction,
+    dpad_up: XrAction,
+    dpad_down: XrAction,
+    dpad_left: XrAction,
+    dpad_right: XrAction,
     left_pose: XrAction,
     right_pose: XrAction,
     left_space: XrSpace,
@@ -1077,7 +1091,7 @@ fn common_extent(views: [(u32, u32, u32, u32); 2]) -> Result<(u32, u32), String>
 /// Query the game output before device creation. The normal VR worker starts
 /// after the first Present, too late to change the title's render targets.
 pub fn recommended_size() -> Result<(u32, u32), String> {
-    let (module, instance, system, fns, _) = OpenXrSession::connect()?;
+    let (module, instance, system, fns, _, _) = OpenXrSession::connect()?;
     let views = stereo_views(&fns, instance, system);
     // SAFETY: the query created no session or children. Retire the instance
     // before unloading its function pointers, also on enumeration failure.
@@ -1107,7 +1121,7 @@ mod recommended_size_tests {
 impl OpenXrSession {
     // Both the pre-launch query and the actual session must use the same
     // loader, application identity, extension negotiation and HMD.
-    fn connect() -> Result<(HMODULE, XrInstance, XrSystemId, Functions, bool), String> {
+    fn connect() -> Result<(HMODULE, XrInstance, XrSystemId, Functions, bool, bool), String> {
         let (module, loaded_path, get_proc) = load_openxr_library()?;
         tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
 
@@ -1128,23 +1142,18 @@ impl OpenXrSession {
 
         let ext_d3d12 = CString::new("XR_KHR_D3D12_enable").unwrap();
         let ext_eye_gaze = CString::new("XR_EXT_eye_gaze_interaction").unwrap();
-        let ext_with_eye = [ext_d3d12.as_ptr(), ext_eye_gaze.as_ptr()];
-        let ext_base = [ext_d3d12.as_ptr()];
+        let ext_frame_ctrl = CString::new("XR_VALVE_frame_controller_interaction").unwrap();
+        let attempts: &[(&[*const c_char], bool, bool)] = &[
+            (&[ext_d3d12.as_ptr(), ext_eye_gaze.as_ptr(), ext_frame_ctrl.as_ptr()], true, true),
+            (&[ext_d3d12.as_ptr(), ext_eye_gaze.as_ptr()], true, false),
+            (&[ext_d3d12.as_ptr(), ext_frame_ctrl.as_ptr()], false, true),
+            (&[ext_d3d12.as_ptr()], false, false),
+        ];
         let mut instance: XrInstance = XR_NULL_HANDLE;
-        let mut eye_gaze_ext = true;
-        let ici_eye = XrInstanceCreateInfo {
-            ty: XR_TYPE_INSTANCE_CREATE_INFO,
-            next: ptr::null(),
-            createFlags: 0,
-            applicationInfo: app_info,
-            enabledApiLayerCount: 0,
-            enabledApiLayerNames: ptr::null(),
-            enabledExtensionCount: ext_with_eye.len() as u32,
-            enabledExtensionNames: ext_with_eye.as_ptr(),
-        };
-        let mut r = unsafe { create_instance(&ici_eye, &mut instance) };
-        if !xr_succeeded(r) || instance == XR_NULL_HANDLE {
-            eye_gaze_ext = false;
+        let mut eye_gaze_ext = false;
+        let mut frame_ctrl_ext = false;
+        let mut r = -1;
+        for &(exts, has_eye, has_frame) in attempts {
             instance = XR_NULL_HANDLE;
             let ici = XrInstanceCreateInfo {
                 ty: XR_TYPE_INSTANCE_CREATE_INFO,
@@ -1153,15 +1162,21 @@ impl OpenXrSession {
                 applicationInfo: app_info,
                 enabledApiLayerCount: 0,
                 enabledApiLayerNames: ptr::null(),
-                enabledExtensionCount: ext_base.len() as u32,
-                enabledExtensionNames: ext_base.as_ptr(),
+                enabledExtensionCount: exts.len() as u32,
+                enabledExtensionNames: exts.as_ptr(),
             };
             r = unsafe { create_instance(&ici, &mut instance) };
+            if xr_succeeded(r) && instance != XR_NULL_HANDLE {
+                eye_gaze_ext = has_eye;
+                frame_ctrl_ext = has_frame;
+                break;
+            }
         }
         if !xr_succeeded(r) || instance == XR_NULL_HANDLE {
             unsafe { FreeLibrary(module) };
             return Err(format!("xrCreateInstance failed (XrResult={r}); is SteamVR / OpenXR runtime running?"));
         }
+
         let load_all = || -> Result<Functions, String> {
             unsafe {
                 Ok(Functions {
@@ -1233,13 +1248,16 @@ impl OpenXrSession {
             return Err(format!("xrGetSystem(HMD) failed (XrResult={r}); no VR headset detected"));
         }
 
-        Ok((module, instance, system_id, fns, eye_gaze_ext))
+        Ok((module, instance, system_id, fns, eye_gaze_ext, frame_ctrl_ext))
     }
 
     pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32, src_max_dim: u32) -> Result<Self, String> {
-        let (module, instance, system_id, fns, eye_gaze_ext) = Self::connect()?;
+        let (module, instance, system_id, fns, eye_gaze_ext, frame_ctrl_ext) = Self::connect()?;
         if eye_gaze_ext {
             super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
+        }
+        if frame_ctrl_ext {
+            super::vr_log("vr: OpenXR XR_VALVE_frame_controller_interaction enabled (native Steam Frame D-Pad & A/B/X/Y ready)");
         }
         // OpenXR spec mandates calling xrGetD3D12GraphicsRequirementsKHR before xrCreateSession.
         let mut reqs = XrGraphicsRequirementsD3D12KHR {
@@ -1509,9 +1527,9 @@ impl OpenXrSession {
             }
         };
 
-        let actions = match init_controller_actions(&fns, instance, session, eye_gaze_ext) {
+        let actions = match init_controller_actions(&fns, instance, session, eye_gaze_ext, frame_ctrl_ext) {
             Ok(a) => {
-                super::vr_log("vr: OpenXR controller actions attached (Touch / Index / WMR / Vive)");
+                super::vr_log("vr: OpenXR controller actions attached (Steam Frame / Touch / Index / WMR / Vive)");
                 Some(a)
             }
             Err(e) => {
@@ -2127,6 +2145,13 @@ impl OpenXrSession {
         let right_stick_click = get_b(a.right_stick_click);
         let right_thumbrest = get_b(a.right_thumbrest);
         let menu = get_b(a.btn_menu);
+        let view = get_b(a.btn_view);
+        let left_bumper = get_b(a.left_bumper);
+        let right_bumper = get_b(a.right_bumper);
+        let dpad_up = get_b(a.dpad_up);
+        let dpad_down = get_b(a.dpad_down);
+        let dpad_left = get_b(a.dpad_left);
+        let dpad_right = get_b(a.dpad_right);
         let (left_pose, left_pos_valid, left_ori_valid) = locate(a.left_space);
         let (right_pose, right_pos_valid, right_aim_valid) = locate(a.right_space);
         let mut grips = [None; 2];
@@ -2191,6 +2216,13 @@ impl OpenXrSession {
             right_stick_click,
             right_thumbrest,
             menu,
+            view,
+            left_bumper,
+            right_bumper,
+            dpad_up,
+            dpad_down,
+            dpad_left,
+            dpad_right,
             grips,
             left_pos: left_pose.position,
             left_pos_valid,
@@ -2312,6 +2344,7 @@ fn init_controller_actions(
     instance: XrInstance,
     session: XrSession,
     eye_gaze_ext: bool,
+    frame_ctrl_ext: bool,
 ) -> Result<ControllerActions, String> {
     let mut set_ci = XrActionSetCreateInfo {
         ty: XR_TYPE_ACTION_SET_CREATE_INFO,
@@ -2401,6 +2434,13 @@ fn init_controller_actions(
             btn_x: make_action(b"btn_x", b"X Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_y: make_action(b"btn_y", b"Y Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_menu: make_action(b"btn_menu", b"Menu Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            btn_view: make_action(b"btn_view", b"View Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            left_bumper: make_action(b"left_bumper", b"Left Bumper (LB)", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            right_bumper: make_action(b"right_bumper", b"Right Bumper (RB)", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            dpad_up: make_action(b"dpad_up", b"D-Pad Up", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            dpad_down: make_action(b"dpad_down", b"D-Pad Down", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            dpad_left: make_action(b"dpad_left", b"D-Pad Left", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            dpad_right: make_action(b"dpad_right", b"D-Pad Right", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             left_pose,
             right_pose,
             left_space,
@@ -2418,14 +2458,14 @@ fn init_controller_actions(
             haptic_last_ms: [0; 2],
         };
 
-        let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {
-            let Some(prof_path) = xr_path(fns, instance, profile) else { return };
+        let suggest = |profile: &str, pairs: &[(XrAction, &str)]| -> bool {
+            let Some(prof_path) = xr_path(fns, instance, profile) else { return false };
             let mut bindings: Vec<XrActionSuggestedBinding> = pairs
                 .iter()
                 .filter_map(|&(act, p)| xr_path(fns, instance, p).map(|binding| XrActionSuggestedBinding { action: act, binding }))
                 .collect();
             if bindings.is_empty() {
-                return;
+                return false;
             }
             let original=bindings.len();
             if a.glove_space!=XR_NULL_HANDLE && pairs.iter().any(|(act,_)| *act==a.right_pose)
@@ -2446,9 +2486,60 @@ fn init_controller_actions(
             };
             for count in [bindings.len(), with_grips, original] {
                 info.countSuggestedBindings = count as u32;
-                if xr_succeeded(unsafe { (fns.suggest_bindings)(instance, &info) }) { break; }
+                if xr_succeeded(unsafe { (fns.suggest_bindings)(instance, &info) }) { return true; }
             }
+            false
         };
+
+        // Valve Steam Frame Controllers (Deckard): native split-gamepad layout with physical
+        // left 4-way D-Pad, right A/B/X/Y, left View, right Menu, and LB/RB bumpers.
+        // Deliberately omits `right_thumbrest` so brushing the capacitive thumbrest while using
+        // the thumbsticks NEVER hijacks Left Stick into D-Pad / Smartphone!
+        if frame_ctrl_ext {
+            let make_frame = |grip_l: &'static str, grip_r: &'static str| -> Vec<(XrAction, &'static str)> {
+                vec![
+                    (a.left_stick, "/user/hand/left/input/thumbstick"),
+                    (a.right_stick, "/user/hand/right/input/thumbstick"),
+                    (a.left_stick_click, "/user/hand/left/input/thumbstick/click"),
+                    (a.right_stick_click, "/user/hand/right/input/thumbstick/click"),
+                    (a.left_trigger, "/user/hand/left/input/trigger/value"),
+                    (a.right_trigger, "/user/hand/right/input/trigger/value"),
+                    (a.left_grip, grip_l),
+                    (a.right_grip, grip_r),
+                    (a.left_bumper, "/user/hand/left/input/bumper/click"),
+                    (a.right_bumper, "/user/hand/right/input/bumper/click"),
+                    (a.btn_a, "/user/hand/right/input/a/click"),
+                    (a.btn_b, "/user/hand/right/input/b/click"),
+                    (a.btn_x, "/user/hand/right/input/x/click"),
+                    (a.btn_y, "/user/hand/right/input/y/click"),
+                    (a.btn_menu, "/user/hand/right/input/menu/click"),
+                    (a.btn_view, "/user/hand/left/input/view/click"),
+                    (a.dpad_up, "/user/hand/left/input/dpad_up/click"),
+                    (a.dpad_down, "/user/hand/left/input/dpad_down/click"),
+                    (a.dpad_left, "/user/hand/left/input/dpad_left/click"),
+                    (a.dpad_right, "/user/hand/left/input/dpad_right/click"),
+                    (a.left_pose, "/user/hand/left/input/grip/pose"),
+                    (a.right_pose, "/user/hand/right/input/aim/pose"),
+                    (a.left_haptic, "/user/hand/left/output/haptic"),
+                    (a.right_haptic, "/user/hand/right/output/haptic"),
+                ]
+            };
+            let ok_sq = suggest(
+                "/interaction_profiles/valve/frame_controller",
+                &make_frame("/user/hand/left/input/squeeze/value", "/user/hand/right/input/squeeze/value"),
+            );
+            let ok_gr = if !ok_sq {
+                suggest(
+                    "/interaction_profiles/valve/frame_controller",
+                    &make_frame("/user/hand/left/input/grip/value", "/user/hand/right/input/grip/value"),
+                )
+            } else {
+                false
+            };
+            super::vr_log(&format!(
+                "vr: native /interaction_profiles/valve/frame_controller bindings suggested (squeeze={ok_sq}, grip={ok_gr})"
+            ));
+        }
 
         // Oculus / Meta Quest Touch (Quest 1/2/3/Pro, Rift S, Virtual Desktop, AirLink, Steam Link)
         suggest("/interaction_profiles/oculus/touch_controller", &[
