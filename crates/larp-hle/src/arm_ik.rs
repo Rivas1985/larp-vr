@@ -1791,17 +1791,36 @@ fn confirmed(slot: &mut Option<Candidate>, key: (usize, u32, u32, usize), now: I
     false
 }
 
-/// The weapon's model key: the model hash of its model info (`entity + 0x20`, hash at
-/// `+ 0x18` as in the title's other model infos), or a key from the model info's address for
-/// this session when that reads zero. 0 when neither can be read.
-fn weapon_model(entity: usize) -> u32 {
+/// The weapon's model key and whether it is the model's hash, which stays the same between
+/// sessions and players. The hash is read at `+ 0x18` of the model info (`entity + 0x20`), its
+/// place in earlier RAGE titles; not confirmed for this one, so `log_weapon_model` records what
+/// is there. Without a hash the key comes from the info's address and lasts for this session.
+fn weapon_model(entity: usize) -> (u32, bool) {
     let Some(info) = read::<usize>(entity + 0x20).filter(|&p| p >= 65536) else {
-        return 0;
+        return (0, false);
     };
     match read::<u32>(info + 0x18) {
-        Some(h) if h != 0 => h,
-        _ => (info as u64 ^ (info as u64 >> 32)) as u32 | 1,
+        Some(h) if h != 0 => (h, true),
+        _ => ((info as u64 ^ (info as u64 >> 32)) as u32 | 1, false),
     }
+}
+
+/// Logs the start of a newly held weapon's model info (first 64 changes).
+#[cold]
+fn log_weapon_model(entity: usize, model: u32, stable: bool) {
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if LOGGED.fetch_add(1, Relaxed) >= 64 {
+        return;
+    }
+    let info = read::<usize>(entity + 0x20).unwrap_or(0);
+    let words: Vec<String> = (0..16)
+        .map(|i| read::<u32>(info.wrapping_add(i * 4)).map_or("--------".into(), |w| format!("{w:08x}")))
+        .collect();
+    vr::log_msg(&format!(
+        "vr: weapon in right hand model={model:08x} stable={stable} calibration={:?} info=[{}]",
+        vr::weapon_calib(model),
+        words.join(" "),
+    ));
 }
 
 /// The calibration turn in the hand's frame (+X ahead, +Y up, +Z right): yaw about up,
@@ -2115,8 +2134,10 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                     world_dir(qrot(wrist.rotation, [0.100, 0.062, -0.020])),
                 );
                 // LarpCity VR: per-weapon grip calibration from F10 (`vr::weapon_calib`).
-                let model = weapon_model(entity);
-                vr::note_weapon_in_hand(model);
+                let (model, stable) = weapon_model(entity);
+                if vr::note_weapon_in_hand(model, stable) {
+                    log_weapon_model(entity, model, stable);
+                }
                 let c = vr::weapon_calib(model);
                 if c != [0; vr::WEAPON_CALIB_FIELDS] {
                     let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
