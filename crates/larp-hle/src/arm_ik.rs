@@ -1791,6 +1791,33 @@ fn confirmed(slot: &mut Option<Candidate>, key: (usize, u32, u32, usize), now: I
     false
 }
 
+/// The weapon's model key: the model hash of its model info (`entity + 0x20`, hash at
+/// `+ 0x18` as in the title's other model infos), or a key from the model info's address for
+/// this session when that reads zero. 0 when neither can be read.
+fn weapon_model(entity: usize) -> u32 {
+    let Some(info) = read::<usize>(entity + 0x20).filter(|&p| p >= 65536) else {
+        return 0;
+    };
+    match read::<u32>(info + 0x18) {
+        Some(h) if h != 0 => h,
+        _ => (info as u64 ^ (info as u64 >> 32)) as u32 | 1,
+    }
+}
+
+/// The calibration turn in the hand's frame (+X ahead, +Y up, +Z right): yaw about up,
+/// then pitch about right, then roll about ahead, in degrees.
+fn calib_turn(pitch: f32, yaw: f32, roll: f32) -> Q {
+    let axis = |v: V, deg: f32| {
+        let h = deg.to_radians() * 0.5;
+        let s = h.sin();
+        [v[0] * s, v[1] * s, v[2] * s, h.cos()]
+    };
+    // Muzzle up for +pitch: turning +X toward +Y is a turn about +Z.
+    // Muzzle right for +yaw: turning +X toward +Z is a turn about -Y.
+    // Clockwise from behind for +roll: turning +Y toward +Z is a turn about +X.
+    qnorm(qmul(qmul(axis([0.0, -1.0, 0.0], yaw), axis([0.0, 0.0, 1.0], pitch)), axis([1.0, 0.0, 0.0], roll)))
+}
+
 // Cache the attachment in wrist space, never in a previous world frame.
 type SocketKey = (usize, u32, u32, usize, i16);
 struct Binding {
@@ -2083,10 +2110,25 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                         scale(axes[2], v[2]),
                     )
                 };
-                let palm = add(
+                let mut palm = add(
                     add(world(body[3]), world_dir(wrist.to)),
                     world_dir(qrot(wrist.rotation, [0.100, 0.062, -0.020])),
                 );
+                // LarpCity VR: per-weapon grip calibration from F10 (`vr::weapon_calib`).
+                let model = weapon_model(entity);
+                vr::note_weapon_in_hand(model);
+                let c = vr::weapon_calib(model);
+                if c != [0; vr::WEAPON_CALIB_FIELDS] {
+                    let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
+                    palm = add(palm, world_dir(qrot(wrist.rotation, off)));
+                    let turn = calib_turn(c[3] as f32, c[4] as f32, c[5] as f32);
+                    let to_body = |v: V| axes.map(|a| dot(a, v));
+                    for i in 0..3 {
+                        let local = qrot(conj(wrist.rotation), to_body(xyz(new[i])));
+                        let turned = world_dir(qrot(wrist.rotation, qrot(turn, local)));
+                        new[i][..3].copy_from_slice(&turned);
+                    }
+                }
                 let sector = sub(world(new[3]), xyz(new[3]));
                 new[3][..3].copy_from_slice(&sub(palm, sector));
             }
