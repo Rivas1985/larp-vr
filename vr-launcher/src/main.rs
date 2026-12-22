@@ -34,6 +34,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
 
     ui.set_display_mode(cfg.display_mode);
     ui.set_stereo_mode(cfg.stereo_mode);
+    ui.set_nonlinear_center_index(cfg.nonlinear_center_index);
     ui.set_nonlinear_outer(cfg.nonlinear_outer);
     ui.set_nonlinear_grid(cfg.nonlinear_grid);
     ui.set_nonlinear_gaze(cfg.nonlinear_gaze);
@@ -125,6 +126,7 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
 fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.game_dir = ui.get_game_dir().to_string();
     cfg.display_mode = ui.get_display_mode();
+    cfg.nonlinear_center_index = ui.get_nonlinear_center_index();
     cfg.nonlinear_outer = ui.get_nonlinear_outer();
     cfg.nonlinear_grid = ui.get_nonlinear_grid();
     cfg.nonlinear_gaze = ui.get_nonlinear_gaze();

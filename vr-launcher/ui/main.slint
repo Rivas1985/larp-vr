@@ -140,6 +140,7 @@ export component MainWindow inherits Window {
     // VR Settings
     in-out property <int> display-mode: 0;
     in-out property <int> stereo-mode: 5;
+    in-out property <int> nonlinear-center-index: 0;
     in-out property <int> nonlinear-outer: 0; // 0=Mild (3/4), 1=Strong (1/2), 2=Extreme (1/4)
     in-out property <int> nonlinear-grid: 0;  // 0=Columns (X only), 1=2D Grid (9-tile)
     in-out property <bool> nonlinear-gaze: false;
@@ -471,7 +472,7 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Stereo Projection Mode";
-                            subtitle: root.stereo-mode == 8 ? "Experimental. Requires DLSS, Cheeky box (20-85%; 35% uses custom lighting pass), VRS off and default foveal scale." : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
+                            subtitle: root.stereo-mode == 8 ? "Experimental. Requires DLSS, Cheeky (20-85%), VRS off and Foveal Render Scale off. Restart to apply nonlinear changes." : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
                             ComboBox {
                                 width: 310px;
                                 model: [
@@ -562,8 +563,18 @@ export component MainWindow inherits Window {
                         }
 
                         if root.stereo-mode == 8 : SettingRow {
+                            title: "Nonlinear Center Supersampling";
+                            subtitle: "Scales the DLSS input in the center, up to output resolution on each axis. Higher settings cost more GPU time. Restart to apply.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["100% (Default)", "125%", "150%", "175%"];
+                                current-index <=> root.nonlinear-center-index;
+                            }
+                        }
+
+                        if root.stereo-mode == 8 : SettingRow {
                             title: "Nonlinear Outer Density";
-                            subtitle: "How aggressively to lower resolution outside the fovea. Mild (3/4) keeps the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels.";
+                            subtitle: root.nonlinear-outer == 2 && (root.nonlinear-grid == 1 || root.foveated-dlss-pct < 35) ? "Extreme uses 1/2 outer density here. For 1/4 density, choose Columns with a Cheeky region of at least 35%." : "Reduces peripheral sampling relative to the center. Extreme saves the most pixels and can make edges look softer.";
                             ComboBox {
                                 width: 250px;
                                 model: ["Mild (3/4 Outer)", "Strong (1/2 Outer)", "Extreme (1/4, Exp.)"];

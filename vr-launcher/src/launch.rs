@@ -4,6 +4,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
+fn set_center_scale(cmd: &mut Command, cfg: &LauncherConfig, nonlinear: bool) {
+    if nonlinear {
+        cmd.env("LARP_MR_SUPERSAMPLE", cfg.nonlinear_center_pct().to_string());
+    } else {
+        cmd.env_remove("LARP_MR_SUPERSAMPLE");
+    }
+}
+
 fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
     let bundled = runtime.join("dxc.exe");
     if bundled.is_file() {
@@ -81,6 +89,7 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         .arg(&game_exe)
         .arg("--execute");
 
+    set_center_scale(&mut cmd, cfg, nonlinear);
     // Bundled shaders & upscaler runtimes
     if nonlinear {
         for key in ["LAB","NATIVE_XR","FAST","MIXED","MATCH_CENTER","STOCK_DENSITY","LOGICAL"] {
@@ -257,7 +266,20 @@ fn system_ram_gb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::deferred_lists_for_launch;
+    use super::{deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+
+    #[test]
+    fn center_scale_is_only_passed_to_nonlinear() {
+        let mut cfg = LauncherConfig::default();
+        let mut cmd = Command::new("larp.exe");
+        for (index, value) in [(0, "100"), (1, "125"), (2, "150"), (3, "175"), (4, "100"), (-1, "100")] {
+            cfg.nonlinear_center_index = index;
+            set_center_scale(&mut cmd, &cfg, true);
+            assert_eq!(cmd.get_envs().next(), Some(("LARP_MR_SUPERSAMPLE".as_ref(), Some(value.as_ref()))));
+            set_center_scale(&mut cmd, &cfg, false);
+            assert_eq!(cmd.get_envs().next(), Some(("LARP_MR_SUPERSAMPLE".as_ref(), None)));
+        }
+    }
 
     #[test]
     fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {

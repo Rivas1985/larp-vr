@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+pub const NONLINEAR_CENTER_SCALES: [i32; 4] = [100, 125, 150, 175];
 const FOVEAL_SCALES: [i32; 5] = [0, 67, 77, 85, 100];
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
@@ -130,6 +131,7 @@ pub struct LauncherConfig {
     pub osr_cabin: bool,
     pub pose_export: bool, // LARP_VR_POSE_EXPORT=1
     pub skip_intro: bool,  // -- -skipToIIS
+    pub nonlinear_center_index: i32,
     pub nonlinear_outer: i32, // 0=Mild (3/4), 1=Strong (1/2), 2=Extreme (1/4) -> LARP_MR_OUTER
     pub nonlinear_grid: i32,  // 0=Columns (X only), 1=2D Grid (9-tile) -> LARP_MR_COLUMNS
     pub nonlinear_gaze: bool, // LARP_MR_GAZE=1
@@ -194,6 +196,7 @@ impl Default for LauncherConfig {
             osr_cabin: false,
             pose_export: false,
             skip_intro: true,
+            nonlinear_center_index: 0,
             nonlinear_outer: 0,
             nonlinear_grid: 0,
             nonlinear_gaze: false,
@@ -484,6 +487,10 @@ fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
 }
 
 impl LauncherConfig {
+    pub fn nonlinear_center_pct(&self) -> i32 {
+        NONLINEAR_CENTER_SCALES.get(self.nonlinear_center_index as usize).copied().unwrap_or(100)
+    }
+
     /// The launcher may stay open while F10 saves a change for the next run.
     pub fn sync_rt_preference(&mut self, selected: bool) {
         self.rt_per_eye = if selected == self.rt_per_eye {
@@ -726,6 +733,9 @@ impl LauncherConfig {
         if cfg.stereo_mode == 8 {
             cfg.fps_lock = get_i32(&env, "nonlinear_lock", 1).clamp(0, 2);
         }
+        let center = get_i32(&env, "nonlinear_center_pct", 100);
+        cfg.nonlinear_center_index = NONLINEAR_CENTER_SCALES.iter()
+            .position(|&pct| pct == center).unwrap_or(0) as i32;
         cfg.nonlinear_outer = get_i32(&env, "nonlinear_outer", 0).clamp(0, 2);
         cfg.nonlinear_grid = get_i32(&env, "nonlinear_grid", 0).clamp(0, 1);
         cfg.nonlinear_gaze = get_i32(&env, "nonlinear_gaze", 0) != 0;
@@ -925,6 +935,7 @@ impl LauncherConfig {
                 ("osr_cabin", i32::from(self.osr_cabin).to_string()),
                 ("pose_export", if self.pose_export { "1" } else { "0" }.to_string()),
                 ("skip_intro", if self.skip_intro { "1" } else { "0" }.to_string()),
+                ("nonlinear_center_pct", self.nonlinear_center_pct().to_string()),
                 ("nonlinear_outer", self.nonlinear_outer.clamp(0, 2).to_string()),
                 ("nonlinear_grid", self.nonlinear_grid.clamp(0, 1).to_string()),
                 ("nonlinear_gaze", i32::from(self.nonlinear_gaze).to_string()),
@@ -1069,6 +1080,8 @@ mod tests {
         let mut c = LauncherConfig::load();
         c.install_dir = root;
         c.game_dir.clear();
+        assert_eq!(c.nonlinear_center_pct(), 100);
+        c.nonlinear_center_index = 2;
         assert!(!c.level_recenter && !c.pitched_yaw && !c.osr_cabin && !c.rt_per_eye);
         c.level_recenter = true;
         c.pitched_yaw = true;
@@ -1086,6 +1099,7 @@ mod tests {
         assert_eq!(active["fps_lock"], "1");
         let mut saved = LauncherConfig::load();
         assert_eq!(saved.stereo_mode, 8);
+        assert_eq!(saved.nonlinear_center_pct(), 150);
         assert!(saved.level_recenter && saved.pitched_yaw && saved.osr_cabin && saved.rt_per_eye);
         saved.sync_vr_preferences(5, 1, saved.framegen, 1);
         assert_eq!(saved.framegen, ofa);
