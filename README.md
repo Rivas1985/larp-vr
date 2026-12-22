@@ -9,6 +9,14 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 ---
 
 
+
+## LarpCity VR 0.9.311 (beta, on larp-vr v0.9.31)
+
+Selected fixes from VODKA v0.9.0, on top of larp-vr v0.9.31:
+
+- **RTX 50 (Blackwell): automatic prebuilt ray-tracing compaction is off by default**, as in VODKA v0.9.0, because it caused device loss (#4149, #4322). Compaction also waits while a title copy still reads the structure. `LARP_RT_COMPACT_PREBUILT=1` turns it back on.
+- **Distant building windows no longer stay white or flash at night** (#3340). A barrier now orders the window culling before its indirect draws (#4360 by @BUZZARDGTA, design by @Obuk0). `LARP_WINDOW_FENCE=0` turns it off.
+
 ## LarpCity VR 0.9.271 (beta, on larp-vr v0.9.27)
 
 - **Kestrel Hybrid: car mirrors and cockpit no longer jump sideways.** With **Disable AFW in Vehicle** On (the default), anything in the car closer than 1.35 m (dashboard, pillars, rear-view and side mirrors) now comes from that eye's own last real view, turned with the head, the same bypass PureDark AFW uses. Projecting the other eye moved a mirror's reflection by the mirror's own disparity, so it alternated left and right every frame.
