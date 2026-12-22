@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 static AT_START: OnceLock<bool> = OnceLock::new();
 
 pub fn supported_mode() -> bool {
-    matches!(crate::vr::stereo_mode(), 2 | 3 | 5)
+    matches!(crate::vr::stereo_mode(), 2 | 3 | 5 | 8)
 }
 
 /// Called once inside VR initialization after the saved profile has been applied.
@@ -136,10 +136,10 @@ mod tests {
                 assert!(!crate::list::thin_on());
             }
             crate::vr::set_rt_per_eye(!on);
-            for mode in [6, 3, 5, 2, 4, 7] {
+            for mode in [6, 3, 5, 8, 2, 4, 7] {
                 crate::vr::set_stereo_mode(mode);
                 assert_eq!(enabled_at_launch(), on);
-                assert_eq!(enabled(), on && matches!(mode, 2 | 3 | 5));
+                assert_eq!(enabled(), on && matches!(mode, 2 | 3 | 5 | 8));
             }
             return;
         }
@@ -163,6 +163,8 @@ mod tests {
             ("1", 4, "1", "", "1", "0"),
             ("1", 6, "1", "", "1", "0"),
             ("1", 7, "1", "", "1", "0"),
+            ("1", 8, "", "", "1", "0"),
+            ("1", 8, "1", "", "1", "1"),
         ] {
             let mut profile = format!("stereo_mode = {mode}\n");
             if !pref.is_empty() {

@@ -11,6 +11,68 @@ pub const GAME_EXE: &str = "game_scarlett_master.exe";
 // Keep the runtime IDs independent of the order in the launcher's dropdowns.
 pub const FG_BACKENDS: [i32; 2] = [1, 0]; // OFA, DLSS
 pub const OFA_RESOLUTIONS: [i32; 2] = [25, 50];
+// Index 8 already selects the separate Nonlinear renderer (runtime mode 5).
+pub const ALTERNATE_AER_INDEX: i32 = 9;
+const ALTERNATE_AER_ID: i32 = 8;
+
+// Keep the legacy clamp for unknown IDs. Only an explicit 8 selects Alternate AER.
+fn stereo_index(mode: i32) -> i32 {
+    if mode == ALTERNATE_AER_ID { ALTERNATE_AER_INDEX } else { mode.clamp(0, 7) }
+}
+
+fn stereo_id(index: i32) -> i32 {
+    match index {
+        8 => 5,
+        ALTERNATE_AER_INDEX => ALTERNATE_AER_ID,
+        _ => index.clamp(0, 7),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlternateAer {
+    pub output: i32,
+    pub hybrid: bool,
+    pub resolution: i32,
+}
+
+impl Default for AlternateAer {
+    fn default() -> Self {
+        Self { output: 1, hybrid: false, resolution: 50 }
+    }
+}
+
+impl AlternateAer {
+    fn from_ini(vr: &HashMap<String, String>, previous: Self) -> Self {
+        let value = |key: &str| vr.get(key).and_then(|v| v.parse::<i32>().ok());
+        Self {
+            output: if value("alternate_output").unwrap_or(previous.output) == 2 { 2 } else { 1 },
+            hybrid: vr.get("alternate_hybrid").is_some_and(|v| v == "1"),
+            resolution: if value("alternate_resolution").unwrap_or(previous.resolution) == 25 { 25 } else { 50 },
+        }
+    }
+
+    pub fn output_index(self) -> i32 {
+        2 * i32::from(self.hybrid) + i32::from(self.output == 2)
+    }
+
+    pub fn from_indices(output: i32, resolution: i32) -> Self {
+        Self {
+            output: if matches!(output, 1 | 3) { 2 } else { 1 },
+            hybrid: matches!(output, 2 | 3),
+            resolution: OFA_RESOLUTIONS.get(resolution as usize).copied().unwrap_or(50),
+        }
+    }
+
+    fn merge(&mut self, vr: &HashMap<String, String>, ui: Self) {
+        let saved = Self::from_ini(vr, *self);
+        // The output rate and Hybrid flag are one dropdown choice. Never mix
+        // a new launcher selection with half of a concurrent F10 change.
+        let mode = if ui.output_index() == self.output_index() { saved } else { ui };
+        self.output = mode.output;
+        self.hybrid = mode.hybrid;
+        self.resolution = if ui.resolution == self.resolution { saved.resolution } else { ui.resolution };
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameGeneration {
@@ -74,9 +136,10 @@ pub struct LauncherConfig {
 
     // vr_settings.ini
     pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
-    pub stereo_mode: i32,       // 8 selects the nonlinear build of mode 5
+    pub stereo_mode: i32,       // Launcher index; 8 = Nonlinear, 9 = Alternate AER
     pub reconstruction_framework: i32, // 0=AFW, 1=OSR
     pub framegen: FrameGeneration,
+    pub alternate: AlternateAer,
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3, 3=1/4 (OFA)
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
@@ -145,6 +208,7 @@ impl Default for LauncherConfig {
             stereo_mode: 5,
             reconstruction_framework: 0,
             framegen: FrameGeneration::default(),
+            alternate: AlternateAer::default(),
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
@@ -466,7 +530,8 @@ fn regular_preferences(app: &Path) -> HashMap<String, String> {
     let env = parse_ini_map(&app.join("launcher_env.ini"));
     if env.get("regular_preferences_parked").is_some_and(|s| s == "1") {
         for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend",
-                    "framegen_multiplier", "ofa_resolution"] {
+                    "framegen_multiplier", "ofa_resolution", "alternate_output",
+                    "alternate_hybrid", "alternate_resolution"] {
             if let Some(value) = env.get(key) {
                 vr.insert(key.into(), value.clone());
             }
@@ -493,21 +558,23 @@ impl LauncherConfig {
 
     pub fn sync_vr_preferences(
         &mut self, stereo: i32, selected: i32,
-        framegen: FrameGeneration, kestrel_lock: i32,
+        framegen: FrameGeneration, kestrel_lock: i32, alternate: AlternateAer,
     ) {
         let vr = regular_preferences(&local_app_data_larp());
+        self.alternate.merge(&vr, alternate);
         let previous_mode = self.stereo_mode;
         self.stereo_mode = if stereo == self.stereo_mode {
             vr.get("stereo_mode")
                 .and_then(|v| v.parse::<i32>().ok())
-                .filter(|v| (0..=7).contains(v))
+                .filter(|v| (0..=ALTERNATE_AER_ID).contains(v))
+                .map(stereo_index)
                 .map(|mode| {
                     if mode == 5 && parse_ini_map(&local_app_data_larp().join("launcher_env.ini"))
                         .get("nonlinear_renderer").is_some_and(|v| v == "1") { 8 } else { mode }
                 })
                 .unwrap_or(stereo)
         } else {
-            stereo.clamp(0, 8)
+            stereo.clamp(0, ALTERNATE_AER_INDEX)
         };
         self.reconstruction_framework = if selected == self.reconstruction_framework {
             reconstruction_from(&vr, selected)
@@ -585,9 +652,10 @@ impl LauncherConfig {
             m.get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
         };
         cfg.display_mode = get_i32(&vr, "display_mode", cfg.display_mode).clamp(0, 4);
-        cfg.stereo_mode = get_i32(&vr, "stereo_mode", cfg.stereo_mode).clamp(0, 7);
+        cfg.stereo_mode = stereo_index(get_i32(&vr, "stereo_mode", cfg.stereo_mode));
         cfg.reconstruction_framework = reconstruction_from(&vr, cfg.reconstruction_framework);
         cfg.framegen = FrameGeneration::from_ini(&vr, cfg.framegen);
+        cfg.alternate = AlternateAer::from_ini(&vr, cfg.alternate);
         cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 3);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
@@ -749,6 +817,12 @@ impl LauncherConfig {
         }
 
         let nonlinear = self.stereo_mode == 8;
+        let env_path = app_dir.join("launcher_env.ini");
+        let prev_env = parse_ini_map(&env_path);
+        // The legacy Nonlinear F10 writer can drop unknown VR keys. Restore
+        // them before clearing the parked flag, even when returning via AFW.
+        let restore_alternate = !nonlinear
+            && prev_env.get("regular_preferences_parked").is_some_and(|v| v == "1");
         let active_fg = if nonlinear { FrameGeneration::default() } else { self.framegen };
         let vr_path = app_dir.join("vr_settings.ini");
         let prev_profile = parse_ini_map(&vr_path)
@@ -756,12 +830,9 @@ impl LauncherConfig {
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
 
-        update_ini_preserving(
-            &vr_path,
-            None,
-            &[
+        let mut vr_updates = vec![
                 ("display_mode", self.display_mode.clamp(0, 4).to_string()),
-                ("stereo_mode", if self.stereo_mode == 8 { 5 } else { self.stereo_mode }.to_string()),
+                ("stereo_mode", stereo_id(self.stereo_mode).to_string()),
                 ("reconstruction_framework", (if nonlinear { 0 } else { self.reconstruction_framework }).to_string()),
                 ("framegen_backend", active_fg.backend.to_string()),
                 ("framegen_multiplier", active_fg.multiplier.to_string()),
@@ -799,8 +870,15 @@ impl LauncherConfig {
                 ("perf_overlay", self.perf_overlay.to_string()),
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
                 ("world_scale", format!("{:.2}", self.world_scale)),
-            ],
-        )?;
+        ];
+        if self.stereo_mode == ALTERNATE_AER_INDEX || restore_alternate {
+            vr_updates.extend([
+                ("alternate_output", self.alternate.output.to_string()),
+                ("alternate_hybrid", i32::from(self.alternate.hybrid).to_string()),
+                ("alternate_resolution", self.alternate.resolution.to_string()),
+            ]);
+        }
+        update_ini_preserving(&vr_path, None, &vr_updates)?;
 
         let upscaler = UPSCALERS
             .get(self.upscaler as usize)
@@ -864,8 +942,7 @@ impl LauncherConfig {
             .unwrap_or("default")
             .to_string();
 
-        let env_path = app_dir.join("launcher_env.ini");
-        let prev_legacy = parse_ini_map(&env_path)
+        let prev_legacy = prev_env
             .get("graphics_preset")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
@@ -911,8 +988,11 @@ impl LauncherConfig {
                 ("framegen_backend", self.framegen.backend.to_string()),
                 ("framegen_multiplier", self.framegen.multiplier.to_string()),
                 ("ofa_resolution", self.framegen.ofa_resolution.to_string()),
+                ("alternate_output", self.alternate.output.to_string()),
+                ("alternate_hybrid", i32::from(self.alternate.hybrid).to_string()),
+                ("alternate_resolution", self.alternate.resolution.to_string()),
                 ("nonlinear_lock", if self.stereo_mode == 8 { self.fps_lock.clamp(0, 2).to_string() }
-                    else { parse_ini_map(&env_path).get("nonlinear_lock").cloned().unwrap_or_else(|| "1".into()) }),
+                    else { prev_env.get("nonlinear_lock").cloned().unwrap_or_else(|| "1".into()) }),
                 ("nonlinear_renderer", i32::from(self.stereo_mode == 8).to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
@@ -989,6 +1069,121 @@ mod tests {
     }
 
     #[test]
+    fn alternate_aer_keeps_legacy_modes_and_merges_live_f10_changes() {
+        for mode in 0..=7 { assert_eq!(stereo_index(mode), mode); }
+        assert_eq!(stereo_index(8), ALTERNATE_AER_INDEX);
+        assert_eq!(stereo_index(9), 7);
+        assert_eq!(stereo_index(-1), 0);
+        let Some((root, path)) = isolated_preferences("alternate") else { return };
+        update_ini_preserving(&path, None, &[
+            ("stereo_mode", "5".into()), ("ofxr_mode", "2".into()), ("fps_lock", "2".into()),
+            ("framegen_backend", "1".into()), ("framegen_multiplier", "3".into()),
+            ("ofa_resolution", "25".into()),
+        ]).unwrap();
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        let aer = cfg.framegen;
+        assert_eq!(cfg.alternate, AlternateAer::default());
+        cfg.save().unwrap();
+        assert!(!parse_ini_map(&path).contains_key("alternate_output"));
+        assert!(!parse_ini_map(&path).contains_key("alternate_hybrid"));
+        // F10 enabled the mode while the launcher was open.
+        update_ini_preserving(&path, None, &[
+            ("stereo_mode", "8".into()), ("alternate_output", "2".into()),
+            ("alternate_resolution", "25".into()),
+        ]).unwrap();
+        cfg.sync_vr_preferences(5, 0, aer, 2, cfg.alternate);
+        assert_eq!(cfg.stereo_mode, ALTERNATE_AER_INDEX);
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(1, 0));
+        // F10 selects Hybrid 2x while the launcher changes just resolution.
+        update_ini_preserving(&path, None, &[("alternate_hybrid", "1".into())]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(1, 1));
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(3, 1));
+        cfg.save().unwrap();
+        // F10 selects Hybrid 1x and 25%. The launcher explicitly chooses OFA 2x.
+        // Both components come from the dropdown, the independent size from F10.
+        update_ini_preserving(&path, None, &[
+            ("alternate_output", "1".into()), ("alternate_resolution", "25".into()),
+        ]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(1, 1));
+        assert_eq!(cfg.alternate, AlternateAer::from_indices(1, 0));
+        cfg.save().unwrap();
+        update_ini_preserving(&path, None, &[("alternate_resolution", "50".into())]).unwrap();
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, AlternateAer::from_indices(0, 0));
+        assert_eq!(cfg.alternate, AlternateAer::default());
+        cfg.save().unwrap();
+        for (index, output, hybrid) in [(0, "1", "0"), (1, "2", "0"), (2, "1", "1"), (3, "2", "1")] {
+            for size in 0..=1 {
+                let ui = AlternateAer::from_indices(index, size);
+                cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 2, ui);
+                cfg.save_for_mode(true).unwrap();
+                let saved = LauncherConfig::load();
+                assert_eq!(saved.stereo_mode, ALTERNATE_AER_INDEX);
+                assert_eq!(saved.alternate, ui);
+                assert_eq!(saved.alternate.output_index(), index);
+                assert_eq!((saved.framegen, saved.fps_lock), (aer, 2));
+                let ini = parse_ini_map(&path);
+                assert_eq!(ini["stereo_mode"], "8");
+                assert_eq!(ini["ofxr_mode"], "2");
+                assert_eq!(ini["alternate_output"], output);
+                assert_eq!(ini["alternate_hybrid"], hybrid);
+            }
+        }
+        // Nonlinear and Alternate have distinct launcher indices but share the INI.
+        cfg.sync_vr_preferences(8, 0, aer, 1, cfg.alternate);
+        cfg.save().unwrap();
+        assert_eq!(parse_ini_map(&path)["stereo_mode"], "5");
+        assert_eq!(LauncherConfig::load().stereo_mode, 8);
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, aer, 1, cfg.alternate);
+        cfg.save().unwrap();
+        let saved = LauncherConfig::load();
+        assert_eq!(saved.stereo_mode, ALTERNATE_AER_INDEX);
+        assert_eq!(saved.framegen, aer);
+        assert_eq!(saved.alternate, cfg.alternate);
+        update_ini_preserving(&path, None, &[
+            ("alternate_output", "4".into()), ("alternate_resolution", "75".into()), ("alternate_hybrid", "2".into()),
+        ]).unwrap();
+        assert_eq!(LauncherConfig::load().alternate, AlternateAer::default());
+    }
+
+    #[test]
+    fn alternate_aer_survives_nonlinear_f10_and_a_return_via_regular_afw() {
+        let Some((root, path)) = isolated_preferences("alternate-nonlinear") else { return };
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        let hybrid = AlternateAer::from_indices(3, 0); // Hybrid 2x, 25%
+        cfg.sync_vr_preferences(ALTERNATE_AER_INDEX, 0, cfg.framegen, 1, hybrid);
+        cfg.save().unwrap();
+        cfg.sync_vr_preferences(8, 0, cfg.framegen, 1, hybrid);
+        cfg.save().unwrap();
+
+        // Simulate the legacy F10 writer dropping the three unrecognized keys.
+        let original = fs::read_to_string(&path).unwrap();
+        let filtered = original.lines()
+            .filter(|line| !line.trim_start().starts_with("alternate_"))
+            .collect::<Vec<_>>().join("
+");
+        fs::write(&path, filtered).unwrap();
+        let mut resumed = LauncherConfig::load();
+        resumed.install_dir = cfg.install_dir;
+        resumed.game_dir.clear();
+        assert_eq!(resumed.stereo_mode, 8);
+        assert_eq!(resumed.alternate, hybrid);
+
+        resumed.sync_vr_preferences(5, 0, resumed.framegen, 1, resumed.alternate);
+        resumed.save().unwrap();
+        let ini = parse_ini_map(&path);
+        assert_eq!(ini["alternate_output"], "2");
+        assert_eq!(ini["alternate_hybrid"], "1");
+        assert_eq!(ini["alternate_resolution"], "25");
+        let regular = LauncherConfig::load();
+        assert_eq!(regular.stereo_mode, 5);
+        assert_eq!(regular.alternate, hybrid);
+    }
+
+    #[test]
     fn framegen_choices_match_backend_ids_and_reject_dlss_4x() {
         for (index, backend) in [(0, 1), (1, 0)] {
             for idx in 0..3 {
@@ -1038,14 +1233,14 @@ mod tests {
         assert_eq!(cfg.framegen, FrameGeneration { multiplier: 3, ..FrameGeneration::default() });
 
         for fg in [FrameGeneration::from_indices(1, 1, 1), FrameGeneration::from_indices(0, 2, 0)] {
-            cfg.sync_vr_preferences(5, 1, fg, 1);
+            cfg.sync_vr_preferences(5, 1, fg, 1, cfg.alternate);
             cfg.save_for_mode(true).unwrap();
             let saved = LauncherConfig::load();
             assert_eq!(saved.framegen, fg);
             assert_eq!(saved.fps_lock, fg.multiplier - 1);
         }
         let ofa = cfg.framegen;
-        cfg.sync_vr_preferences(7, 1, ofa, 1);
+        cfg.sync_vr_preferences(7, 1, ofa, 1, cfg.alternate);
         cfg.save_for_mode(false).unwrap();
         let hybrid = LauncherConfig::load();
         assert_eq!(hybrid.framegen, ofa);
@@ -1055,7 +1250,7 @@ mod tests {
             ("framegen_backend", "1".into()), ("framegen_multiplier", "3".into()),
             ("ofa_resolution", "75".into()),
         ]).unwrap();
-        cfg.sync_vr_preferences(7, 1, ofa, 1);
+        cfg.sync_vr_preferences(7, 1, ofa, 1, cfg.alternate);
         cfg.save().unwrap();
         let saved = LauncherConfig::load();
         assert_eq!(saved.stereo_mode, 2);
@@ -1075,9 +1270,9 @@ mod tests {
         c.osr_cabin = true;
         c.rt_per_eye = true;
         let ofa = FrameGeneration { backend: 1, multiplier: 4, ofa_resolution: 25 };
-        c.sync_vr_preferences(5, 1, ofa, 1);
+        c.sync_vr_preferences(5, 1, ofa, 1, c.alternate);
         c.save().unwrap();
-        c.sync_vr_preferences(8, 1, ofa, 2);
+        c.sync_vr_preferences(8, 1, ofa, 2, c.alternate);
         c.save().unwrap();
         let active = parse_ini_map(&path);
         for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend"] {
@@ -1087,7 +1282,7 @@ mod tests {
         let mut saved = LauncherConfig::load();
         assert_eq!(saved.stereo_mode, 8);
         assert!(saved.level_recenter && saved.pitched_yaw && saved.osr_cabin && saved.rt_per_eye);
-        saved.sync_vr_preferences(5, 1, saved.framegen, 1);
+        saved.sync_vr_preferences(5, 1, saved.framegen, 1, saved.alternate);
         assert_eq!(saved.framegen, ofa);
         assert_eq!(saved.reconstruction_framework, 1);
         assert_eq!(saved.fps_lock, 3);

@@ -148,6 +148,9 @@ export component MainWindow inherits Window {
     private property <bool> aer-osr: root.aer-reconstruction && root.reconstruction-framework == 1;
     in-out property <int> framegen-backend-idx: 1; // OFA, DLSS
     in-out property <int> framegen-multiplier-idx: 0; // 2x, 3x, 4x
+    private property <bool> alternate-aer: root.stereo-mode == 9;
+    in-out property <int> alternate-output-idx: 0;
+    in-out property <int> alternate-resolution-idx: 1;
     in-out property <int> ofa-resolution-idx: 1;
     in-out property <int> dlss-fg-mult: 0; // Kestrel Hybrid
     in-out property <int> vfov: 80;
@@ -171,7 +174,7 @@ export component MainWindow inherits Window {
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
     in-out property <bool> rt-per-eye: false;
-    private property <bool> show-rt-per-eye: root.stereo-mode == 2 || root.stereo-mode == 3 || root.stereo-mode == 5;
+    private property <bool> show-rt-per-eye: root.aer-reconstruction || root.stereo-mode == 3 || root.alternate-aer;
     in-out property <int> console-profile: 0;
     in-out property <int> perf-overlay: 1;
     in-out property <int> ipd-tenths: 630; // 63.0 mm
@@ -366,7 +369,7 @@ export component MainWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 6px;
-                                ActionButton {
+                                if !root.alternate-aer : ActionButton {
                                     width: 108px;
                                     label: root.has-puredark ? "AFW ✓" : "Install AFW";
                                     fill: root.has-puredark ? Theme.green-fill : Theme.panel-alt;
@@ -471,7 +474,13 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Stereo Projection Mode";
-                            subtitle: root.stereo-mode == 8 ? "Experimental. Requires DLSS, Cheeky box (20-85%; 35% uses custom lighting pass), VRS off and default foveal scale." : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
+                            subtitle: root.alternate-aer
+                                ? (root.alternate-output-idx >= 2
+                                    ? "Hybrid combines game motion vectors with optical flow."
+                                    : "OFA interpolates the missing view between two renders of the same eye.")
+                                : root.stereo-mode == 8
+                                    ? "Experimental. Requires DLSS, Cheeky box (20-85%; 35% uses custom lighting pass), VRS off and default foveal scale."
+                                    : "AER + PureDark AFW + DLSS FG is recommended on NVIDIA RTX 40/50 GPUs.";
                             ComboBox {
                                 width: 310px;
                                 model: [
@@ -483,9 +492,30 @@ export component MainWindow inherits Window {
                                     "AER + Reconstruction + FrameGen",
                                     "Kestrel Hybrid",
                                     "Kestrel Hybrid + DLSS FG",
-                                    "Nonlinear AFW + DLSS FG"
+                                    "Nonlinear AFW + DLSS FG",
+                                    "Alternate AER (OFXR)"
                                 ];
                                 current-index <=> root.stereo-mode;
+                            }
+                        }
+
+                        if root.alternate-aer : SettingRow {
+                            title: "AER Output";
+                            subtitle: "1x fills the missing eye. 2x also inserts an intermediate stereo pair.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["OFA 1x", "OFA 2x", "Hybrid 1x", "Hybrid 2x"];
+                                current-index <=> root.alternate-output-idx;
+                            }
+                        }
+
+                        if root.alternate-aer : SettingRow {
+                            title: "OFA Resolution";
+                            subtitle: "Optical flow uses the Medium preset.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["25%", "50%"];
+                                current-index <=> root.alternate-resolution-idx;
                             }
                         }
 
@@ -652,7 +682,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer : SettingRow {
                             title: "Disable AFW Up Close (On Foot)";
                             subtitle: "Keeps real eye image inside this distance for close-up hands/weapons in PureDark AFW.";
                             ComboBox {
@@ -662,7 +692,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer : SettingRow {
                             title: "Disable AFW in Vehicle (Cockpit & Mirrors)";
                             subtitle: "Independent 1.35 m real-eye bypass only while driving (keeps interior & mirrors stable without affecting on-foot).";
                             CheckBox {
@@ -671,7 +701,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer : SettingRow {
                             title: "Mirror & Reflection Fix (Experimental)";
                             subtitle: "PureDark AFW & Kestrel Hybrid. Keeps mirrors, windshields, and reflections from jumping sideways in the reconstructed eye.";
                             ComboBox {
