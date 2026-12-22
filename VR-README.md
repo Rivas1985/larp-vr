@@ -28,6 +28,8 @@ In the launcher's VR page, select **AER + Reconstruction** (mode 2) or **AER + R
 
 OSR comes with this build. Keep `ofxr_osr.dll` and `RealVR.ini` beside `larp.exe`. No separate OFXR installation, OpenXR layer or PureDark provider is needed for OSR. The [OSR source and offline build instructions](vr-package/osr/src/README.md) are included. It receives the same HUD-free color, raw motion and depth as the AFW input. After two continuous alternating frames, check `vr.log` for `history=0x7` and `osr=true`. Gaps restart the history. During warm-up the worker displays real eyes.
 
+**F10 → VR → AER motion recovery** is an experimental live setting for AFW, OSR and Alternate AER with DLSS Super Resolution. It starts on. Toggle it in a fixed scene while following a moving object. The renderer retries same-eye motion only where the usual camera reprojection failed, both raw vectors exist, and neighbouring pixels agree in depth and motion. The first-person cabin correction stays independent. Compare the outline of the object and the background as they separate. The switch leaves the native AFW and OSR inputs unchanged.
+
 For **Alternate AER (OFXR)** (mode 8), select **AER Output** on the VR page of the launcher or in F10. The simulation advances on every eye render. Each eye has its own optical flow history. The runtime keeps the real eye at the target time, fills the other eye from its previous and next real images, and adds the HUD afterward. This requires one later eye render to complete the stereo image. The headset receives each eye's render orientation for timewarp.
 
 - **OFA 1x** and **Hybrid 1x** complete one stereo image per game frame. Existing profiles keep their OFA selection.

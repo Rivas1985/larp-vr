@@ -48,6 +48,10 @@ fn depth_at(view: &View, metres: f64, scale: f64) -> f32 {
     (view.to_clip[3][2] / (metres * scale) - view.to_clip[2][2]) as f32
 }
 
+pub(super) fn limit(view: &View) -> f32 {
+    depth_at(view, 1.35, f64::from(crate::vr::world_scale()))
+}
+
 // Called immediately after CS_FixLeft. Reuse its root layout and the
 // second half of the same descriptor slot. No readback or depth copy.
 pub(super) fn record(
@@ -78,7 +82,7 @@ pub(super) fn record(
         size: [pc.ren_w, pc.ren_h],
         scale: [pc.mv_scale_x, pc.mv_scale_y],
         locked: depth_at(current, 0.6, scale),
-        limit: depth_at(current, 1.35, scale),
+        limit: limit(current),
         jitter,
         history_offset: pc.history_offset,
     };
