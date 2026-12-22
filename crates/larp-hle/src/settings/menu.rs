@@ -205,6 +205,13 @@ enum VrRow {
     AimEye,
     HandMarkers,
     DpadMod,
+    WeaponForward,
+    WeaponUp,
+    WeaponRight,
+    WeaponPitch,
+    WeaponYaw,
+    WeaponRoll,
+    WeaponReset,
     Recenter,
     WorldScale,
     HudScale,
@@ -238,6 +245,13 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::AimEye,
     VrRow::HandMarkers,
     VrRow::DpadMod,
+    VrRow::WeaponForward,
+    VrRow::WeaponUp,
+    VrRow::WeaponRight,
+    VrRow::WeaponPitch,
+    VrRow::WeaponYaw,
+    VrRow::WeaponRoll,
+    VrRow::WeaponReset,
     VrRow::Recenter,
     VrRow::AfwNear,
     VrRow::AfwNearVeh,
@@ -272,6 +286,26 @@ const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::ThrottleMirror,
     VrRow::PacingTrace,
 ];
+
+/// LarpCity VR weapon calibration rows: (field, step). Millimetres for the first three,
+/// degrees for the rest; the range is `vr::WEAPON_CALIB_LIMITS[field]`.
+fn weapon_field(r: VrRow) -> Option<(usize, i32)> {
+    Some(match r {
+        VrRow::WeaponForward => (0, 2),
+        VrRow::WeaponUp => (1, 2),
+        VrRow::WeaponRight => (2, 2),
+        VrRow::WeaponPitch => (3, 1),
+        VrRow::WeaponYaw => (4, 1),
+        VrRow::WeaponRoll => (5, 2),
+        _ => return None,
+    })
+}
+
+fn weapon_choices(field: usize, step: i32) -> Vec<String> {
+    let lim = larp_gpu::vr::WEAPON_CALIB_LIMITS[field];
+    let unit = if field < 3 { "mm" } else { "deg" };
+    (-lim / step..=lim / step).map(|i| format!("{:+} {unit}", i * step)).collect()
+}
 
 fn fg_option_selected() -> bool {
     larp_gpu::vr::afw_fg_selected()
@@ -522,6 +556,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::HandMarkers => vec!["Off".into(), "On".into()],
         VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
+        VrRow::WeaponReset => vec!["Reset This Weapon".into()],
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+            let (field, step) = weapon_field(r).unwrap();
+            weapon_choices(field, step)
+        }
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) }).collect(),
         VrRow::Sharpening => VR_SHARP_STEPS.iter().map(|&v| format!("{:.0}%", v * 100.0)).collect(),
@@ -607,6 +646,12 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
         VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
         VrRow::Recenter => 0,
+        VrRow::WeaponReset => 0,
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+            let (field, step) = weapon_field(r).unwrap();
+            let lim = vr::WEAPON_CALIB_LIMITS[field];
+            ((vr::current_calib_field(field) + lim) / step).max(0) as usize
+        }
         VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
         VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
         VrRow::Sharpening => nearest_idx(VR_SHARP_STEPS, vr::sharpness()),
@@ -877,6 +922,20 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HandMarkers => vr::set_hand_markers(idx != 0),
         VrRow::DpadMod => vr::set_dpad_mod_mode(idx as u32),
         VrRow::Recenter => vr::recenter(),
+        VrRow::WeaponReset => {
+            s.menu.note = Some(if vr::reset_current_calib() {
+                "This weapon's calibration was reset."
+            } else {
+                "Hold a weapon in your right hand first."
+            }.to_owned());
+        }
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+            let (field, step) = weapon_field(r).unwrap();
+            let lim = vr::WEAPON_CALIB_LIMITS[field];
+            if !vr::set_current_calib_field(field, idx as i32 * step - lim) {
+                s.menu.note = Some("Hold a weapon in your right hand first.".to_owned());
+            }
+        }
         VrRow::WorldScale => vr::set_world_scale(VR_SCALE_STEPS[idx.min(VR_SCALE_STEPS.len() - 1)]),
         VrRow::HudScale => vr::set_hud_scale(VR_HUD_STEPS[idx.min(VR_HUD_STEPS.len() - 1)]),
         VrRow::Sharpening => vr::set_sharpness(VR_SHARP_STEPS[idx.min(VR_SHARP_STEPS.len() - 1)]),
@@ -893,7 +952,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             crate::modesty::set_enabled(on);
         }
     }
-    if !matches!(r, VrRow::Recenter) {
+    if !matches!(r, VrRow::Recenter | VrRow::WeaponReset) && weapon_field(r).is_none() {
         vr::save_settings();
     }
 }
@@ -927,6 +986,13 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
         VrRow::HybridReflect => ("Mirror & reflection fix", "PureDark AFW and Kestrel Hybrid. Keeps mirrors, windshields, reflections, and highlights from jumping sideways in the reconstructed eye by matching them to that eye's own last view. Debug tints fixed pixels magenta and unmatched pixels cyan."),
         VrRow::HybridDebug => ("Kestrel debug view", "Diagnosis of halos in Kestrel Hybrid. No reconstruction: both eyes show the newest real view (flat, no 3D); a halo that stays comes from the upscaler or the game, not Kestrel. Color paths: red/blue = fringe/hole stretched from the side, magenta/cyan = fringe/hole from this eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass; untinted = direct projection."),
+        VrRow::WeaponForward => ("Weapon: Forward", "Calibrates the weapon in your right hand: moves it along the forearm (+ = away from the wrist). Hold the weapon while adjusting; it changes live and is saved for this weapon model only."),
+        VrRow::WeaponUp => ("Weapon: Up", "Moves the weapon in your right hand up or down relative to the hand (+ = toward the back of the hand). Saved for this weapon model only."),
+        VrRow::WeaponRight => ("Weapon: Right", "Moves the weapon in your right hand sideways (+ = to the right). Saved for this weapon model only."),
+        VrRow::WeaponPitch => ("Weapon: Pitch", "Tilts the muzzle of the weapon in your right hand (+ = up). Saved for this weapon model only."),
+        VrRow::WeaponYaw => ("Weapon: Yaw", "Turns the muzzle of the weapon in your right hand left or right (+ = right). Saved for this weapon model only."),
+        VrRow::WeaponRoll => ("Weapon: Roll", "Rolls the weapon in your right hand around the barrel (+ = clockwise seen from behind). Saved for this weapon model only."),
+        VrRow::WeaponReset => ("Weapon: Reset", "Clears the calibration of the weapon in your right hand, back to the default grip."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
         VrRow::FgBackend => ("Frame Generation", "Generates intermediate frames after stereo reconstruction."),
@@ -1073,6 +1139,8 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
+    /// LarpCity VR: the weapon calibration value before a live edit, restored on BACK.
+    weapon_orig: Option<usize>,
 }
 
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
@@ -1597,6 +1665,7 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = vr_choices(s, row).len().max(1);
+        let live = weapon_field(row).is_some();
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
@@ -1606,6 +1675,19 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
             vr_apply(s, row, e);
         } else if act & BACK != 0 {
             s.menu.edit = None;
+            if live {
+                // Weapon calibration previews live; BACK restores the value it had.
+                if let Some(orig) = s.menu.weapon_orig.take() {
+                    vr_apply(s, row, orig);
+                }
+            }
+        }
+        if live {
+            if let Some(e) = s.menu.edit.filter(|_| act & (UP | LEFT | DOWN | RIGHT) != 0) {
+                vr_apply(s, row, e);
+            } else if act & CONFIRM != 0 {
+                s.menu.weapon_orig = None;
+            }
         }
         return;
     }
@@ -1618,7 +1700,9 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        if matches!(row, VrRow::Recenter) {
+        if matches!(row, VrRow::WeaponReset) {
+            vr_apply(s, row, 0);
+        } else if matches!(row, VrRow::Recenter) {
             larp_gpu::vr::recenter();
             s.menu.note = Some(if larp_gpu::vr::level_recenter() {
                 "Recenter requested. Look forward with tracking active."
@@ -1626,7 +1710,9 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
                 "VR view recentered."
             }.to_owned());
         } else {
-            s.menu.edit = Some(vr_current_idx(s, row));
+            let idx = vr_current_idx(s, row);
+            s.menu.weapon_orig = weapon_field(row).map(|_| idx);
+            s.menu.edit = Some(idx);
         }
     } else if act & BACK != 0 {
         close(s);

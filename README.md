@@ -10,6 +10,10 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 
 
+## LarpCity VR 0.9.312 (beta, on larp-vr v0.9.31)
+
+- **Weapon calibration (F10 > VR > Weapon: Forward / Up / Right / Pitch / Yaw / Roll / Reset).** Hold a weapon in your right hand, open F10 and adjust it until it sits right in your hand. Changes show live while you scroll, BACK restores the old value and CONFIRM keeps the new one. Each weapon model keeps its own calibration in `%LOCALAPPDATA%\larp\weapon_calibration.ini`, so a rifle and a pistol can each be set once. The aim follows the calibrated weapon.
+
 ## LarpCity VR 0.9.311 (beta, on larp-vr v0.9.31)
 
 Selected fixes from VODKA v0.9.0, on top of larp-vr v0.9.31:

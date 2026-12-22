@@ -25,6 +25,8 @@ pub(crate) fn prewarm_hybrid() {
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
+mod weapon_calib;
+pub use weapon_calib::{note_weapon_in_hand, current_weapon, weapon_calib, current_calib_field, set_current_calib_field, reset_current_calib, FIELDS as WEAPON_CALIB_FIELDS, LIMITS as WEAPON_CALIB_LIMITS};
 mod center;
 
 pub fn level_recenter() -> bool {
