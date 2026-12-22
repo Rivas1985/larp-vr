@@ -104,6 +104,8 @@ fn sync_framegen_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_framegen_backend_idx(index(&config::FG_BACKENDS, fg.backend));
     ui.set_framegen_multiplier_idx(fg.multiplier - 2);
     ui.set_ofa_resolution_idx(index(&config::OFA_RESOLUTIONS, fg.ofa_resolution));
+    ui.set_alternate_output_idx(cfg.alternate.output_index());
+    ui.set_alternate_resolution_idx(index(&config::OFA_RESOLUTIONS, cfg.alternate.resolution));
     ui.set_dlss_fg_mult(i32::from(cfg.fps_lock == 2));
 }
 
@@ -112,11 +114,14 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
         ui.get_framegen_backend_idx(), ui.get_framegen_multiplier_idx(),
         ui.get_ofa_resolution_idx(),
     );
+    let alternate = config::AlternateAer::from_indices(
+        ui.get_alternate_output_idx(), ui.get_alternate_resolution_idx(),
+    );
     cfg.sync_rt_preference(ui.get_rt_per_eye());
     ui.set_rt_per_eye(cfg.rt_per_eye);
     cfg.sync_vr_preferences(
         ui.get_stereo_mode(), ui.get_reconstruction_framework(),
-        framegen, ui.get_dlss_fg_mult() + 1,
+        framegen, ui.get_dlss_fg_mult() + 1, alternate,
     );
     ui.set_stereo_mode(cfg.stereo_mode);
     ui.set_reconstruction_framework(cfg.reconstruction_framework);

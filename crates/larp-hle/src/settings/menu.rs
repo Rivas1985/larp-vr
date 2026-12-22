@@ -150,6 +150,14 @@ fn nearest_u32(steps: &[u32], val: u32) -> usize {
 // Runtime IDs and values in the same display order as the VR launcher.
 const VR_FG_BACKENDS: &[u32] = &[1, 0]; // OFA, DLSS
 const VR_OFA_RESOLUTIONS: &[u32] = &[25, 50];
+const VR_ALTERNATE_OUTPUTS: &[(&str, u32, bool)] = &[
+    ("OFA 1x", 1, false), ("OFA 2x", 2, false),
+    ("Hybrid 1x", 1, true), ("Hybrid 2x", 2, true),
+];
+// Alternate AER has its own saved mode. The optional nonlinear entry is
+// still a launcher flag on mode 5, appended after the standard projections.
+const ALTERNATE_AER_INDEX: usize = 8;
+const NONLINEAR_INDEX: usize = ALTERNATE_AER_INDEX + 1;
 
 #[derive(Clone, Copy, Debug)]
 enum VrRow {
@@ -159,6 +167,7 @@ enum VrRow {
     Resolution,
     StereoMode,
     ReconstructionFramework,
+    AlternateOutput,
     NonlinearOuter,
     NonlinearGrid,
     NonlinearGaze,
@@ -209,6 +218,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::DisplayMode,
     VrRow::StereoMode,
     VrRow::ReconstructionFramework,
+    VrRow::AlternateOutput,
     VrRow::NonlinearOuter,
     VrRow::NonlinearGrid,
     VrRow::NonlinearGaze,
@@ -270,18 +280,19 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
     let osr = reconstruction && larp_gpu::vr::osr_selected();
     let pd_afw = reconstruction && !osr;
     let hybrid = larp_gpu::vr::hybrid_selected();
+    let alternate = larp_gpu::vr::alternate_selected();
     if page == VR_ADV_PAGE {
         return VR_ADV_ROWS
             .iter()
             .copied()
             .filter(|row| match row {
-                VrRow::HybridFill => !hybrid && !osr,
-                VrRow::CameraPrediction => !osr,
+                VrRow::HybridFill => !hybrid && !osr && !alternate,
+                VrRow::CameraPrediction => !osr && !alternate,
                 VrRow::RtPerEye => larp_gpu::xr::supported_mode(),
                 VrRow::RtHistoryFix | VrRow::RtReflHistory => {
                     !larp_gpu::xr::supported_mode() || !larp_gpu::vr::rt_per_eye()
                 }
-                    _ => true,
+                _ => true,
             })
             .collect();
     }
@@ -293,11 +304,12 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .copied()
         .filter(|row| match row {
             VrRow::ReconstructionFramework => reconstruction,
+            VrRow::AlternateOutput => alternate,
             VrRow::OfxrMode => !aer,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
             VrRow::FgBackend => mode == 5,
             VrRow::FgHalfLock => fg_on,
-            VrRow::OfaResolution => mode == 5 && backend == 1,
+            VrRow::OfaResolution => alternate || (mode == 5 && backend == 1),
             VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw || hybrid,
             VrRow::HybridReflect => pd_afw || hybrid,
             VrRow::HybridDebug => hybrid,
@@ -378,6 +390,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
                 "AER + Reconstruction + FrameGen".into(),
                 "Kestrel Hybrid".into(),
                 "Kestrel Hybrid + DLSS FG".into(),
+                "Alternate AER (OFXR)".into(),
             ];
             if nonlinear_available() {
                 modes.push("Nonlinear AFW + DLSS FG (Restart)".into());
@@ -398,6 +411,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "On (Eye-Tracked)".into(),
         ],
         VrRow::ReconstructionFramework => vec!["AFW".into(), "OSR".into()],
+        VrRow::AlternateOutput => VR_ALTERNATE_OUTPUTS.iter().map(|&(label, _, _)| label.into()).collect(),
         VrRow::OfxrMode => vec![
             "Auto (DLSS-FG)".into(),
             "DLSS-FG (Optical Flow)".into(),
@@ -534,12 +548,16 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         }),
         VrRow::StereoMode => {
             if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
-                8
+                NONLINEAR_INDEX
             } else {
-                (vr::stereo_mode() as usize).min(7)
+                (vr::stereo_mode() as usize).min(ALTERNATE_AER_INDEX)
             }
         }
         VrRow::ReconstructionFramework => vr::reconstruction_framework() as usize,
+        VrRow::AlternateOutput => {
+            let mode = (vr::framegen::alternate_output(), vr::framegen::alternate_hybrid());
+            VR_ALTERNATE_OUTPUTS.iter().position(|&(_, output, hybrid)| (output, hybrid) == mode).unwrap_or(0)
+        }
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::NonlinearOuter => launcher_env_i32("nonlinear_outer", 0).clamp(0, 2) as usize,
         VrRow::NonlinearGrid => launcher_env_i32("nonlinear_grid", 0).clamp(0, 1) as usize,
@@ -556,6 +574,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
         VrRow::FgBackend => nearest_u32(VR_FG_BACKENDS, vr::framegen::backend()),
+        VrRow::OfaResolution if vr::alternate_selected() => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::alternate_resolution()),
         VrRow::OfaResolution => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::ofa_resolution()),
         VrRow::FgHalfLock if vr::stereo_mode() == 5 => vr::framegen::multiplier().saturating_sub(2) as usize,
         VrRow::FgHalfLock => usize::from(vr::fps_lock_mode() == 2),
@@ -692,14 +711,14 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             return;
         }
         VrRow::StereoMode => {
-            if idx == 8 {
+            if idx == NONLINEAR_INDEX {
                 if !nonlinear_available() {
                     return;
                 }
                 vr::set_stereo_mode(5);
                 set_launcher_nonlinear_flag(true);
                 s.menu.note = Some("Nonlinear AFW saved — restart from the launcher to apply.".to_owned());
-            } else {
+            } else if idx <= ALTERNATE_AER_INDEX {
                 if nonlinear_available() {
                     set_launcher_nonlinear_flag(false);
                 }
@@ -771,7 +790,18 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             vr::set_tracked_hands(idx as u32);
         }
         VrRow::FgBackend => vr::framegen::set_backend(VR_FG_BACKENDS[idx.min(VR_FG_BACKENDS.len() - 1)]),
-        VrRow::OfaResolution => vr::framegen::set_ofa_resolution(VR_OFA_RESOLUTIONS[idx.min(VR_OFA_RESOLUTIONS.len() - 1)]),
+        VrRow::AlternateOutput => {
+            let &(_, output, hybrid) = VR_ALTERNATE_OUTPUTS.get(idx).unwrap_or(&VR_ALTERNATE_OUTPUTS[0]);
+            vr::framegen::set_alternate_mode(output, hybrid);
+        }
+        VrRow::OfaResolution => {
+            let resolution = VR_OFA_RESOLUTIONS[idx.min(VR_OFA_RESOLUTIONS.len() - 1)];
+            if vr::alternate_selected() {
+                vr::framegen::set_alternate_resolution(resolution);
+            } else {
+                vr::framegen::set_ofa_resolution(resolution);
+            }
+        }
         VrRow::FgHalfLock if vr::stereo_mode() == 5 => {
             vr::framegen::set_multiplier(idx as u32 + 2);
             if vr::framegen::backend() == 0 { vr::set_fps_lock_mode(idx as u32 + 1); }
@@ -864,7 +894,13 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
+        VrRow::StereoMode if larp_gpu::vr::alternate_selected() => ("Stereo Projection", if larp_gpu::vr::framegen::alternate_hybrid() {
+            "Hybrid combines game motion vectors with optical flow."
+        } else {
+            "OFA interpolates the missing view between two renders of the same eye."
+        }),
         VrRow::StereoMode => ("Stereo Projection", "AER alternates eyes. Select AFW or OSR under Reconstruction Framework. FrameGen adds intermediate stereo pairs."),
+        VrRow::AlternateOutput => ("AER Output", "1x fills the missing eye. 2x also inserts an intermediate stereo pair."),
         VrRow::ReconstructionFramework => ("Reconstruction Framework", "Switch between AFW and OSR during play. Reconstruction history warms up again. FrameGen settings stay the same."),
         VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
         VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
@@ -2867,10 +2903,10 @@ mod tests {
         set_launcher_nonlinear_flag(true);
         vr_apply(s, VrRow::StereoMode, 5);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
-        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), 8);
+        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), NONLINEAR_INDEX);
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze)));
-        vr_apply(s, VrRow::StereoMode, 8);
+        vr_apply(s, VrRow::StereoMode, NONLINEAR_INDEX);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
         assert_eq!(launcher_env_i32("nonlinear_renderer", 0), 1);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
@@ -2878,7 +2914,7 @@ mod tests {
         assert_eq!(vr_current_idx(s, VrRow::ReconstructionFramework), 1);
         vr_apply(s, VrRow::ReconstructionFramework, 0);
         assert_eq!(vr_current_idx(s, VrRow::StereoMode), 5);
-        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), 8);
+        assert_eq!(vr_choices(s, VrRow::StereoMode).len(), NONLINEAR_INDEX);
         set_launcher_nonlinear_flag(false);
         assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains("reconstruction_framework = 0\n"));
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
@@ -2947,6 +2983,77 @@ mod tests {
         )));
         vr_apply(s, VrRow::StereoMode, 3);
         assert_eq!(vr::ofxr_mode(), 1);
+    }
+
+    #[test]
+    fn alternate_aer_menu_keeps_independent_output_and_resolution_across_restart() {
+        use larp_gpu::vr;
+        use std::{env, fs, process};
+        const CHILD: &str = "LARP_TEST_ALTERNATE_AER_MENU";
+        let Some(root) = env::var_os(CHILD) else {
+            let root = env::temp_dir().join(format!("larp-alternate-aer-{}", process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("larp")).unwrap();
+            fs::write(root.join("larp/vr_settings.ini"),
+                "stereo_mode = 7\nofxr_mode = 2\nfps_lock = 2\nframegen_backend = 1\nframegen_multiplier = 3\n\
+                 ofa_resolution = 50\n").unwrap();
+            for phase in ["legacy", "reload"] {
+                let output = process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, &root)
+                    .env("LARP_TEST_ALTERNATE_PHASE", phase)
+                    .env("LOCALAPPDATA", &root)
+                    .env("LARP_VR", "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"),
+                    "{phase}: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+            }
+            fs::remove_dir_all(root).unwrap();
+            return;
+        };
+        assert_eq!(env::var_os("LOCALAPPDATA").unwrap(), root);
+        assert!(vr::active());
+        let mut s = open_menu();
+        s.menu.page = VR_PAGE;
+        let legacy = env::var("LARP_TEST_ALTERNATE_PHASE").unwrap() == "legacy";
+        if legacy {
+            assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 7);
+            assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::AlternateOutput)));
+            s.menu.cursor[VR_PAGE] = vr_rows_for(VR_PAGE).iter().position(|r| matches!(r, VrRow::StereoMode)).unwrap();
+            for action in [CONFIRM, RIGHT, CONFIRM] {
+                act_on_vr(&mut s, VR_PAGE, action);
+            }
+        }
+        assert!(vr::alternate_selected());
+        assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 8);
+        assert_eq!(vr_choices(&s, VrRow::StereoMode)[8], "Alternate AER (OFXR)");
+        assert_eq!(vr_choices(&s, VrRow::AlternateOutput), ["OFA 1x", "OFA 2x", "Hybrid 1x", "Hybrid 2x"]);
+        let rows = vr_rows_for(VR_PAGE);
+        assert!(rows.windows(3).any(|w| matches!(w, [VrRow::StereoMode, VrRow::AlternateOutput, VrRow::OfaResolution])));
+        assert!(!rows.iter().any(|r| matches!(r, VrRow::ReconstructionFramework | VrRow::OfxrMode |
+            VrRow::FgBackend | VrRow::FgHalfLock | VrRow::AfwNear | VrRow::AfwNearVeh | VrRow::HybridReflect)));
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
+        if legacy {
+            assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), 0);
+            assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 1);
+            for (idx, output, hybrid) in [(1, 2, false), (2, 1, true), (0, 1, false), (3, 2, true)] {
+                vr_apply(&mut s, VrRow::AlternateOutput, idx);
+                assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), idx);
+                assert_eq!(vr::framegen::alternate_output(), output);
+                assert_eq!(vr::framegen::alternate_hybrid(), hybrid);
+                assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfaResolution)));
+                assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 1);
+            }
+            vr_apply(&mut s, VrRow::OfaResolution, 0);
+        }
+        assert_eq!(vr_current_idx(&s, VrRow::AlternateOutput), 3);
+        assert_eq!(vr_current_idx(&s, VrRow::OfaResolution), 0);
+        let saved = fs::read_to_string(std::path::PathBuf::from(root).join("larp/vr_settings.ini")).unwrap();
+        for entry in ["stereo_mode = 8", "alternate_output = 2", "alternate_hybrid = 1", "alternate_resolution = 25",
+            "framegen_multiplier = 3", "ofa_resolution = 50", "ofxr_mode = 2"] {
+            assert!(saved.lines().any(|line| line == entry), "missing {entry}");
+        }
     }
 
     #[test]

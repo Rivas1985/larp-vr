@@ -2,7 +2,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
+use crate::config::{ALTERNATE_AER_INDEX, GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
 fn set_center_scale(cmd: &mut Command, cfg: &LauncherConfig, nonlinear: bool) {
     if nonlinear {
@@ -38,7 +38,7 @@ fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
 
 fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, preference: i32) -> &'static str {
     // Per-eye RT needs the camera from the title's recording thread.
-    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5) {
+    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5 | ALTERNATE_AER_INDEX) {
         return "0";
     }
     match preference {
@@ -266,7 +266,7 @@ fn system_ram_gb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+    use super::{ALTERNATE_AER_INDEX, deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
 
     #[test]
     fn center_scale_is_only_passed_to_nonlinear() {
@@ -284,15 +284,15 @@ mod tests {
     #[test]
     fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {
         for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
-            for mode in [2, 3, 5] {
+            for mode in [2, 3, 5, ALTERNATE_AER_INDEX] {
                 assert_eq!(deferred_lists_for_launch(true, mode, true, preference), "0");
                 assert_eq!(deferred_lists_for_launch(true, mode, false, preference), saved);
             }
             for fix in [false, true] {
-                for mode in [0, 1, 4, 6, 7] {
+                for mode in [0, 1, 4, 6, 7, 8] {
                     assert_eq!(deferred_lists_for_launch(true, mode, fix, preference), saved);
                 }
-                for mode in 0..=7 {
+                for mode in 0..=ALTERNATE_AER_INDEX {
                     assert_eq!(deferred_lists_for_launch(false, mode, fix, preference), saved);
                 }
             }

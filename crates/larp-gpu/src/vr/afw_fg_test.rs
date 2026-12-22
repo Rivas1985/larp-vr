@@ -186,6 +186,7 @@ fn combined_gpu_readback() {
                 reset: false,
                 depth: Some(depth.clone()),
                 motion: if hybrid && !restaurant { None } else { Some(mv.clone()) },
+                motion_stamp: None,
                 motion_scale: [1.; 2],
                 jitter: [0.; 2],
                 vectors_jittered: false,
@@ -275,7 +276,7 @@ fn combined_gpu_readback() {
                     SharedFrame {
                         color: views[i].clone(), ui: None, format: DXGI_FORMAT_R10G10B10A2_UNORM,
                         width: w, height: h, depth: Some(if fresh { d.clone() } else { old.clone() }),
-                        live_fov_rad: Some(d.fov_rad), stamped_q: None, is_gen: false,
+                        live_fov_rad: Some(d.fov_rad), stamped_q: None, is_gen: false, alternate_input: None,
                         fence_val: seq + u64::from(fresh), pose_ms: seq * 28, slot: i,
                     }
                 });

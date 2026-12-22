@@ -413,6 +413,7 @@ mod tests {
             reset: false,
             depth: None,
             motion: None,
+            motion_stamp: None,
             motion_scale: [1.; 2],
             jitter: [0.; 2],
             vectors_jittered: false,
