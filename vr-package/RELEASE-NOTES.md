@@ -1,32 +1,34 @@
-## LARP VR v0.9.32
+## LARP VR v0.9.33
 
-Thanks to **Tigermaster (@tig3rmast3r)** for Alternate AER, OSR improvements, motion recovery and scene controls, and to the [VODKA v0.9.0 contributors](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) for the optimizations adapted in this release, including @akaydesu for AVX2 scanning and @Davery239 for reducing diagnostics overhead.
+Thanks to **Tigermaster (@tig3rmast3r)** for the headset roll and OSR improvements in [#38](https://github.com/egaliTechnology/larp-vr/pull/38) and [#39](https://github.com/egaliTechnology/larp-vr/pull/39).
 
-### Redesigned in-game settings
+### Stereo and OSR
 
-Press **F10** to open the updated menu in either renderer. Smoother text, an underlined active tab and a brighter selected row make it easier to see where you are. Status badges distinguish settings that apply immediately from those that require a restart. The layout keeps the existing controller navigation, shortcuts and slider positions.
+- **Headset tilt** now rotates the line between the eyes in geometric stereo. This helps nearby objects stay aligned when you tilt your head toward either shoulder. Both the standard and nonlinear renderers include the change.
+- **OSR** checks motion on both sides of thin depth edges to reduce bright streaks around fences and poles. When suitable motion data is available, it also handles nearby scenery and tracked hands moving independently outside vehicles.
 
-### Less CPU work during rendering
+### Shadows, memory and diagnostics
 
-- Both renderers use AVX2 to scan for changed memory ranges when available, with a scalar fallback.
-- The renderer calculates reusable draw and dispatch flags when building a pipeline. Decisions that depend on the current VR mode still happen at draw time.
-- Descriptor prefetching brings upcoming GPU resource information into the CPU cache earlier. Set `LARP_STAND_PREFETCH=0` before launch to disable it for comparison.
-- Release builds skip a texture lookup used only for diagnostics.
+- Five local shadow shaders now coordinate work across the full tile to address dark square artifacts.
+- The renderer discards expired buffer records, rechecks available texture upload space after an allocation failure and releases replaced frame generation buffers outside the pool lock.
+- Slow-frame logs now flag whether DLSS Super Resolution, Ray Reconstruction or frame generation resources were created during the interval.
 
-These are selected changes from VODKA v0.9.0. OpenXR timing, frame generation scheduling and rendering mode defaults are unchanged. The memory scan was faster in isolated tests. In-game FPS gains have not been measured.
+### Optional hair color fix
 
-### Install or update
+For intermittent hair color flashes, close the launcher and run **Launch-Hair-Test.cmd**. It captures hair color data earlier for that session. Open **LarpVRLauncher.exe** normally to return to the default. This option does not reposition hair geometry.
 
-Download **larp-vr-v0.9.32-standalone-win64.zip** for the full Windows installation, including the launcher, standard renderer, nonlinear renderer and runtime files. The launcher alone does not include the new menu or optimizations.
+These changes draw on [VODKA v0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) and [Leila v2.2](https://github.com/tshadofr/Leila/tree/8c58ecf). See [renderer checks and credits](https://github.com/egaliTechnology/larp-vr/blob/v0.9.33/vr-package/Renderer-checks.md).
 
-1. Close the game and launcher. Back up any customized `bindings.ini` and `RealVR.ini` files.
-2. Extract the entire ZIP into a new folder or over your existing installation. Restore custom bindings and configuration as needed. Keep your saves and shader cache.
+### Full Windows install or update
+
+1. Download **larp-vr-v0.9.33-standalone-win64.zip**. The launcher alone cannot update the renderers, shaders or OSR provider.
+2. Close the game and launcher. Back up customized `bindings.ini` and `RealVR.ini` files. Extract the entire ZIP into a new folder or over your existing installation, then restore custom configuration as needed. Keep your saves and shader cache.
 3. Open **LarpVRLauncher.exe**, select your game folder and launch VR.
 
-**PureDark AFW** is available under **AER + Reconstruction** or **AER + Reconstruction + FrameGen**. Select **AFW** under **Reconstruction Framework** and choose **DLSS FrameGen** if desired. Use **Install AFW** for the separate plugin if it is missing.
+For **PureDark AFW**, choose **AER + Reconstruction** or **AER + Reconstruction + FrameGen**, then select **AFW** under **Reconstruction Framework**. Choose **DLSS FrameGen** for frame generation. Use **Install AFW** if the separate plugin is missing.
 
-### Testing
+### Verification
 
-Offline checks covered F10 at three scales, controller navigation, AFW with DLSS Frame Generation, OSR, OFA, Hybrid and six nonlinear sampling layouts at 3840 × 3552. Live headset motion and frame pacing still need verification.
+Offline tests covered stereo geometry, both OSR submission paths, AFW with DLSS Frame Generation, OFA, Hybrid and six nonlinear sampling layouts at 3840 × 3552. Live headset alignment and the visual results in game still need verification.
 
-[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.31...v0.9.32) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.32/vr-package/NONLINEAR.md)
+[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.32...v0.9.33) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.33/vr-package/NONLINEAR.md)

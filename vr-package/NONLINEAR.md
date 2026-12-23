@@ -8,14 +8,14 @@ Choose this experimental mode in the launcher. Changes apply on restart. Use DLS
 
 ## Rebuilding the separate renderer
 
-The standard renderer and launcher build from the main release tag. For the nonlinear executable use a separate clean checkout of commit [e74fdc0](https://github.com/egaliTechnology/larp-vr/commit/e74fdc04ff5bd6bc7274f9da48b973105c8af1d2) with the [nonlinear source patch](https://github.com/egaliTechnology/larp-vr/releases/download/v0.9.32/larp-vr-v0.9.32-nonlinear-source.patch) from this release. Use the repository Windows build prerequisites and ensure the DirectX Shader Compiler is on PATH.
+The standard renderer and launcher build from the main release tag. For the nonlinear executable use a separate clean checkout of commit [e74fdc0](https://github.com/egaliTechnology/larp-vr/commit/e74fdc04ff5bd6bc7274f9da48b973105c8af1d2) with the [nonlinear source patch](https://github.com/egaliTechnology/larp-vr/releases/download/v0.9.33/larp-vr-v0.9.33-nonlinear-source.patch) from this release. Use the repository Windows build prerequisites and ensure the DirectX Shader Compiler is on PATH.
 
 ```powershell
-git apply --check ../larp-vr-v0.9.32-nonlinear-source.patch
-git apply ../larp-vr-v0.9.32-nonlinear-source.patch
+git apply --check ../larp-vr-v0.9.33-nonlinear-source.patch
+git apply ../larp-vr-v0.9.33-nonlinear-source.patch
 cargo --config 'profile.lab.inherits="release"' --config 'profile.lab.lto=false' --config 'profile.lab.codegen-units=16' --config 'profile.lab.incremental=true' --config 'profile.lab.debug=0' build --profile lab --locked --bin larp
 ```
 
 Use the released nonlinear folder for the matching runtime assets. The lighting generator in the patched checkout under tools/mr-lighting requires corresponding original shader inputs to regenerate the lighting variants. The release includes the compiled variants and matching keys.
 
-For packaging, pass the verified v0.9.32 standalone ZIP to the standard checkout's Build-Standalone-Zip.ps1 as `-NonlinearPackage`. To supply a newer matched runtime, also pass `-NonlinearBuild` pointing to a folder containing larp.exe and lights. Only the executable and matched lighting files are copied from that folder. The launcher and standard runtime build separately.
+For packaging, pass the verified v0.9.33 standalone ZIP to the standard checkout's Build-Standalone-Zip.ps1 as `-NonlinearPackage`. To supply a newer matched runtime, also pass `-NonlinearBuild` pointing to a folder containing larp.exe and lights. Only the executable and matched lighting files are copied from that folder. The launcher and standard runtime build separately.

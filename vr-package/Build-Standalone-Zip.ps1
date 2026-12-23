@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.9.32",
+    [string]$Version = "v0.9.33",
     [string]$OutDir = "dist",
     [switch]$IncludeOpenXRLoader,
     [string]$NonlinearPackage,
@@ -84,6 +84,8 @@ Copy-Item (Join-Path $repo "vr-package\Install-Over-LarpCity.cmd") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Uninstall-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "VR-README.md") $stage -Force
 Copy-Item (Join-Path $PSScriptRoot "RELEASE-NOTES.md") $stage -Force
+Copy-Item (Join-Path $PSScriptRoot "Launch-Hair-Test.cmd") $stage -Force
+Copy-Item (Join-Path $PSScriptRoot "Renderer-checks.md") $stage -Force
 
 Copy-Item (Join-Path $repo "vr-package\Install-PureDark-AFW.cmd") $stage -Force
 Copy-Item (Join-Path $repo "LICENSE") $stage -Force
