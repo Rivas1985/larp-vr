@@ -9,8 +9,9 @@ bool larp_departed_foreground(float2 ndc, float z, float2 offset, bool stereo, o
     bool departed = false;
     donor = 0;
     [unroll] do {
-        if (!(z > SkyDepth && z < LockedDepth) || !original_is_adjacent()) break;
-        if (history_ray_unchanged(ndc,z) && length(offset) <= 1) break;
+        const bool free_near = larp_free_near(z);
+        if (!(z > SkyDepth && (z < LockedDepth || free_near)) || !original_is_adjacent()) break;
+        if (!free_near && history_ray_unchanged(ndc,z) && length(offset) <= 1) break;
         const float4 q = mul(float4(ndc,z,1), BackwardSource);
         if (!all(isfinite(q)) || q.w <= 1e-8) break;
         const float2 p = (q.xy/q.w * float2(.5,-.5) + .5) * DepthSize - SourceDejitter;
@@ -36,6 +37,39 @@ bool larp_departed_foreground(float2 ndc, float z, float2 offset, bool stereo, o
             donor = q.xy/q.w * float2(.5,-.5) + .5;
     } while (false);
     return departed;
+}
+
+// The stereo splat can cover one extra colour column before the same
+// edge reaches the destination depth grid. Retain the old eye's actual
+// pixel only when both depths and the measured N1 land on that same pixel.
+bool larp_static_seam(float2 src, float z, float2 dst, float2 ndc, float2 donor, float old_z) {
+    bool still = false;
+    [unroll] do {
+        const uint required = 256u | 512u | 262144u;
+        if ((Flags & required) != required || (Flags & (4096u|8192u)) != 0 ||
+            !original_is_adjacent() || SceneState[uint2(4,0)] == 0) break;
+#ifdef XRFG_LARP_CABIN
+        if ((Flags & CabinFlag) != 0) break;
+#endif
+        const float2 scale = float2(ColorSize)/DepthSize;
+        const float2 pixel = floor(dst*scale);
+        if (any(floor(donor*scale)!=pixel)) break;
+        const float4 bg = mul(float4(ndc,old_z,1),BackwardHistory);
+        const float4 fg = mul(float4(ndc,z,1),BackwardHistory);
+        if (bg.w<=1e-8 || fg.w<=1e-8 ||
+            any(abs((bg.xy/bg.w-ndc)*ColorSize)>=1) ||
+            any(abs((fg.xy/fg.w-ndc)*ColorSize)>=1)) break;
+        const int2 t = int2(floor(src-SourceDejitter));
+        if (any(t<0) || any(t>=int2(DepthSize))) break;
+        const float depth = SourceDepth.Load(int3(t,0));
+        if (!isfinite(depth) || abs(depth-z)>DepthTolerance*z+FarDepth) break;
+        const int2 a = t + int2(CurrentHistoryData[15].xy);
+        uint w,h; AdjacentMotion.GetDimensions(w,h);
+        if (any(a<0) || any(a>=int2(w,h))) break;
+        const float2 mv = AdjacentMotion.Load(int3(a,0))*CurrentHistoryData[14].xy;
+        still = all(isfinite(mv)) && all(floor((src+mv)*scale)==pixel);
+    } while (false);
+    return still;
 }
 
 // A depth edge in the old eye may belong entirely to the background.
@@ -80,12 +114,53 @@ bool larp_hidden_history(float2 ndc, uint word, float2 matched, float near_z,
     return keep;
 }
 
+// The old colour may contain an antialiased foreground edge on a
+// background depth texel. Keep that blend only when both sides travel
+// together. Use the same composed eye interval on both sides so neither
+// head rotation nor the stereo baseline alone triggers a rejection.
+bool larp_coherent_edge(int2 center, float z, float foreground, float2 toward) {
+    bool coherent = false;
+    [unroll] do {
+        if (any(MotionScale == 0) || !all(isfinite(MotionScale)) ||
+            SceneState[uint2(4,0)] == 0 || !original_is_adjacent() ||
+            z <= SkyDepth || foreground >= LockedDepth || length(toward) < .25) break;
+#ifdef XRFG_LARP_CABIN
+        if ((Flags & CabinFlag) != 0) break;
+#endif
+        const int2 step = int2(round(toward * (HaloRadius / max(abs(toward.x),abs(toward.y)))));
+        int2 hi = center + step;
+        int2 lo = center - step;
+        if (any(hi < 0) || any(hi >= int2(DepthSize)) || any(lo < 0) || any(lo >= int2(DepthSize))) break;
+        float back = HistoryDepth.Load(int3(lo,0));
+        if (abs(back-z) > DepthTolerance * max(back,z) + FarDepth) {
+            lo = clamp(center,int2(0,0),int2(DepthSize)-1);
+            back = HistoryDepth.Load(int3(lo,0));
+        }
+        float front = HistoryDepth.Load(int3(hi,0));
+        // A thin foreground may span only the first texel across the edge.
+        if (abs(front-foreground) > DepthTolerance * max(front,foreground) + FarDepth) {
+            hi = center + int2(round(normalize(toward)));
+            front = HistoryDepth.Load(int3(hi,0));
+        }
+        if (!isfinite(front) || !isfinite(back) || back <= SkyDepth || front >= LockedDepth ||
+            front <= back * EdgeRatio + FarDepth ||
+            abs(back-z) > DepthTolerance * max(back,z) + FarDepth ||
+            abs(front-foreground) > DepthTolerance * max(front,foreground) + FarDepth) break;
+        const float2 a = PreviousEyeMotion.Load(int3(lo,0));
+        const float2 b = PreviousEyeMotion.Load(int3(hi,0));
+        if (!all(isfinite(a)) || !all(isfinite(b)) || any(max(abs(a),abs(b)) >= 65504)) break;
+        const float2 delta = (a-b)*MotionScale;
+        coherent = dot(delta,delta) <= 1.0; // one depth texel over two AER publications
+    } while (false);
+    return coherent;
+}
+
 // Only rescue an already matched sample vetoed by the history halo test.
 // A missing foreground splat can be a jitter phase, not a moving edge.
 // Check both depths for camera travel, then test the current foreground
 // in the *source* eye, accounting for its own stereo disparity.
 bool larp_still_edge(float2 ndc, float2 depth_pixel, float2 at_scene, uint word,
-                     float z, float foreground, float2 toward) {
+                     float z, float foreground, float2 toward, bool history_only) {
     bool still = false;
     LARP_GATE(1u);
     [unroll] do {
@@ -96,30 +171,68 @@ bool larp_still_edge(float2 ndc, float2 depth_pixel, float2 at_scene, uint word,
             SceneState[uint2(4,0)] == 0 || z <= SkyDepth) break;
 
         const float2 scale = float2(ColorSize) / float2(DepthSize);
-        const float tolerance = 0.125; // output pixels, also covers half-float roundoff
+        // A small head turn moves both sides of a stationary edge. Bound
+        // their relative motion separately from the common camera shift.
+        // All limits are in output pixels, independent of render scale.
+        const float tolerance = 0.125;
         LARP_GATE(2u);
-        if (length((at_scene - depth_pixel) * scale) > tolerance) break;
-        LARP_GATE(3u);
         const float4 bg = mul(float4(ndc,z,1), BackwardHistory);
         const float4 fg = mul(float4(ndc,foreground,1), BackwardHistory);
-        if (!all(isfinite(bg)) || !all(isfinite(fg)) || bg.w <= 1e-8 || fg.w <= 1e-8 ||
-            length((bg.xy/bg.w - ndc) * 0.5 * float2(ColorSize)) > tolerance ||
-            length((fg.xy/fg.w - ndc) * 0.5 * float2(ColorSize)) > tolerance) break;
+        if (!all(isfinite(bg)) || !all(isfinite(fg)) || bg.w <= 1e-8 || fg.w <= 1e-8) break;
+        const float2 shift = (at_scene - depth_pixel) * scale;
+        const float2 back = (bg.xy/bg.w - ndc) * float2(.5,-.5) * ColorSize;
+        const float2 front = (fg.xy/fg.w - ndc) * float2(.5,-.5) * ColorSize;
+        // Expand only where both normal paths would leave a hole. Keep
+        // the original limits when a reliable current colour is available.
+        bool micro = history_only && length(shift-back) <= .5 && max(length(back),length(front)) <= 1.5 &&
+                     length(front-back) <= .35;
+#ifdef XRFG_LARP_CABIN
+        micro = micro && (Flags & CabinFlag) == 0;
+#endif
+        if (!micro) {
+            if (length(shift) > tolerance) break;
+            LARP_GATE(3u);
+            if (max(length(back),length(front)) > tolerance) break;
+        }
 
         // Look just inside the occluder, away from mixed edge texels.
         LARP_GATE(4u);
-        if (length(toward) < 0.25) break;
+        if (!micro && length(toward) < 0.25) break;
         const float2 probe = floor(at_scene - HistoryDejitter) + 0.5 + HistoryDejitter +
-                             toward + normalize(toward);
-        const float2 uv = probe / float2(DepthSize);
+                             toward + toward/max(length(toward),.25);
+        const float2 uv = (probe - (micro ? front / scale : 0)) / float2(DepthSize);
         const float4 src = mul(float4(uv * float2(2,-2) + float2(-1,1), foreground, 1), BackwardSource);
         if (!all(isfinite(src)) || src.w <= 1e-8) break;
-        const int2 t = int2(floor((src.xy/src.w * float2(.5,-.5) + .5) * DepthSize - SourceDejitter));
+        int2 t = int2(floor((src.xy/src.w * float2(.5,-.5) + .5) * DepthSize - SourceDejitter));
         if (any(t < 0) || any(t >= int2(DepthSize))) break;
-        const float depth = SourceDepth.Load(int3(t,0));
+        float depth = SourceDepth.Load(int3(t,0));
         const float expected = src.z/src.w;
-        if (!isfinite(depth) || depth <= SkyDepth || depth >= LockedDepth ||
-            abs(depth - expected) > DepthTolerance * max(depth, expected) + FarDepth) break;
+        // A thin pole can miss the probe entirely between jitter phases.
+        // In that case check the actual current ray through the matched
+        // background. It must see that surface or a stationary occluder.
+        [branch] if (length(toward) < .25 || !isfinite(depth) || depth <= SkyDepth ||
+                    abs(depth - expected) > DepthTolerance * max(depth, expected) + FarDepth) {
+            if (!micro) break;
+            const float4 ray = mul(float4(ndc,z,1), BackwardSource);
+            if (!all(isfinite(ray)) || ray.w <= 1e-8) break;
+            t = int2(floor((ray.xy/ray.w * float2(.5,-.5) + .5) * DepthSize - SourceDejitter));
+            if (any(t < 0) || any(t >= int2(DepthSize))) break;
+            depth = SourceDepth.Load(int3(t,0));
+            if (depth < (ray.z/ray.w)*(1-DepthTolerance)-FarDepth) break;
+            // A stationary background vector alone cannot validate a
+            // departed foreground. If the ray is exposed, require the
+            // current image to corroborate the old colour as well.
+            [branch] if (depth <= (ray.z/ray.w)*(1+DepthTolerance)+FarDepth) {
+                const float2 ray_uv = ray.xy/ray.w * float2(.5,-.5) + .5;
+                const float3 now = SourceColor.SampleLevel(LinearClamp,ray_uv,0).rgb;
+                const float3 then = sample_nearest(HistoryColor,at_scene/DepthSize).rgb;
+                if (any(abs(now-then) > .08)) break;
+            }
+            const float4 visible = mul(float4(ndc,depth,1),BackwardHistory);
+            if (!all(isfinite(visible)) || visible.w <= 1e-8 ||
+                length((visible.xy/visible.w-bg.xy/bg.w)*.5*ColorSize) > .35) break;
+        }
+        if (!isfinite(depth) || depth <= SkyDepth || depth >= LockedDepth) break;
 
         // Compare the raw N1 vector against the exact source -> old peer camera.
         // The LARP field is colour-aligned. Jitter affects addresses only.
@@ -135,8 +248,8 @@ bool larp_still_edge(float2 ndc, float2 depth_pixel, float2 at_scene, uint word,
         if (!all(isfinite(old)) || old.w <= 1e-8) break;
         const float2 camera = (old.xy/old.w - xy) * float2(.5,-.5) * DepthSize;
         const float2 residual = raw * CurrentHistoryData[14].xy - camera;
-        still = length(residual * scale) <= tolerance;
-        LARP_GATE(still ? 7u : 6u);
+        still = length(residual * scale) <= (micro ? .375 : tolerance);
+        LARP_GATE(still ? (micro ? 13u : 7u) : 6u);
     } while (false);
     return still;
 }
