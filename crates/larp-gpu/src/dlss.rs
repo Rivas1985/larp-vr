@@ -1469,6 +1469,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::host::note_feature(if packed.is_some() { crate::host::MADE_RR } else { crate::host::MADE_SR });
     if packed.is_none() {
         // Count successful SR creation (including standby) from the start
         // of the request, so a slow NGX call cannot hide a quick fallback.

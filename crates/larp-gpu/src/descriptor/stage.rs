@@ -3134,7 +3134,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3821,7 +3821,7 @@ mod tests {
     }
 
     // Production table, range index, staging heap and list order are process globals.
-    fn run_isolated(test: &str) -> bool {
+    pub(crate) fn run_isolated(test: &str) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;

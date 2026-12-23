@@ -2724,6 +2724,9 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        if self.desc.dimension != BUFFER && crate::hairtables::enabled() {
+            crate::hairtables::forget(std::ptr::from_ref(self) as usize);
+        }
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {

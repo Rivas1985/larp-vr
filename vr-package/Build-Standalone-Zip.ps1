@@ -93,6 +93,24 @@ $shadersSrc = Join-Path $repo "target\shader-replace"
 if (-not (Test-Path $shadersSrc)) { throw "Missing $shadersSrc - run cargo build --release --bin larp first" }
 Copy-Item $shadersSrc (Join-Path $stage "shader-replace") -Recurse -Force
 
+# These five local-shadow programs are shared by both projections. Never replace
+# the entire nonlinear shader directory, which also has projection-specific code.
+if ($NonlinearPackage) {
+    $shared = Join-Path $stage 'nonlinear\shader-replace'
+    $sources = Join-Path $repo 'shaders\replace'
+    foreach ($id in '002e93a6cc2aa355','07c93bfb77fecebb','0e64f14fae060d04','96ccb14ef981fd85','dbdbf36298727135') {
+        foreach ($ext in 'interface','views') {
+            $name = "$id.compute.$ext"
+            if ((Get-FileHash (Join-Path $shadersSrc $name)).Hash -ne (Get-FileHash (Join-Path $shared $name)).Hash) {
+                throw "Incompatible nonlinear shadow binding metadata for $name"
+            }
+        }
+        Copy-Item -LiteralPath (Join-Path $shadersSrc "$id.compute.dxil") -Destination $shared -Force
+        Copy-Item -LiteralPath (Join-Path $sources "$id.compute.hlsl") -Destination $shared -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $sources 'trace_shadow_rays.hlsli') -Destination $shared -Force
+}
+
 # Bundled DirectX 12 Agility SDK (D3D12Core.dll)
 $d3dSrc = Join-Path $repo "target\release\D3D12"
 if (Test-Path $d3dSrc) {

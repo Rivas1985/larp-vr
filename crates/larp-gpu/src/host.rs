@@ -2047,6 +2047,31 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     }
 }
 
+// Snapshot transient hair table rows before a later frame can reuse their backing memory.
+// Same mapped upload and source validation as deferred footprint copies (Leila v2.2).
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+}
+
+// Associate rare feature creation events with the corresponding slow present interval.
+// Keep the render thread free of extra locks, strings and timestamp queries.
+static FEATURE_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) const MADE_SR: u32 = 1;
+pub(crate) const MADE_RR: u32 = 2;
+pub(crate) const MADE_FG: u32 = 4;
+
+pub(crate) fn note_feature(event: u32) {
+    if hitch_threshold_us() != 0 {
+        FEATURE_EVENTS.fetch_or(event, Ordering::Relaxed);
+    }
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -17413,6 +17438,7 @@ impl Meter {
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
+        let features = if thresh == 0 { 0 } else { FEATURE_EVENTS.swap(0, Ordering::Relaxed) };
         let [copies, back] = if thresh != 0 {
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
@@ -17445,6 +17471,9 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
+                    created_dlss_sr = features & MADE_SR != 0,
+                    created_dlss_rr = features & MADE_RR != 0,
+                    created_framegen = features & MADE_FG != 0,
                     "hitch: frame interval exceeded threshold"
                 );
                 #[cfg(feature = "diagnostics")]

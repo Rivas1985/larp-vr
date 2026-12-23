@@ -8843,6 +8843,15 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if crate::hairtables::enabled()
+            && p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
+            && let Some(&Root::Table(first)) = self.compute.first()
+        {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle).and_then(|_| crate::descriptor::view(handle))
+            }));
+        }
         if !crate::rr::ready() {
             return;
         }

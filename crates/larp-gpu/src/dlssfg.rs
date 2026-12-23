@@ -811,7 +811,10 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         "frame generation: copies of the frame's depth and motion vectors made"
     );
     if let Some(index) = replace {
-        pool[index] = made.clone();
+        // Releasing the displaced D3D12 resources may enter the driver.
+        let old = std::mem::replace(&mut pool[index], made.clone());
+        drop(pool);
+        drop(old);
     } else {
         pool.push(made.clone());
     }
@@ -2164,6 +2167,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         }
     };
     FEATURES.fetch_add(1, Relaxed);
+    crate::host::note_feature(crate::host::MADE_FG);
     *held(&FSR_RUNS) = Some(context.provider.clone());
     tracing::info!(
         picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -2204,6 +2208,7 @@ fn make_ngx_dlss_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option
         return None;
     }
     FEATURES.fetch_add(1, Relaxed);
+    crate::host::note_feature(crate::host::MADE_FG);
     tracing::info!(
         picture = format_args!("{}x{} format {}", made.picture.0, made.picture.1, made.picture.2),
         render = format_args!("{}x{}", made.render[0], made.render[1]),
