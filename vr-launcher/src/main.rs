@@ -60,6 +60,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_dlss_nr_mode(cfg.dlss_nr_mode);
     ui.set_dlss_nr_style(cfg.dlss_nr_style);
     ui.set_rt_mode(cfg.rt_mode);
+    ui.set_hair_sync(cfg.hair_sync);
     ui.set_rt_per_eye(cfg.rt_per_eye);
     ui.set_console_profile(cfg.console_profile);
     ui.set_perf_overlay(cfg.perf_overlay);
@@ -117,7 +118,9 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
     let alternate = config::AlternateAer::from_indices(
         ui.get_alternate_output_idx(), ui.get_alternate_resolution_idx(),
     );
+    cfg.sync_hair_preference(ui.get_hair_sync());
     cfg.sync_rt_preference(ui.get_rt_per_eye());
+    ui.set_hair_sync(cfg.hair_sync);
     ui.set_rt_per_eye(cfg.rt_per_eye);
     cfg.sync_vr_preferences(
         ui.get_stereo_mode(), ui.get_reconstruction_framework(),
@@ -503,6 +506,21 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 });
             });
+        });
+    }
+
+    // Refresh on opening Graphics without discarding an unsaved checkbox change.
+    {
+        let ui_weak = ui.as_weak();
+        let cfg = cfg.clone();
+        ui.on_refresh_hair_sync(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut c = cfg.lock().unwrap();
+            let selected = ui.get_hair_sync();
+            if selected == c.hair_sync {
+                c.sync_hair_preference(selected);
+                ui.set_hair_sync(c.hair_sync);
+            }
         });
     }
 

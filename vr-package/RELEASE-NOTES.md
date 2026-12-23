@@ -15,7 +15,7 @@ Thanks to **Tigermaster (@tig3rmast3r)** for the headset roll and OSR improvemen
 
 ### Optional hair color fix
 
-For intermittent hair color flashes, close the launcher and run **Launch-Hair-Test.cmd**. It captures hair color data earlier for that session. Open **LarpVRLauncher.exe** normally to return to the default. This option does not reposition hair geometry.
+For intermittent hair color flashes, enable **Hair Synchronization** in the launcher under **Graphics & Advanced**, or switch it during play under **F10 → VR Adv**. It applies to new hair color uploads immediately and saves your preference for both renderers. The default is off. This option does not reposition hair geometry. If you installed the earlier v0.9.33 build, download the full ZIP again to update both renderers and the launcher. You can remove the old **Launch-Hair-Test.cmd** shortcut.
 
 These changes draw on [VODKA v0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) and [Leila v2.2](https://github.com/tshadofr/Leila/tree/8c58ecf). See [renderer checks and credits](https://github.com/egaliTechnology/larp-vr/blob/v0.9.33/vr-package/Renderer-checks.md).
 

@@ -174,6 +174,7 @@ export component MainWindow inherits Window {
     in-out property <int> dlss-nr-mode: 0;
     in-out property <int> dlss-nr-style: 2;
     in-out property <int> rt-mode: 1;
+    in-out property <bool> hair-sync: false;
     in-out property <bool> rt-per-eye: false;
     private property <bool> show-rt-per-eye: root.aer-reconstruction || root.stereo-mode == 3 || root.alternate-aer;
     in-out property <int> console-profile: 0;
@@ -211,6 +212,7 @@ export component MainWindow inherits Window {
     callback install-update();
     callback install-puredark();
     callback install-kerosene();
+    callback refresh-hair-sync();
     callback save-settings();
     callback launch-vr();
     callback launch-flat();
@@ -293,7 +295,7 @@ export component MainWindow inherits Window {
                 TabPill {
                     label: "Graphics & Advanced";
                     active: root.active-tab == 2;
-                    clicked => { root.active-tab = 2; }
+                    clicked => { root.refresh-hair-sync(); root.active-tab = 2; }
                 }
             }
         }
@@ -1040,6 +1042,15 @@ export component MainWindow inherits Window {
                                     "Off (All RT Disabled)"
                                 ];
                                 current-index <=> root.rt-mode;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Hair Synchronization";
+                            subtitle: "Try this if hair color flashes or flickers. Captures hair color data earlier in each frame.";
+                            CheckBox {
+                                text: root.hair-sync ? "On" : "Off";
+                                checked <=> root.hair-sync;
                             }
                         }
 

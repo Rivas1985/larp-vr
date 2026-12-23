@@ -162,6 +162,7 @@ pub struct LauncherConfig {
     pub dlss_nr_mode: i32,      // 0=Off, 1=Subtle, 2=Balanced, 3=Strong
     pub dlss_nr_style: i32,     // 0=A, 1=B, 2=C
     pub rt_mode: i32,           // 0=Full, 1=VR Clean, 2=GI Only, 3=Off
+    pub hair_sync: bool,
     pub rt_per_eye: bool,
     pub console_profile: i32,   // 0=Xbox Series X, 1=Xbox Series S, 2=PS5 Pro (VR-Tuned)
     pub perf_overlay: i32,      // 0=Off, 1=Small, 2=Full
@@ -232,6 +233,7 @@ impl Default for LauncherConfig {
             dlss_nr_mode: 0,
             dlss_nr_style: 2,
             rt_mode: 1,
+            hair_sync: false,
             rt_per_eye: false,
             console_profile: 0,
             perf_overlay: 1,
@@ -547,8 +549,8 @@ fn regular_preferences(app: &Path) -> HashMap<String, String> {
     vr
 }
 
-fn rt_per_eye_from(vr: &HashMap<String, String>, previous: bool) -> bool {
-    match vr.get("rt_per_eye").map(String::as_str) {
+fn vr_flag(vr: &HashMap<String, String>, key: &str, previous: bool) -> bool {
+    match vr.get(key).map(String::as_str) {
         Some("0") => false,
         Some("1") => true,
         _ => previous,
@@ -563,8 +565,18 @@ impl LauncherConfig {
     /// The launcher may stay open while F10 saves a change for the next run.
     pub fn sync_rt_preference(&mut self, selected: bool) {
         self.rt_per_eye = if selected == self.rt_per_eye {
-            rt_per_eye_from(&regular_preferences(&local_app_data_larp()), selected)
+            vr_flag(&regular_preferences(&local_app_data_larp()), "rt_per_eye", selected)
         } else { selected };
+    }
+
+    // Both renderers write the same key, including while the launcher is open.
+    pub fn sync_hair_preference(&mut self, selected: bool) {
+        self.hair_sync = if selected == self.hair_sync {
+            let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
+            vr_flag(&vr, "hair_sync", selected)
+        } else {
+            selected
+        };
     }
 
     pub fn sync_vr_preferences(
@@ -696,7 +708,8 @@ impl LauncherConfig {
         cfg.dlss_nr_mode = get_i32(&vr, "dlss_nr_mode", cfg.dlss_nr_mode).clamp(0, 3);
         cfg.dlss_nr_style = get_i32(&vr, "dlss_nr_style", cfg.dlss_nr_style).clamp(0, 2);
         cfg.rt_mode = get_i32(&vr, "rt_mode", cfg.rt_mode).clamp(0, 3);
-        cfg.rt_per_eye = rt_per_eye_from(&vr, cfg.rt_per_eye);
+        cfg.hair_sync = vr_flag(&vr, "hair_sync", false);
+        cfg.rt_per_eye = vr_flag(&vr, "rt_per_eye", cfg.rt_per_eye);
         cfg.console_profile = get_i32(&vr, "console_profile", cfg.console_profile).clamp(0, 2);
         cfg.perf_overlay = get_i32(&vr, "perf_overlay", cfg.perf_overlay).clamp(0, 2);
         cfg.ipd_mm = get_f32(&vr, "ipd_mm", cfg.ipd_mm).clamp(50.0, 78.0);
@@ -883,6 +896,7 @@ impl LauncherConfig {
                 ("dlss_nr_mode", self.dlss_nr_mode.to_string()),
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),
+                ("hair_sync", i32::from(self.hair_sync).to_string()),
                 ("rt_per_eye", i32::from(!nonlinear && self.rt_per_eye).to_string()),
                 ("console_profile", self.console_profile.to_string()),
                 ("perf_overlay", self.perf_overlay.to_string()),
@@ -1095,6 +1109,35 @@ mod tests {
         assert_eq!(local_app_data_larp(), root.join("larp"));
         assert!(find_settings_ini().starts_with(root.join("larp").join("data")));
         Some((root, local_app_data_larp().join("vr_settings.ini")))
+    }
+
+    #[test]
+    fn hair_sync_follows_f10_in_both_renderers_and_preserves_launcher_edits() {
+        let Some((root, path)) = isolated_preferences("hair_sync") else { return };
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        assert!(!cfg.hair_sync);
+        // Launcher index 8 is Nonlinear, which shares runtime mode 5.
+        for mode in [5, 8, ALTERNATE_AER_INDEX] {
+            cfg.stereo_mode = mode;
+            cfg.sync_hair_preference(true);
+            cfg.save_for_mode(true).unwrap();
+            assert_eq!(parse_ini_map(&path)["hair_sync"], "1");
+            let saved = LauncherConfig::load();
+            assert_eq!(saved.stereo_mode, mode);
+            assert!(saved.hair_sync);
+            update_ini_preserving(&path, None, &[("hair_sync", "0".into())]).unwrap();
+            cfg.sync_hair_preference(true);
+            cfg.save().unwrap();
+            assert!(!LauncherConfig::load().hair_sync);
+            update_ini_preserving(&path, None, &[("hair_sync", "1".into())]).unwrap();
+            cfg.sync_hair_preference(false);
+            assert!(cfg.hair_sync);
+            cfg.sync_hair_preference(false);
+            cfg.save().unwrap();
+            assert_eq!(parse_ini_map(&path)["hair_sync"], "0");
+        }
     }
 
     #[test]

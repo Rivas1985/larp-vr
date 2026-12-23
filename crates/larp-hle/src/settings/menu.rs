@@ -174,6 +174,7 @@ enum VrRow {
     NonlinearGrid,
     NonlinearGaze,
     OfxrMode,
+    HairSync,
     AdaptiveLod,
     PacingTrace,
     HudFollow,
@@ -257,6 +258,7 @@ const VR_ROWS: &[VrRow] = &[
 const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::Resolution,
     VrRow::Vrs,
+    VrRow::HairSync,
     VrRow::AdaptiveLod,
     VrRow::RayTracing,
     VrRow::RtPerEye,
@@ -425,6 +427,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Depth ASW (No DLSS-FG)".into(),
             "ATW Only (No FG / ASW)".into(),
         ],
+        VrRow::HairSync => vec!["Off".into(), "On".into()],
         VrRow::AdaptiveLod => vec!["Off".into(), "Grass and clutter".into(), "Grass, clutter + distance".into()],
         VrRow::PacingTrace => vec!["Off".into(), "On".into()],
         VrRow::HudFollow => vec!["Head (default)".into(), "Lazy".into(), "Room".into()],
@@ -568,6 +571,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::NonlinearOuter => launcher_env_i32("nonlinear_outer", 0).clamp(0, 2) as usize,
         VrRow::NonlinearGrid => launcher_env_i32("nonlinear_grid", 0).clamp(0, 1) as usize,
         VrRow::NonlinearGaze => usize::from(launcher_env_i32("nonlinear_gaze", 0) != 0),
+        VrRow::HairSync => usize::from(vr::hair_sync()),
         VrRow::AdaptiveLod => vr::adaptive_lod() as usize,
         VrRow::PacingTrace => vr::pacing_trace() as usize,
         VrRow::HudFollow => vr::hud_follow() as usize,
@@ -766,6 +770,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 }
             }
         }
+        VrRow::HairSync => vr::set_hair_sync(idx == 1),
         VrRow::AdaptiveLod => vr::set_adaptive_lod(idx as u32),
         VrRow::PacingTrace => vr::set_pacing_trace(idx as u32),
         VrRow::HudFollow => vr::set_hud_follow(idx as u32),
@@ -918,6 +923,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
         VrRow::NonlinearGaze => ("Nonlinear Gaze Tracking", "Restart from launcher. Shifts the high-res fovea band toward OpenXR eye gaze (up to +/-1/8 screen)."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono. With a DLSS-FG choice, Depth 3D and Mono generate 2x at FPS Lock 1/2 and 3x at 1/3."),
+        VrRow::HairSync => ("Hair Synchronization", "Capture hair color data earlier to reduce color flashes. Applies to new uploads immediately. Does not change hair position."),
         VrRow::AdaptiveLod => ("Adaptive LOD", "Adjust grass and small objects to sustain the real frame rate. Uses the headset refresh and FPS divider. Manual graphics overrides win."),
         VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing, VR CPU work and OFA submission times."),
         VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
@@ -2787,6 +2793,11 @@ mod tests {
                 "{stdout}{}", String::from_utf8_lossy(&output.stderr));
             return;
         }
+        if let Ok(expected) = std::env::var("LARP_TEST_HAIR_RESTART") {
+            assert!(vr::active());
+            assert_eq!(vr::hair_sync(), expected == "1");
+            return;
+        }
         let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
         assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
         if std::env::var_os(RESTART).is_some() {
@@ -2867,6 +2878,7 @@ mod tests {
         assert!(std::fs::read_to_string(root.join("settings.ini")).unwrap().contains("first_person = on"));
         vr_apply(s,VrRow::TrackedHands,0);
         for (row,key,max) in [
+            (VrRow::HairSync,"hair_sync",1),
             (VrRow::AdaptiveLod,"adaptive_lod",2),
             (VrRow::HudFollow,"hud_follow",2),
             (VrRow::PacingTrace,"pacing_trace",1),
@@ -2882,6 +2894,16 @@ mod tests {
                 assert_eq!(vr_current_idx(s,row),i);
                 let saved=std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
                 assert!(saved.contains(&format!("{key} = {i}\n")));
+                if key == "hair_sync" {
+                    let restart = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                        .env("LARP_TEST_HAIR_RESTART", i.to_string())
+                        .env("LARP_VR", "1")
+                        .output().unwrap();
+                    let stdout = String::from_utf8_lossy(&restart.stdout);
+                    assert!(restart.status.success() && stdout.contains("1 passed;"),
+                        "{stdout}{}", String::from_utf8_lossy(&restart.stderr));
+                }
                 assert_eq!(vr::stereo_mode(),2);
             }
         }
@@ -2934,7 +2956,8 @@ mod tests {
         set_launcher_nonlinear_flag(false);
         assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains("reconstruction_framework = 0\n"));
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
-        let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::HairSync)));
+        let extras = [VrRow::HairSync, VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
             VrRow::AfwNear,
     VrRow::AfwNearVeh, VrRow::HybridFill, VrRow::TrackedHands];
         for idx in [1, 0] {

@@ -2724,7 +2724,9 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        if self.desc.dimension != BUFFER && crate::hairtables::enabled() {
+        // Retire tracked addresses even while disabled so re-enabling cannot
+        // match an unrelated texture that reused a dead table address.
+        if self.desc.dimension != BUFFER {
             crate::hairtables::forget(std::ptr::from_ref(self) as usize);
         }
         // Out of the table of textures first: whoever looks at the ones in

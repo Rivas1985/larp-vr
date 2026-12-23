@@ -1201,6 +1201,14 @@ pub fn ipd_mm() -> f32 {
     IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.1
 }
 
+pub fn hair_sync() -> bool {
+    crate::hairtables::enabled()
+}
+
+pub fn set_hair_sync(on: bool) {
+    crate::hairtables::set_enabled(on);
+}
+
 fn vr_settings_path() -> std::path::PathBuf {
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -1260,6 +1268,7 @@ pub fn save_settings() {
          perf_overlay = {}\n\
          console_profile = {}\n\
          dpad_mod = {}\n\
+         hair_sync = {}\n\
          adaptive_lod = {}\n\
          pacing_trace = {}\n\
          hud_follow = {}\n\
@@ -1320,6 +1329,7 @@ pub fn save_settings() {
         crate::overlay::perf::size() as u32,
         console_profile(),
         dpad_mod_mode(),
+        u8::from(hair_sync()),
         adaptive_lod(),
         pacing_trace(),
         hud_follow(),
@@ -1425,6 +1435,7 @@ fn load_saved_settings() {
                 set_fps_lock_mode(u32::from(b));
                 loaded += 1;
             },
+            "hair_sync" => if matches!(val, "0" | "1") { set_hair_sync(val == "1"); loaded += 1; },
             "adaptive_lod" => if let Ok(n) = val.parse::<u32>() { set_adaptive_lod(n); loaded += 1; },
             "pacing_trace" => if let Ok(n) = val.parse::<u32>() { set_pacing_trace(n); loaded += 1; },
             "hud_follow" => if let Ok(n) = val.parse::<u32>() { set_hud_follow(n); loaded += 1; },

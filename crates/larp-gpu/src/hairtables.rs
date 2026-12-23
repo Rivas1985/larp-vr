@@ -43,20 +43,18 @@ impl Tables {
     }
 }
 
+// The F10 thread can change this while workers record other lists. A copy
+// chooses its path once. Queued uploads retain the policy they started with.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_HAIR_TABLES").is_ok_and(|v| match v.trim() {
-            "1" | "on" | "true" | "yes" => true,
-            _ => false,
-        });
-        if on {
-            tracing::info!(
-                "hair tables: copies into them read when recorded, not at the submission (LARP_HAIR_TABLES)"
-            );
-        }
-        on
-    })
+    ENABLED.load(Relaxed)
+}
+
+pub(crate) fn set_enabled(on: bool) {
+    if ENABLED.swap(on, Relaxed) != on {
+        tracing::info!(on, "hair synchronization changed");
+    }
 }
 
 pub(crate) fn resolves(hash: &str) -> bool {
@@ -68,7 +66,7 @@ pub(crate) fn note(views: [Option<View>; 2]) {
 }
 
 pub(crate) fn forget(resource: usize) {
-    if resource != 0 {
+    if TABLES.holds(resource) {
         TABLES.forget(resource);
     }
 }
@@ -127,7 +125,14 @@ mod tests {
         assert!(read_at_recording_with(true, false, 0x7a10) && read_at_recording_with(true, false, 0x7a20));
         assert!(!read_at_recording_with(true, true, 0x7a10));
         assert!(!read_at_recording_with(true, false, 0x7a30) && !read_at_recording_with(true, false, 0));
+        set_enabled(true);
+        assert!(read_at_recording(false, 0x7a10));
+        set_enabled(false);
+        assert!(!read_at_recording(false, 0x7a10));
         forget(0x7a10);
+        set_enabled(true);
+        assert!(!read_at_recording(false, 0x7a10));
+        set_enabled(false);
         assert!(!read_at_recording_with(true, false, 0x7a10) && read_at_recording_with(true, false, 0x7a20));
         forget(0x7a20);
     }

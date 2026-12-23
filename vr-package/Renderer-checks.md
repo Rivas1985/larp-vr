@@ -5,7 +5,7 @@
 - With geometric stereo enabled, line up a nearby vertical edge with a distant object. Tilt toward either shoulder, pause, then return upright. Check vertical alignment, the reticle and hand tracking. Repeat with generated frames, after recentering, and in nonlinear mode. Mono and depth stereo still apply roll in the display warp.
 - With OSR, look past a thin post or fence and turn slowly. Check for bright streaks and trailing silhouettes on moving characters. Move the controllers nearby and compare on foot and in a vehicle.
 - Check local shadows at night for square dark tiles. This targets tile reduction and synchronization. Shadows that move with the headset may have a separate projection issue.
-- For a hair color comparison, close the launcher, set `LARP_HAIR_TABLES=1` in its environment and repeat a scene with hair highlights. This captures CPU copies to recognized lookup tables earlier. It is off by default and does not adjust strand geometry.
+- Under **Graphics & Advanced** in the launcher, enable **Hair Synchronization**. Compare the same scene using **F10 → VR Adv → Hair Synchronization**. Check that the choice persists on relaunch in both renderers. It affects future color uploads and leaves strand geometry unchanged.
 - Existing slow-frame log entries include `created_dlss_sr`, `created_dlss_rr` and `created_framegen`. They report events during the interval without attributing causation. The existing `LARP_HITCH_MS` threshold applies.
 
 ## Sources
