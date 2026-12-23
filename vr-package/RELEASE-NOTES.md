@@ -15,15 +15,19 @@ Thanks to **Tigermaster (@tig3rmast3r)** for the headset roll and OSR improvemen
 
 ### Optional hair color fix
 
-For intermittent hair color flashes, enable **Hair Synchronization** in the launcher under **Graphics & Advanced** and click **Save Settings**, or switch it during play under **F10 → VR Adv**. It applies to new hair color uploads immediately and saves your preference for both renderers. The default is off. This option does not reposition hair geometry. If you installed the earlier v0.9.33 build, download the full ZIP again to update both renderers and the launcher. You can remove the old **Launch-Hair-Test.cmd** shortcut.
+For intermittent hair color flashes, enable **Hair Synchronization** in the launcher under **Graphics & Advanced** and click **Save Settings**, or switch it during play under **F10 → VR Adv**. It applies to new hair color uploads immediately and saves your preference for both renderers. The default is off. This option does not reposition hair geometry.
 
 These changes draw on [VODKA v0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) and [Leila v2.2](https://github.com/tshadofr/Leila/tree/8c58ecf). See [renderer checks and credits](https://github.com/egaliTechnology/larp-vr/blob/3091e303c3d76e4e8d3db08e8c79428d66b48eea/vr-package/Renderer-checks.md).
 
-### Full Windows install or update
+### Install or update on Windows
 
-1. Download **larp-vr-v0.9.33-standalone-win64.zip**. The launcher alone cannot update the renderers, shaders or OSR provider.
-2. Close the game and launcher. Back up customized `bindings.ini` and `RealVR.ini` files. Extract the entire ZIP into a new folder or over your existing installation, then restore custom configuration as needed. Keep your saves and shader cache.
-3. Open **LarpVRLauncher.exe**, select your game folder and launch VR.
+Before updating, back up any customized `bindings.ini` and `RealVR.ini` files and restore them afterward as needed.
+
+#### Update through the launcher
+Close the game, open **LarpVRLauncher.exe** and go to **Play & Updates → Check Updates**. Select **Update to v0.9.33** or **Reinstall v0.9.33** if you’re already on the latest version. The launcher downloads and installs the full package for you.
+
+#### New installation or manual update
+Download **larp-vr-v0.9.33-standalone-win64.zip** and extract the entire archive with the game and launcher closed. Open **LarpVRLauncher.exe**, select your game folder and launch VR.
 
 For **PureDark AFW**, choose **AER + Reconstruction** or **AER + Reconstruction + FrameGen**, then select **AFW** under **Reconstruction Framework**. Choose **DLSS FrameGen** for frame generation. Use **Install AFW** if the separate plugin is missing.
 
