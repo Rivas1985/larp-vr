@@ -2049,6 +2049,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, &view);
     }

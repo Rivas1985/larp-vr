@@ -3171,6 +3171,8 @@ struct StagedMemo {
     epoch: u16,
     scope: StagedScope,
     enabled: bool,
+    #[cfg(target_arch = "x86_64")]
+    prefetch: bool,
 }
 
 impl Default for StagedMemo {
@@ -3181,11 +3183,31 @@ impl Default for StagedMemo {
             epoch: 1,
             scope: StagedScope::default(),
             enabled: *ON.get_or_init(|| opt_flag("LARP_STAGED_MEMO")),
+            #[cfg(target_arch = "x86_64")]
+            prefetch: {
+                static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *PREFETCH.get_or_init(|| opt_flag("LARP_STAND_PREFETCH"))
+            },
         }
     }
 }
 
 impl StagedMemo {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefetch_ahead(&self, records: &[[u64; 4]], i: usize) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // Only look at the coherent CPU snapshot. Do not read a title slot
+        // again, decode a resource, or mark a memo entry ready on a hint.
+        let Some(&words) = i.checked_add(3).and_then(|j| records.get(j)) else { return };
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { return };
+        if self.enabled {
+            let set = &self.entries[Self::index(Self::key(&r))];
+            // SAFETY: the addressed set is inside the memo owned by this state.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(set).cast()) };
+        }
+        crate::descriptor::stage::prefetch_entry(&r);
+    }
     #[inline]
     fn sync(&mut self, scope: StagedScope) {
         if self.scope != scope {
@@ -8824,13 +8846,13 @@ impl State {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.indirect.rr_hit_distance
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -10891,7 +10913,13 @@ impl State {
             let (mut carried, mut next_bytes) = (0u64, 0);
             let mut lasts_mask = 0u8;
             built.found.clear();
+            #[cfg(target_arch = "x86_64")]
+            let prefetch = self.staged_memo.prefetch && staged_here.is_some();
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if prefetch {
+                    self.staged_memo.prefetch_ahead(&snapshot.entries, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -12394,8 +12422,7 @@ impl State {
         } else {
             None
         };
-        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
+        let exempt = based.and_then(|_| p.indirect.exempt(crate::vr::active))
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -12452,12 +12479,12 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
                 && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
+                && p.indirect.guarded
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -12482,9 +12509,8 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
-                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded_ref, at), p.indirect.check_tag)
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -12533,7 +12559,7 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.indirect.writes_buffers {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -13750,6 +13776,28 @@ mod tests {
         hit.copy_standing(&a);
         check(&mut hit, &mut seen);
         assert!(hit.owes(1) && !hit.ready_for(reads));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stand_prefetch_leaves_snapshot_and_memo_untouched_at_the_tail() {
+        let words = [u64::from(u32::from_le_bytes(*b"vVIE")) | (11 << 32), 3, 0, 0];
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { panic!() };
+        let records = [[0; 4], [0; 4], [0; 4], words, [u64::MAX; 4], [words[0] | (u64::MAX << 32), 3, 0, 0]];
+        let key = StagedMemo::key(&r);
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        memo.insert(key, 10, false, 0, 0);
+        for enabled in [true, false] {
+            memo.enabled = enabled;
+            for len in 0..=records.len() {
+                for i in 0..=len {
+                    memo.prefetch_ahead(&records[..len], i);
+                }
+            }
+            memo.prefetch_ahead(&records, usize::MAX);
+            let entry = &memo.entries[StagedMemo::index(key)];
+            assert_eq!((entry.key, entry.slot, entry.epoch), (key, 10, memo.epoch));
+        }
     }
 
     #[test]

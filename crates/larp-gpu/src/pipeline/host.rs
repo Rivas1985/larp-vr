@@ -944,6 +944,7 @@ pub(crate) struct BuiltPipeline {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    pub(crate) indirect: crate::indirect::PipelineFlags,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
 }
@@ -1150,7 +1151,10 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        let indirect = crate::indirect::PipelineFlags::new(
+            built.stages.iter().map(|s| (s.shader.hash.as_str(), s.translated().stores)),
+        );
+        Some(HostPipeline { built, static_data_params, rtas_params, indirect })
     }
 }
 

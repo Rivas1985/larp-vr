@@ -1,34 +1,32 @@
-## LARP VR v0.9.31
+## LARP VR v0.9.32
 
-**Special thanks to Tigermaster (@tig3rmast3r)** for Alternate AER, OSR improvements, DLSS motion recovery, dashboard stabilization and the new scene controls (#30–#34). Thanks to **@McFredward** for Steam Frame controller support and the D-pad changes (#36).
+Thanks to **Tigermaster (@tig3rmast3r)** for Alternate AER, OSR improvements, motion recovery and scene controls, and to the [VODKA v0.9.0 contributors](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0) for the optimizations adapted in this release, including @akaydesu for AVX2 scanning and @Davery239 for reducing diagnostics overhead.
 
-## What to try
+### Redesigned in-game settings
 
-- **Alternate AER (OFXR)** is a new standard-renderer option. Under **AER Output**, choose **OFA 1x**, **OFA 2x**, **Hybrid 1x** or **Hybrid 2x**. OFA uses NVIDIA Optical Flow. Hybrid adds game motion vectors when available. Both support 25% and 50% flow resolution on compatible hardware. This mode handles its own interpolation and bypasses AFW, OSR and DLSS Frame Generation.
-- **OSR** improves handling of moving silhouettes, head rotation and cockpit edges.
-- **F10 → VR → AER motion recovery** can restore same-eye motion on moving surfaces with DLSS Super Resolution. **DLSS cabin motion** targets dashboard movement while steering. Both start off for existing AFW and OSR profiles. Alternate AER uses the cabin correction automatically.
-- **F10 → HDR & FX** adds scene effects, vignette, weather, rain and filter controls. Default follows the existing settings. Restart after first enabling a No filter group. Subsequent filter adjustments work live while the feature is active. These controls adapt work from [FUNK](https://github.com/funkyraptorzz/funk-larp).
-- **Steam Frame controllers** gain native OpenXR bindings when the runtime exposes the profile. Under **F10 → VR → D-Pad Modifier**, choose **Off (Physical D-Pad)** for a dedicated pad or **Thumbrest (Idle Right Stick)** to avoid touch shortcuts while turning. Existing touch choices remain available.
+Press **F10** to open the updated menu in either renderer. Smoother text, an underlined active tab and a brighter selected row make it easier to see where you are. Status badges distinguish settings that apply immediately from those that require a restart. The layout keeps the existing controller navigation, shortcuts and slider positions.
 
-## Nonlinear AFW + DLSS FG
+### Less CPU work during rendering
 
-Both executables are included. Select **Nonlinear AFW + DLSS FG** in the launcher and restart the game to apply changes. The experimental renderer requires DLSS, a Cheeky region of 20–85%, VRS off and the regular Foveal Render Scale off.
+- Both renderers use AVX2 to scan for changed memory ranges when available, with a scalar fallback.
+- The renderer calculates reusable draw and dispatch flags when building a pipeline. Decisions that depend on the current VR mode still happen at draw time.
+- Descriptor prefetching brings upcoming GPU resource information into the CPU cache earlier. Set `LARP_STAND_PREFETCH=0` before launch to disable it for comparison.
+- Release builds skip a texture lookup used only for diagnostics.
 
-- **Nonlinear Center Supersampling** offers 100% (default), 125%, 150% and 175%. It raises the center input resolution up to the output and rendering limits. Higher settings can cost more GPU time.
-- **Nonlinear Outer Density** controls peripheral sampling. For quarter-density edges, choose **Extreme**, **Columns** and a Cheeky region of at least 35%. Other layouts or smaller regions use half density with Extreme.
-- Updated lighting shaders follow the projection and gaze position. Changes to hair visibility and reduced-resolution rendering address alignment during movement. Some lighting and hair artifacts may remain.
+These are selected changes from VODKA v0.9.0. OpenXR timing, frame generation scheduling and rendering mode defaults are unchanged. The memory scan was faster in isolated tests. In-game FPS gains have not been measured.
 
-## Where to find PureDark AFW
+### Install or update
 
-| Previous mode | Stereo Projection Mode | Reconstruction Framework | Frame Generation |
-| --- | --- | --- | --- |
-| AER + PureDark AFW | AER + Reconstruction | AFW | Off |
-| AER + PureDark AFW + DLSS FG | AER + Reconstruction + FrameGen | AFW | DLSS FrameGen |
+Download **larp-vr-v0.9.32-standalone-win64.zip** for the full Windows installation, including the launcher, standard renderer, nonlinear renderer and runtime files. The launcher alone does not include the new menu or optimizations.
 
-Use **Install AFW** in the launcher for the separate PureDark plugin. **AFW ✓** means it is installed. OSR is included in the full download.
+1. Close the game and launcher. Back up any customized `bindings.ini` and `RealVR.ini` files.
+2. Extract the entire ZIP into a new folder or over your existing installation. Restore custom bindings and configuration as needed. Keep your saves and shader cache.
+3. Open **LarpVRLauncher.exe**, select your game folder and launch VR.
 
-## Install or update
+**PureDark AFW** is available under **AER + Reconstruction** or **AER + Reconstruction + FrameGen**. Select **AFW** under **Reconstruction Framework** and choose **DLSS FrameGen** if desired. Use **Install AFW** for the separate plugin if it is missing.
 
-Download **larp-vr-v0.9.31-standalone-win64.zip**, extract the entire archive and open **LarpVRLauncher.exe**. Select your own Game folder. For a manual update, close the game and launcher, back up custom bindings.ini and RealVR.ini files, and extract the full ZIP over the existing installation. Keep your saves, shader cache, mods and PureDark plugin. The launcher download alone does not update the renderers or providers.
+### Testing
 
-[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.30...v0.9.31) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.31/vr-package/NONLINEAR.md)
+Offline checks covered F10 at three scales, controller navigation, AFW with DLSS Frame Generation, OSR, OFA, Hybrid and six nonlinear sampling layouts at 3840 × 3552. Live headset motion and frame pacing still need verification.
+
+[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.31...v0.9.32) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.32/vr-package/NONLINEAR.md)

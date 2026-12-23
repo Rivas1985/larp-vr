@@ -576,13 +576,13 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
-    hash: &str,
+    flags: u32,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, flags).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -830,12 +830,52 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
         return None;
     }
     let b = BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1);
-    // Above 4K VR resolutions (e.g. 5120x5120 / 6144x4608), 16x16 screen-tile dispatches can
-    // exceed 65,535 groups — split them too so no bottom tiles keep stale/frozen pixels!
-    if b == Bound::Screen && crate::vr::active() {
-        return None;
-    }
     Some(b)
+}
+
+// Adapted from VODKA v0.9.0. Only stage properties are immutable.
+// VR activation, water coverage and dispatch shape remain per-execution decisions.
+pub(crate) struct PipelineFlags {
+    bound: Option<Bound>,
+    pub(crate) guarded: bool,
+    pub(crate) writes_buffers: bool,
+    pub(crate) rr_view: bool,
+    pub(crate) rr_hit_distance: bool,
+    pub(crate) split_flags: u32,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl PipelineFlags {
+    pub(crate) fn new<'a>(stages: impl Iterator<Item = (&'a str, bool)>) -> Self {
+        let mut first = None;
+        let mut writes_buffers = false;
+        let mut rr_view = false;
+        let mut rr_hit_distance = false;
+        for (hash, stores) in stages {
+            first.get_or_insert(hash);
+            writes_buffers |= stores;
+            rr_view |= hash == "71883e40620a567a";
+            rr_hit_distance |= hash == "63381c3250b287fa";
+        }
+        let hash = first.unwrap_or_default();
+        Self {
+            bound: first.and_then(bounded),
+            guarded: guarded(hash),
+            writes_buffers,
+            rr_view,
+            rr_hit_distance,
+            split_flags: split_flags(hash),
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn exempt(&self, vr_active: impl FnOnce() -> bool) -> Option<Bound> {
+        // Above 4K VR, 16x16 screen grids can exceed 65,535 groups.
+        self.bound.filter(|&b| b != Bound::Screen || !vr_active())
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -1015,6 +1055,37 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod guarded_tests {
     use super::*;
+
+    #[test]
+    fn pipeline_flags_preserve_dispatch_policy_across_vr_changes() {
+        let cases = BOUNDED.iter().map(|&(h, b)| (h, Some(b)))
+            .chain(OVER.iter().map(|&h| (h, None)))
+            .chain([("unknown", Some(Bound::Unread))]);
+        for (hash, expected) in cases {
+            let flags = PipelineFlags::new([(hash, false)].into_iter());
+            assert_eq!(flags.exempt(|| false), expected, "{hash}");
+            assert_eq!(flags.exempt(|| true), expected.filter(|&b| b != Bound::Screen), "{hash}");
+            assert_eq!(flags.split_flags, split_flags(hash));
+            assert_eq!(flags.guarded, guarded(hash));
+        }
+    }
+
+    #[test]
+    fn pipeline_flags_match_first_stage_and_whole_pipeline_queries() {
+        let empty = PipelineFlags::new(std::iter::empty());
+        assert_eq!(empty.exempt(|| false), None);
+        assert!(!empty.writes_buffers && !empty.guarded && !empty.rr_view && !empty.rr_hit_distance);
+        let flags = PipelineFlags::new([
+            ("71883e40620a567a", false),
+            ("63381c3250b287fa", true),
+            (GUARDED[0], false),
+        ].into_iter());
+        assert!(flags.rr_view && flags.rr_hit_distance && flags.writes_buffers);
+        assert!(!flags.guarded);
+        assert!(PipelineFlags::new([(GUARDED[0], false)].into_iter()).guarded);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(flags.check_tag, 0x71883e40);
+    }
 
     #[test]
     fn guarded_is_sorted_and_unique() {
@@ -1349,7 +1420,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), split_flags(hash)).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 
