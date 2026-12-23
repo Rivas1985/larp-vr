@@ -294,6 +294,7 @@ fn apply_two_hand_with(
     state: &mut TwoHandState,
     targets: &mut [Option<Target>; 2],
     armed: bool,
+    support: &[i16],
 ) -> bool {
     let (Some(left), Some(right)) = (targets[0], targets[1]) else {
         state.held = false;
@@ -335,29 +336,40 @@ fn apply_two_hand_with(
         scale(two_dir, state.blend),
     ))
     .unwrap_or(two_dir);
+    let mut weapon_rot = right.rotation;
     if let Some(turn) = qbetween(aim_dir, blended_dir) {
         let new_rot = qnorm(qmul(turn, right.rotation));
+        weapon_rot = new_rot;
         targets[1] = Some(Target {
             wrist: right.wrist,
             rotation: new_rot,
         });
     }
     let foregrip_dist = along.clamp(0.16, 0.52);
-    let foregrip_pos = add(right.wrist, scale(blended_dir, foregrip_dist));
+    // LarpCity VR: the support hand's calibration for this weapon (F10 > Weapon Calibration),
+    // along the weapon's axes. It places the visible hand only; the aim stays on the line
+    // between the two controllers.
+    let c = |i: usize| f32::from(support.get(i).copied().unwrap_or(0));
+    let offset = qrot(weapon_rot, [c(0) * 0.001, c(1) * 0.001, c(2) * 0.001]);
+    let foregrip_pos = add(add(right.wrist, scale(blended_dir, foregrip_dist)), offset);
     let new_left_wrist = add(
         scale(left.wrist, 1.0 - state.blend),
         scale(foregrip_pos, state.blend),
     );
     targets[0] = Some(Target {
         wrist: new_left_wrist,
-        rotation: left.rotation,
+        rotation: qnorm(qmul(
+            left.rotation,
+            calib_turn(c(3) * state.blend, c(4) * state.blend, c(5) * state.blend),
+        )),
     });
     state.held
 }
 
 fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool) {
     let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
-    apply_two_hand_with(&mut state, targets, armed);
+    let calib = vr::weapon_calib(vr::current_weapon());
+    apply_two_hand_with(&mut state, targets, armed, &calib[6..]);
 }
 
 #[derive(Debug)]
@@ -1243,16 +1255,25 @@ mod tests {
         };
         // Unarmed never engages.
         let mut t = [Some(left_near), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, false));
+        assert!(!apply_two_hand_with(&mut state, &mut t, false, &[]));
 
         // Armed engages and rotates right aim toward right->left line.
         for _ in 0..4 {
             t = [Some(left_near), Some(right)];
-            assert!(apply_two_hand_with(&mut state, &mut t, true));
+            assert!(apply_two_hand_with(&mut state, &mut t, true, &[]));
         }
         let aimed = unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap();
         let expected = unit(sub(left_near.wrist, right.wrist)).unwrap();
         assert!(dot(aimed, expected) > 0.999);
+
+        // Support calibration moves only the left hand: 50 mm on along the barrel, turned 90.
+        let base = t[0].unwrap();
+        t = [Some(left_near), Some(right)];
+        assert!(apply_two_hand_with(&mut state, &mut t, true, &[50, 0, 0, 0, 0, 90]));
+        assert!(length(sub(sub(t[0].unwrap().wrist, base.wrist), scale(expected, 0.05))) < 1e-4);
+        assert!(dot(unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap(), expected) > 0.999);
+        let up = qrot(base.rotation, [0.0, 0.0, 1.0]);
+        assert!(dot(qrot(t[0].unwrap().rotation, [0.0, 1.0, 0.0]), up) > 0.999);
 
         // Moving left hand far away disengages.
         let left_far = Target {
@@ -1260,7 +1281,7 @@ mod tests {
             rotation: right.rotation,
         };
         t = [Some(left_far), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, true));
+        assert!(!apply_two_hand_with(&mut state, &mut t, true, &[]));
     }
 
     #[test]
@@ -1791,35 +1812,64 @@ fn confirmed(slot: &mut Option<Candidate>, key: (usize, u32, u32, usize), now: I
     false
 }
 
-/// The weapon's model key and whether it is the model's hash, which stays the same between
-/// sessions and players. The hash is read at `+ 0x18` of the model info (`entity + 0x20`), its
-/// place in earlier RAGE titles; not confirmed for this one, so `log_weapon_model` records what
-/// is there. Without a hash the key comes from the info's address and lasts for this session.
-fn weapon_model(entity: usize) -> (u32, bool) {
+/// The model's bounds in its model info (`entity + 0x20`): the sphere's centre and radius at
+/// `+ 0x20`, the box's least corner at `+ 0x30`.
+fn model_bounds(info: usize) -> Option<[f32; 7]> {
+    let v = read::<[f32; 7]>(info.checked_add(0x20)?)?;
+    let sane = v.iter().all(|f| f.is_finite() && f.abs() < 10.0)
+        && (0.01..5.0).contains(&v[3])
+        && (0..3).all(|i| v[4 + i] <= v[i]);
+    sane.then_some(v)
+}
+
+/// The weapon's key, its size and whether the key stays the same between sessions and players.
+/// The title's own model hash has not been located (the word at `+ 0x18` is flags, `0x200` for
+/// every weapon), so the key is a hash of the model's exact bounds, which come from the
+/// title's data. Without them it is made from the model info's address, for this session.
+fn weapon_model(entity: usize) -> (u32, f32, bool) {
     let Some(info) = read::<usize>(entity + 0x20).filter(|&p| p >= 65536) else {
-        return (0, false);
+        return (0, 0.0, false);
     };
-    match read::<u32>(info + 0x18) {
-        Some(h) if h != 0 => (h, true),
-        _ => ((info as u64 ^ (info as u64 >> 32)) as u32 | 1, false),
+    // Ids start at 0x10000; `weapon_calib` drops the lower ones.
+    match model_bounds(info) {
+        Some(v) => (bounds_key(&v), v[3], true),
+        None => ((info as u64 ^ (info as u64 >> 32)) as u32 | 0x1_0000, 0.0, false),
     }
 }
 
-/// Logs the start of a newly held weapon's model info (first 64 changes).
-#[cold]
-fn log_weapon_model(entity: usize, model: u32, stable: bool) {
-    static LOGGED: AtomicUsize = AtomicUsize::new(0);
-    if LOGGED.fetch_add(1, Relaxed) >= 64 {
-        return;
+/// FNV-1a over the exact bits.
+fn bounds_key(v: &[f32; 7]) -> u32 {
+    let h = v.iter().flat_map(|f| f.to_bits().to_le_bytes()).fold(0x811c_9dc5u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    h | 0x1_0000
+}
+
+/// Logs each object newly carried by the right hand (first 64), with what its model info holds.
+fn log_weapon_model(entity: usize, handle: u32, model: u32, used: u32, stable: bool, bone: usize, own: i16, source: &str) {
+    static LOGGED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    {
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.len() >= 64 || logged.contains(&(handle, model)) {
+            return;
+        }
+        logged.push((handle, model));
     }
+    let dump = |at: usize, n: usize| -> String {
+        (0..n)
+            .map(|i| read::<u32>(at.wrapping_add(i * 4)).map_or("--------".into(), |w| format!("{w:08x}")))
+            .collect::<Vec<String>>()
+            .join(" ")
+    };
     let info = read::<usize>(entity + 0x20).unwrap_or(0);
-    let words: Vec<String> = (0..16)
-        .map(|i| read::<u32>(info.wrapping_add(i * 4)).map_or("--------".into(), |w| format!("{w:08x}")))
-        .collect();
+    let at = |off: usize| read::<usize>(info.wrapping_add(off)).unwrap_or(0);
     vr::log_msg(&format!(
-        "vr: weapon in right hand model={model:08x} stable={stable} calibration={:?} info=[{}]",
-        vr::weapon_calib(model),
-        words.join(" "),
+        "vr: weapon in right hand model={model:08x} uses={used:08x} stable={stable} handle={handle:08x} \
+         bone={bone} own={own} source={source} calibration={:?} info=[{}] +08=[{}] +10=[{}]",
+        vr::weapon_calib(used),
+        dump(info, 24),
+        dump(at(8), 12),
+        dump(at(0x10), 12),
     ));
 }
 
@@ -2134,12 +2184,11 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                     world_dir(qrot(wrist.rotation, [0.100, 0.062, -0.020])),
                 );
                 // LarpCity VR: per-weapon grip calibration from F10 (`vr::weapon_calib`).
-                let (model, stable) = weapon_model(entity);
-                if vr::note_weapon_in_hand(model, stable) {
-                    log_weapon_model(entity, model, stable);
-                }
-                let c = vr::weapon_calib(model);
-                if c != [0; vr::WEAPON_CALIB_FIELDS] {
+                let (model, size, stable) = weapon_model(entity);
+                let used = vr::note_weapon_in_hand(model, size, stable);
+                log_weapon_model(entity, handle, model, used, stable, bone, own, source);
+                let c = vr::weapon_calib(used);
+                if c[..6] != [0; 6] {
                     let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
                     palm = add(palm, world_dir(qrot(wrist.rotation, off)));
                     let turn = calib_turn(c[3] as f32, c[4] as f32, c[5] as f32);
