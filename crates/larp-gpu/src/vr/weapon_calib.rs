@@ -16,7 +16,7 @@
 //! (`arm_ik::apply_two_hand`), along the weapon's own axes; files with only six still load.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,8 +51,19 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Beside `larp.exe`. The nonlinear renderer is a second `larp.exe` in the mod's `nonlinear`
+/// folder and uses the main one's file, so a weapon is calibrated once for both.
 fn path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("weapon_calibration.ini"))
+    let exe = std::env::current_exe().ok()?;
+    Some(file_dir(exe.parent()?, |p| p.is_file()).join("weapon_calibration.ini"))
+}
+
+fn file_dir(dir: &Path, is_file: impl Fn(&Path) -> bool) -> &Path {
+    let nonlinear = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("nonlinear"));
+    match dir.parent() {
+        Some(main) if nonlinear && is_file(&main.join("larp.exe")) => main,
+        _ => dir,
+    }
 }
 
 fn parse(text: &str) -> HashMap<u32, Calib> {
@@ -192,6 +203,14 @@ mod tests {
         assert_eq!(m[&0xdeadbeef], [150, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, -180]);
         assert_eq!(m.len(), 2);
         assert_eq!(parse(&format(&m)), m);
+    }
+
+    #[test]
+    fn nonlinear_renderer_shares_the_main_file() {
+        let (main, nl) = (Path::new("mod"), Path::new("mod/nonlinear"));
+        assert_eq!(file_dir(main, |_| true), main);
+        assert_eq!(file_dir(nl, |_| true), main);
+        assert_eq!(file_dir(nl, |_| false), nl);
     }
 
     #[test]
