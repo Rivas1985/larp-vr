@@ -17,6 +17,7 @@ pub mod proton;
 mod session_test;
 mod kerosene_overlay;
 mod stereo;
+mod display_roll;
 
 /// Starts compiling the Kestrel Hybrid shaders in the background (see `stereo::hybrid`).
 pub(crate) fn prewarm_hybrid() {
@@ -377,6 +378,7 @@ pub struct HeadDriveState {
     pub head_q: [f32; 4],
     pub yaw: f32,
     pub pitch: f32,
+    pub roll: f32,
     pub right_stick_active: bool,
     pub recenter_gen: u32,
     pub local_epoch: u32,
@@ -386,6 +388,7 @@ static HEAD_DRIVE_STATE: Mutex<HeadDriveState> = Mutex::new(HeadDriveState {
     head_q: [0.0, 0.0, 0.0, 1.0],
     yaw: 0.0,
     pitch: 0.0,
+    roll: 0.0,
     right_stick_active: false,
     recenter_gen: 0,
     local_epoch: 0,
@@ -3472,6 +3475,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut pace_run: u32 = 0;
     let mut pace_run_max: u32 = 0;
     let mut last_warp_roll: f32 = 0.0;
+    vr_log("vr: geometric stereo uses rolled eye cameras (standard)");
     let mut aim_shift_cur: f32 = 0.0;
     let mut aim_shift_ms: u64 = 0;
     let mut warp_cache_hits: u64 = 0;
@@ -3910,6 +3914,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             head_q: [cam_head_q.x, cam_head_q.y, cam_head_q.z, cam_head_q.w],
             yaw,
             pitch,
+            roll,
             right_stick_active,
             recenter_gen: RECENTER_GEN.load(Ordering::Relaxed),
             local_epoch: local_epoch(),
@@ -4130,7 +4135,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     a.store(0, Ordering::Relaxed);
                 }
             }
-            // Keep world horizon level on roll; OpenXR ATW handles yaw/pitch reprojection cleanly via render_poses!
+            // Mono and depth stereo still apply roll in the display warp.
             q_to_mat3(q_from_z_roll(roll))
         } else {
             last_ypr = Some((yaw, pitch));
@@ -4612,6 +4617,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let mut atw_render_q = head_q;
+        // Set only when this frame's eye textures have actually been queued.
+        let mut displayed_roll = None;
         let mut alternate_poses = None;
         let mut alternate_source_poses = [head_q; 2];
         let submit_fovs = [frame.views[0].fov, frame.views[1].fov];
@@ -4668,11 +4675,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         atw_render_q = q_fresh;
                         if post_selected && !ofxr_aer { midpoint_q = Some((q_stale, q_fresh)); }
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
-                            let q_no_roll = |q: XrQuaternionf| {
-                                let (_, _, r) = quat_to_ypr(q);
-                                q_norm(q_mul(q, q_from_z_roll(-r)))
-                            };
-                            let q_f2s = q_norm(q_mul(q_conj(q_no_roll(q_stale)), q_no_roll(q_fresh)));
+                            // Both geometric views already include the roll at render time.
+                            let q_f2s = q_norm(q_mul(q_conj(q_stale), q_fresh));
                             asw_qr = [q_f2s.x, q_f2s.y, q_f2s.z, q_f2s.w];
                         }
                     }
@@ -4880,6 +4884,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
                  AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
             } else { (0.,0.) };
+            // The controller feedback loop uses the level camera. Rotate
+            // only its display marker into the rendered eye basis.
+            let (reticle_tx, reticle_ty) = if use_aer && flags & F_RETICLE != 0 {
+                let [x, y, _] = display_roll::eye_axes([reticle_tx, reticle_ty, 0.], active_ref, atw_render_q);
+                (x, y)
+            } else { (reticle_tx, reticle_ty) };
             static PREV_MARKER: AtomicU32 = AtomicU32::new(0);
             let source = u32::from(flags & F_RETICLE != 0);
             if PREV_MARKER.swap(source, Ordering::Relaxed) != source {
@@ -4955,7 +4965,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
             // Suppress sub-0.17 deg IMU roll jitter on repeated game frames so `StereoResources`
             // hits its cached eye textures and skips redundant 72/90Hz `CS_Splat` + `CS_Warp`!
-            let eff_roll = if head_on && !overlay_open && copy_val == last_warp_copy_val && (roll - last_warp_roll).abs() < 0.003 {
+            // Geometric eyes are rendered in headset axes. This also covers
+            // single-eye recovery while the second real eye is unavailable.
+            let eff_roll = if use_aer {
+                0.0
+            } else if head_on && !overlay_open && copy_val == last_warp_copy_val && (roll - last_warp_roll).abs() < 0.003 {
                 last_warp_roll
             } else {
                 last_warp_copy_val = copy_val;
@@ -5255,8 +5269,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if let Some((pos,angles))=prediction::offset(age) {
                         prediction_active=true;
                         c.flags |= stereo::F_PREDICT;
-                        c.asw_l=pos;
-                        c.asw_r=angles;
+                        // Prediction is measured before applying the geometric eye rotation.
+                        c.asw_l = if use_aer { display_roll::eye_axes(pos, active_ref, atw_render_q) } else { pos };
+                        c.asw_r = if use_aer { display_roll::eye_axes(angles, active_ref, atw_render_q) } else { angles };
                     }
                 }
                 // The plugin masks its reconstructed endpoint, but DLSS can
@@ -5336,6 +5351,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                     if let Ok(cmd_list) = list.cast() {
                         vr_queue.ExecuteCommandLists(&[Some(cmd_list)]);
+                        // CS_Warp also bakes this angle into cached eye pairs.
+                        if head_on && frame.orientation_valid && !use_aer {
+                            displayed_roll = Some(eff_roll);
+                        }
                     }
                     // Never publish a fence value that the queue failed to signal.
                     if let Err(e) = vr_queue.Signal(&fence, fence_val + 1) {
@@ -5500,7 +5519,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
         let mut render_poses = [frame.views[0].pose, frame.views[1].pose];
         if head_on {
-            let poses = alternate_poses.unwrap_or([atw_render_q; 2]);
+            let poses = display_roll::submit(
+                alternate_poses.unwrap_or([atw_render_q; 2]), active_ref, displayed_roll,
+            );
             render_poses[0].orientation = poses[0];
             render_poses[1].orientation = poses[1];
         }

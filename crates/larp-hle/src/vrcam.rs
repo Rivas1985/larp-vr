@@ -201,7 +201,7 @@ fn pitched_yaw() -> bool {
 /// On foot, the stick pitches the base camera. Turn around that camera's
 /// up axis, then nod around the turned right axis. Rotating around world Z
 /// instead makes the centre of the scene trace an arc when looking sideways.
-/// The headset's physical roll is already applied in the display warp.
+/// The headset roll is applied after the centre camera and 6DoF displacement.
 fn third_person_look(f: &[[f32; 4]; 4], yaw: f32, pitch: f32) -> Option<[[f32; 4]; 3]> {
     let [fx, fy, fz, _] = f[1];
     let horizontal = fx.hypot(fy);
@@ -284,6 +284,8 @@ mod third_person_tests {
         assert!(third_person_look(&[[0.;4];4], 0., 0.).is_none());
     }
 }
+
+mod stereo_eye;
 
 unsafe extern "C" fn propagate_cam_frame_hook(
     frame: *mut [[f32; 4]; 4],
@@ -622,11 +624,12 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q, hd.local_epoch);
         let shifted = larp_gpu::vr::aer_next_eye_shift();
         let eye_bit = if let Some((eye, eye_shift_m)) = shifted {
-            let right = f[0];
+            // Keep 6DoF and the controller anchor in their original basis.
+            // Roll the actual camera before separating the eyes, so the stereo
+            // baseline is horizontal in render space at any head tilt.
+            let eye_delta = stereo_eye::apply(f, hd.roll, eye_shift_m);
             for i in 0..3 {
-                let d = right[i] * eye_shift_m;
-                f[3][i] += d;
-                total_delta[i] += d;
+                total_delta[i] += eye_delta[i];
             }
             if !LOGGED_FIRST_AER.swap(true, Ordering::Relaxed) {
                 larp_gpu::vr::log_msg(&format!(
