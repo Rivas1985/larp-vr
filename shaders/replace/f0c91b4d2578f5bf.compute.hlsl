@@ -268,6 +268,10 @@ bool eval_rt_stochastic(
     return max(t2, t1) > ign;
 }
 
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+#endif
+
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
@@ -406,9 +410,15 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         farPlane  = cam48.z;
 
         pCenter = float2(pix) + 0.5f;
+#ifdef LARP_MULTIRES_PROJECTION
+        // Depth and material lookups remain in storage space, including
+        // stochastic coverage. Only the camera ray needs the inverse map.
+        float2 ndc = mad(mrCameraUV(pCenter * cam68.zw), float2(2.0f, -2.0f), float2(-1.0f, 1.0f));
+#else
         float2 ndc = float2(
             mad(2.0f * pCenter.x, cam68.z, -1.0f),
             mad(-2.0f * pCenter.y, cam68.w, 1.0f));
+#endif
         ray = float3(
             mad(cam16.x, ndc.x, mad(ndc.y, cam16.y, cam16.z)),
             mad(cam16.w, ndc.x, mad(ndc.y, cam32.x, cam32.y)),

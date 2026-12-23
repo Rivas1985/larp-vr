@@ -780,6 +780,72 @@ mod tests {
             afw_baseline: 0.064,
         };
 
+        // Measure angular displacement on actual CS_Warp outputs. Equal
+        // image coordinates are incorrect for asymmetric display frusta.
+        if let Ok(mode) = std::env::var("LARP_TEST_XR_ALIGNMENT") {
+            use windows::Win32::Foundation::RECT;
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let hud = mode.starts_with("hud");
+            let steps = if mode.ends_with("trim") { 5 } else { 0 };
+            let (l,r) = (0.9162734_f32.tan(),0.7417405_f32.tan());
+            let fov = |a:f32,b:f32| super::super::openxr::XrFovf {
+                angleLeft:-a.atan(), angleRight:b.atan(), angleUp:0.91,angleDown:-0.91
+            };
+            let check = super::super::ProjectionCheck {enabled:true,steps,last:0,logged:false};
+            let mut c = base;
+            [c.out_l,c.in_l,c.in_r,c.out_r] = check.horizontal(fov(l,r), fov(r,l));
+            c.flags = F_AER | F_AFW | F_AMBIENT_FILL | if hud { F_HAS_UI } else {0};
+            let rgb = || make_tex(src_w,src_h,DXGI_FORMAT_R8G8B8A8_UNORM,rt);
+            let (scene,plane) = (rgb(),rgb());
+            unsafe {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc,None).unwrap();
+                let heap:ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC{
+                    Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV,NumDescriptors:2,..Default::default()
+                }).unwrap();
+                let mut h = heap.GetCPUDescriptorHandleForHeapStart();
+                for (i,tex) in [&scene,&plane].into_iter().enumerate() {
+                    device.CreateRenderTargetView(tex,None,h);
+                    list.ClearRenderTargetView(h,&[0.;4],None);
+                    if i == hud as usize {
+                        let mid = src_w as i32/2;
+                        list.ClearRenderTargetView(h,&[1.;4],Some(&[RECT{
+                            left:mid-18,right:mid+18,top:0,bottom:src_h as i32
+                        }]));
+                    }
+                    list.ResourceBarrier(&[transition(tex,rt,read)]);
+                    h.ptr+=device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                }
+                stereo.record(&device,&list,&scene,Some(&scene),None,None,None,hud.then_some(&plane),
+                    None,[&xr_l,&xr_r],c,0,0).unwrap();
+                let out = [&xr_l,&xr_r].map(|t| {
+                    list.ResourceBarrier(&[transition(t,rt,copy)]);
+                    crate::capture::read_back(&device,&list,t).unwrap()
+                });
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence,1).unwrap();
+                fence.SetEventOnCompletion(1,Default::default()).unwrap();
+                for (eye,(buf,fp)) in out.into_iter().enumerate() {
+                    let mut p = std::ptr::null_mut();
+                    buf.Map(0,None,Some(&mut p)).unwrap();
+                    let row = p.cast::<u8>().add(fp.Offset as usize + fp.Footprint.RowPitch as usize * (eye_h/2) as usize);
+                    let lit:Vec<_> = (0..eye_w).filter(|&x| *row.add(x as usize*4)>128).collect();
+                    buf.Unmap(0,None);
+                    assert!(!lit.is_empty());
+                    let center=(lit[0]+lit[lit.len()-1]+1) as f32/2.;
+                    let expected = ([l,r][eye]+[1.,-1.][eye]*(
+                        (steps as f32*0.1).to_radians().tan()+if hud { c.eye_half/2.5 } else { 0. }
+                    ))*eye_w as f32/(l+r);
+                    println!("{mode} eye={eye} expected={expected} actual={center}");
+                    assert!((center-expected).abs()<1.1);
+                }
+                windows::Win32::Foundation::CloseHandle(event).unwrap();
+            }
+            return;
+        }
         if let Ok(limit) = std::env::var("LARP_TEST_FINAL_NEAR") {
             let mm = limit.parse::<u32>().unwrap();
             let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;

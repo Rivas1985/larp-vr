@@ -25,6 +25,8 @@ pub(crate) mod cadence;
 #[cfg(test)]
 mod afw_fg_test;
 pub(crate) mod vrs;
+pub(crate) mod mr_lab;
+pub(crate) mod mr_fast;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -126,6 +128,16 @@ static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle 
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+// Keep the scene scale and sampler policy stable until a new process creates its resources.
+pub const FOVEAL_SCALE_STEPS: &[u32] = &[0, 67, 77, 85, 100];
+static FOVEAL_SCALE: AtomicU32 = AtomicU32::new(0);
+static NEXT_FOVEAL_SCALE: AtomicU32 = AtomicU32::new(0);
+static CLARITY_LOD: AtomicBool = AtomicBool::new(false);
+static NEXT_CLARITY_LOD: AtomicBool = AtomicBool::new(false);
+static CLARITY_HISTORY: AtomicBool = AtomicBool::new(false);
+static CLARITY_PERIPHERY: AtomicBool = AtomicBool::new(false);
+static FOVEATED_GI: AtomicBool = AtomicBool::new(false);
+static NONLINEAR_GI: AtomicBool = AtomicBool::new(false);
 static CHEEKY_PERIPH_DLAA: AtomicBool = AtomicBool::new(false);
 /// Committed CheekyFoveated DLSS percentage actually used by `dlss.rs`. Updated only at the
 /// present boundary after `settle_now` drains in-flight command lists (debounced 400 ms while
@@ -360,7 +372,23 @@ static HEAD_DRIVE_STATE: Mutex<HeadDriveState> = Mutex::new(HeadDriveState {
 static RECENTER_GEN: AtomicU32 = AtomicU32::new(0);
 
 pub fn head_drive_state() -> HeadDriveState {
-    *HEAD_DRIVE_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    let mut state = *HEAD_DRIVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if fake_head_enabled() && frames_submitted() < 300 {
+        static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        if let Some(file) = FILE.get_or_init(||std::env::var_os("LARP_TEST_POSE_FILE").map(Into::into))
+            && let Ok(text) = std::fs::read_to_string(file)
+            && let Some((yaw, pitch)) = text.trim().split_once(',')
+            && let (Ok(y),Ok(p)) = (yaw.parse::<f32>(),pitch.parse::<f32>())
+            && y.is_finite() && p.is_finite()
+        {
+            state.yaw=y.to_radians();
+            state.pitch=p.to_radians();
+            let (sy,cy)=(state.yaw*0.5).sin_cos();
+            let (sp,cp)=(state.pitch*0.5).sin_cos();
+            state.head_q=[cy*sp,sy*cp,-sy*sp,cy*cp];
+        }
+    }
+    state
 }
 
 /// Stamps the given OpenXR head orientation (`[x, y, z, w]`) into `CAM_POSE_RING` and returns the
@@ -972,6 +1000,8 @@ pub fn active() -> bool {
 
             // Overlay any user-saved F10 -> VR menu settings from `%LOCALAPPDATA%\larp\vr_settings.ini`.
             load_saved_settings();
+            FOVEAL_SCALE.store(next_foveal_scale(), Ordering::Relaxed);
+            CLARITY_LOD.store(next_clarity_lod(), Ordering::Relaxed);
 
             tracing::info!(
                 ipd_mm = ipd,
@@ -988,6 +1018,28 @@ pub fn active() -> bool {
         }
         on
     })
+}
+
+fn mr_stereo_scale(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| (0.5..=1.0).contains(s)).unwrap_or(1.0)
+}
+
+// Scale geometry and reconstruction together. Keep runtime IPD, head motion
+// and tracked controller positions in the original physical space.
+fn stereo_baseline_m() -> f32 {
+    static FACTOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let physical = IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001;
+    if !mr_lab::active() || !pd_fg_selected() { return physical; }
+    physical * FACTOR.get_or_init(|| mr_stereo_scale(std::env::var("LARP_MR_STEREO_SCALE").ok().as_deref()))
+}
+
+#[test]
+fn nonlinear_stereo_range() {
+    for v in [None, Some("NaN"), Some("0.0"), Some("1.5")] {
+        assert_eq!(mr_stereo_scale(v), 1.0);
+    }
+    assert_eq!(mr_stereo_scale(Some("0.80")), 0.8);
 }
 
 pub fn ipd_mm() -> f32 {
@@ -1034,6 +1086,12 @@ pub fn save_settings() {
          hud_scale = {:.2}\n\
          throttle_mirror = {}\n\
          foveated_dlss_pct = {}\n\
+         foveal_scale = {}\n\
+         clarity_lod = {}\n\
+         clarity_history = {}\n\
+         clarity_periphery = {}\n\
+         foveated_gi = {}\n\
+         nonlinear_gi = {}\n\
          cheeky_periph_dlaa = {}\n\
          dlss_nr_mode = {}\n\
          dlss_nr_style = {}\n\
@@ -1082,6 +1140,12 @@ pub fn save_settings() {
         hud_scale(),
         u8::from(throttle_desktop_mirror()),
         foveated_dlss_pct(),
+        next_foveal_scale(),
+        u8::from(next_clarity_lod()),
+        u8::from(clarity_history()),
+        u8::from(clarity_periphery()),
+        u8::from(foveated_gi()),
+        u8::from(nonlinear_gi()),
         u8::from(cheeky_periph_dlaa()),
         dlss_nr_mode(),
         dlss_nr_style(),
@@ -1152,6 +1216,12 @@ fn load_saved_settings() {
             "hud_scale" => if let Ok(f) = val.parse::<f32>() { set_hud_scale(f); loaded += 1; },
             "throttle_mirror" => { set_throttle_desktop_mirror(b); loaded += 1; }
             "foveated_dlss_pct" => if let Ok(n) = val.parse::<u32>() { set_foveated_dlss_pct(n); loaded += 1; },
+            "foveal_scale" => if let Ok(n) = val.parse::<u32>() { set_next_foveal_scale(n); loaded += 1; },
+            "clarity_lod" => { set_next_clarity_lod(b); loaded += 1; }
+            "clarity_history" => { set_clarity_history(b); loaded += 1; }
+            "clarity_periphery" => { set_clarity_periphery(b); loaded += 1; }
+            "foveated_gi" => { set_foveated_gi(b); loaded += 1; }
+            "nonlinear_gi" => { set_nonlinear_gi(b); loaded += 1; }
             "cheeky_periph_dlaa" => { set_cheeky_periph_dlaa(b); loaded += 1; }
             "dlss_nr_mode" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_mode(n); loaded += 1; },
             "dlss_nr_style" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_style(n); loaded += 1; },
@@ -1228,6 +1298,49 @@ pub fn set_throttle_desktop_mirror(on: bool) {
 pub fn foveated_dlss_pct() -> u32 {
     FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
 }
+pub fn foveal_scale() -> u32 {
+    FOVEAL_SCALE.load(Ordering::Relaxed)
+}
+pub fn next_foveal_scale() -> u32 {
+    NEXT_FOVEAL_SCALE.load(Ordering::Relaxed)
+}
+pub fn set_next_foveal_scale(pct: u32) {
+    let scale = if FOVEAL_SCALE_STEPS.contains(&pct) { pct } else { 0 };
+    NEXT_FOVEAL_SCALE.store(scale, Ordering::Relaxed);
+}
+pub fn clarity_lod() -> bool {
+    CLARITY_LOD.load(Ordering::Relaxed)
+}
+pub fn next_clarity_lod() -> bool {
+    NEXT_CLARITY_LOD.load(Ordering::Relaxed)
+}
+pub fn set_next_clarity_lod(on: bool) {
+    NEXT_CLARITY_LOD.store(on, Ordering::Relaxed);
+}
+pub fn clarity_history() -> bool {
+    CLARITY_HISTORY.load(Ordering::Relaxed)
+}
+pub fn set_clarity_history(on: bool) {
+    CLARITY_HISTORY.store(on, Ordering::Relaxed);
+}
+pub fn foveated_gi() -> bool {
+    FOVEATED_GI.load(Ordering::Relaxed)
+}
+pub fn set_foveated_gi(on: bool) {
+    FOVEATED_GI.store(on, Ordering::Relaxed);
+}
+pub fn nonlinear_gi() -> bool {
+    NONLINEAR_GI.load(Ordering::Relaxed)
+}
+pub fn set_nonlinear_gi(on: bool) {
+    NONLINEAR_GI.store(on, Ordering::Relaxed);
+}
+pub fn clarity_periphery() -> bool {
+    CLARITY_PERIPHERY.load(Ordering::Relaxed)
+}
+pub fn set_clarity_periphery(on: bool) {
+    CLARITY_PERIPHERY.store(on, Ordering::Relaxed);
+}
 pub fn cheeky_periph_dlaa() -> bool {
     CHEEKY_PERIPH_DLAA.load(Ordering::Relaxed)
 }
@@ -1238,6 +1351,10 @@ pub fn active_foveated_dlss_pct() -> u32 {
     ACTIVE_FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
 }
 pub fn set_foveated_dlss_pct(pct: u32) {
+    // Offline lighting variants use a fixed strip layout for the entire session.
+    let pct = if std::env::var_os("LARP_MR_LIGHTS").is_some()
+        && std::env::var("LARP_MR_LAB").as_deref() == Ok("1")
+    { 35 } else { pct };
     let v = if pct >= 95 { 100 } else { pct.clamp(20, 90) };
     let prev = FOVEATED_DLSS_PCT.swap(v, Ordering::Relaxed);
     // Must check `ENABLED.get()` (not `active()`), because `load_saved_settings()` calls
@@ -1491,6 +1608,37 @@ impl FrameModes {
     }
 }
 
+// Opt-in test output. Preserve both axes of the runtime frusta, including
+// their distinct optical centres. The shader still clips to the game FOV.
+#[derive(Default)]
+struct ProjectionCheck {
+    enabled: bool,
+    steps: i32,
+    last: i32,
+    logged: bool,
+}
+
+impl ProjectionCheck {
+    fn poll(&mut self) {
+        if !self.enabled { return; }
+        let key = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
+        let action = if !key(0x11) { 0 } else if key(0x24) { 2 }
+            else if key(0x25) { 1 } else if key(0x27) { -1 } else { 0 };
+        if action != 0 && self.last != action {
+            self.steps = if action == 2 { 0 } else { (self.steps + action).clamp(-20, 20) };
+            vr_log(&format!("XR alignment inward degrees per eye {:.2}", self.steps as f32 * 0.1));
+        }
+        self.last = action;
+    }
+
+    fn horizontal(&self, left: openxr::XrFovf, right: openxr::XrFovf) -> [f32;4] {
+        // Shift the sample origin, keeping the exact width of each frustum.
+        // Positive moves displayed left content right and right content left.
+        let d = (self.steps as f32 * 0.1).to_radians().tan();
+        [left.angleLeft.tan().abs().max(0.1) + d, left.angleRight.tan().abs().max(0.1) - d,
+         right.angleLeft.tan().abs().max(0.1) - d, right.angleRight.tan().abs().max(0.1) + d]
+    }
+}
 /// Clamps an OpenXR eye FOV tightly to the rendered game frustum (`tw`, `th`, plus a 0.5°
 /// margin for micro head roll) intersected with the headset's real FOV so ~100% of swapchain
 /// pixels map 1:1 onto the sharp game image on a single opaque OpenXR projection layer.
@@ -1616,7 +1764,7 @@ pub fn aer_next_eye_shift() -> Option<(u32, f32)> {
     if !stereo_true() || !head_tracking_live() {
         return None;
     }
-    let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+    let ipd_m = stereo_baseline_m() * world_scale();
     if ipd_m <= 1e-5 {
         return None;
     }
@@ -3040,6 +3188,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut pace_skipped: u64 = 0;
     let mut pace_run: u32 = 0;
     let mut pace_run_max: u32 = 0;
+    let mut alignment = ProjectionCheck {
+        enabled: mr_lab::active() && std::env::var("LARP_MR_NATIVE_XR").as_deref() == Ok("1"),
+        ..Default::default()
+    };
     let mut last_warp_roll: f32 = 0.0;
     let mut aim_shift_cur: f32 = 0.0;
     let mut aim_shift_ms: u64 = 0;
@@ -3052,6 +3204,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             break;
         }
 
+        alignment.poll();
         // Poll F8 recenter hotkey.
         let vk = RECENTER_VK.load(Ordering::Relaxed);
         let down = unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
@@ -3074,7 +3227,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // No CPU wait for the producer or for the prior VR command list.
             if unsafe { fence.GetCompletedValue() } < fence_val { return false; }
             let Some(eyes) = ahead::pin(&mailbox, pace_last_copy) else { return false };
-            let ipd = IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001 * world_scale();
+            let ipd = stereo_baseline_m() * world_scale();
             let baseline = if aer_swap_eyes() { -ipd } else { ipd };
             if baseline == 0.0 { return true; }
             gpu_inputs.clear();
@@ -3618,7 +3771,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
         SCREEN_VIEW.store(stereo_true() && !head_on, Ordering::Relaxed);
-        let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+        let ipd_m = stereo_baseline_m() * world_scale();
         let baseline = if aer_swap_eyes() { -ipd_m } else { ipd_m };
         // pin() ran only after the previous display fence retired. If these
         // exact eyes are still current, the GPU can order both passes while
@@ -4101,7 +4254,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let fscale = fov_scale();
             let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
 
-            if head_on && !overlay_open && modes.display == 0 {
+            if !alignment.enabled && head_on && !overlay_open && modes.display == 0 {
                 submit_fovs = [
                     tighten_fov(frame.views[0].fov, tw, th),
                     tighten_fov(frame.views[1].fov, tw, th),
@@ -4109,12 +4262,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
             let fl = submit_fovs[0];
             let fr = submit_fovs[1];
-            let out_l = (-fl.angleLeft).tan().abs().max(0.1);
-            let in_l = fl.angleRight.tan().abs().max(0.1);
+            let [out_l, in_l, in_r, out_r] = alignment.horizontal(fl, fr);
+            if alignment.enabled && !alignment.logged {
+                vr_log(&format!("XR native alignment L={fl:?} R={fr:?} origins={:.5},{:.5} orientations={:?}/{:?}",
+                    out_l/(out_l+in_l), in_r/(in_r+out_r), frame.views[0].pose.orientation, frame.views[1].pose.orientation));
+                alignment.logged = true;
+            }
             let top_l = fl.angleUp.tan().abs().max(0.1);
             let bot_l = (-fl.angleDown).tan().abs().max(0.1);
-            let in_r = (-fr.angleLeft).tan().abs().max(0.1);
-            let out_r = fr.angleRight.tan().abs().max(0.1);
             let top_r = fr.angleUp.tan().abs().max(0.1);
             let bot_r = (-fr.angleDown).tan().abs().max(0.1);
 

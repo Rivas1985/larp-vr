@@ -1113,6 +1113,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::vr::mr_lab::present();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);

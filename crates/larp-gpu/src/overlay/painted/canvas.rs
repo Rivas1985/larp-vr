@@ -27,6 +27,7 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    Menu,
 }
 
 impl Face {
@@ -34,6 +35,7 @@ impl Face {
     fn name(self) -> &'static str {
         match self {
             Face::Plain => "Verdana",
+            Face::Menu => "Segoe UI",
             Face::Names => "Bahnschrift SemiBold Condensed",
         }
     }
@@ -357,7 +359,12 @@ impl Gdi {
         if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
             return None;
         }
-        let times = self.times(size);
+        let times = if self.face == Face::Menu {
+            // Keep long help lines inside the scratch DIB at high headset scales.
+            self.times(size).min((self.bw / (size.ceil() as u32 * text.chars().count() as u32).max(1)).max(1))
+        } else {
+            self.times(size)
+        };
         self.font(size.round() * times as f32, weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = windows_sys::Win32::Foundation::SIZE::default();
@@ -408,4 +415,13 @@ impl Gdi {
             Some((w, h, mask))
         }
     }
+}
+
+pub(in crate::overlay) fn menu_mask(size: f32, weight: i32, text: &str) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
+    GDI.with(|g| {
+        let mut g = g.borrow_mut();
+        let g = g.get_or_insert_with(Gdi::new);
+        g.choose(Face::Menu);
+        g.cached(size, weight, text)
+    })
 }

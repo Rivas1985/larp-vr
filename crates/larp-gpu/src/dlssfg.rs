@@ -846,7 +846,7 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    dispatched_with_crop(list, title_list, d, false);
+    dispatched_with_crop(list, title_list, d, false, None);
 }
 
 static CROP_KEPT: AtomicU64 = AtomicU64::new(0);
@@ -861,13 +861,26 @@ fn reset_vr_guides(reset: bool, crop_only: bool, afw: bool) -> bool {
     reset && !(afw && crop_only)
 }
 
-pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispatched, crop_only: bool) {
+pub(crate) fn dispatched_with_crop(
+    list: &HostList, title_list: This, d: &Dispatched, crop_only: bool,
+    linear_guides: Option<(&ID3D12Resource, &ID3D12Resource)>,
+) {
     let vr_needs_depth = crate::vr::active() && crate::vr::needs_depth_copy();
     let epoch = capture_epoch();
     if epoch.is_none() && !vr_needs_depth {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+    if let Some((depth, vectors)) = linear_guides {
+        // Layer-owned resolve textures have a known legacy state. AFW wants
+        // linear raw AER vectors, while FG may use the eye-corrected copy.
+        let from = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let to = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        unsafe { list.list.ResourceBarrier(&[transition(depth, from, to), transition(vectors, from, to)]) };
+        capture_guides(list, title_list, d, crop_only, epoch, vr_needs_depth, depth, vectors);
+        unsafe { list.list.ResourceBarrier(&[transition(depth, to, from), transition(vectors, to, from)]) };
+        return;
+    }
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
         if vr_needs_depth {
             stage_vr_guide(title_list, None);
@@ -908,7 +921,14 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
     list.uses(d.vectors, &vectors, ACCESS_COPY_SOURCE);
     list.flush_pending_barriers();
     record_textures(&list.list, &read);
-    let (depth,vectors) = (&depth.texture,&vectors.texture);
+    capture_guides(list, title_list, d, crop_only, epoch, vr_needs_depth, &depth.texture, &vectors.texture);
+    record_textures(&list.list, &restore);
+}
+
+fn capture_guides(
+    list: &HostList, title_list: This, d: &Dispatched, crop_only: bool,
+    epoch: Option<u64>, vr_needs_depth: bool, depth: &ID3D12Resource, vectors: &ID3D12Resource,
+) {
     if vr_needs_depth {
         if let Some(vr_depth) = crate::host::host().and_then(|host| crate::vr::record_vr_copy(&host.device, &list.list, depth, false)) {
             list.hold(Box::new(vr_depth.clone()));
@@ -969,12 +989,10 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
         }
     }
     let Some(epoch) = epoch else {
-        record_textures(&list.list, &restore);
         return;
     };
     let vectors_src = d.host_vectors.as_ref().unwrap_or(vectors);
     let Some(copies) = input_copies(epoch, depth, vectors_src) else {
-        record_textures(&list.list, &restore);
         missed_upscale_for(epoch, Some(title_list));
         return;
     };
@@ -1011,7 +1029,6 @@ pub(crate) fn dispatched_with_crop(list: &HostList, title_list: This, d: &Dispat
             ]);
         }
     }
-    record_textures(&list.list, &restore);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     // COPIED resets at each diagnostics report and cannot identify a frame.

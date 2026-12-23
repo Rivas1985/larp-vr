@@ -16,6 +16,7 @@
 
 pub mod advisor;
 mod font;
+mod settings_skin;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -452,6 +453,11 @@ pub(crate) struct Picture {
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    if look.border && panel.rows.first().is_some_and(|r| r.band == Band::Title)
+        && let Some(picture) = settings_skin::draw(panel, &look)
+    {
+        return picture;
+    }
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));

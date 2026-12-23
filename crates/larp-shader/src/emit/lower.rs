@@ -337,6 +337,80 @@ thread_local! {
     static ABI_SHRINK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    static MR_PROJECTION: std::cell::Cell<Option<[[f32; 2]; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Retranslate mesh position exports for a centered multi-resolution atlas.
+/// Each axis has [center fraction, peripheral density]. The caller must keep
+/// the resulting shaders separate from the normal translation cache.
+pub fn with_mr_projection<T>(rates: [[f32; 2]; 2], f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<[[f32; 2]; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MR_PROJECTION.set(self.0);
+        }
+    }
+    let valid = rates.iter().all(|&[center, outer]| {
+        center > 0.0 && center < 1.0 && outer > 0.0 && outer <= 1.0
+    });
+    let _restore = Restore(MR_PROJECTION.replace(valid.then_some(rates)));
+    f()
+}
+
+// Piecewise affine clip-space map. Anchor both outer segments at +/-w,
+// extrapolating past those edges to preserve clipping of offscreen vertices.
+// No reciprocal of w is needed. Keep points at or behind the eye unchanged.
+fn mr_project(m: &mut Module, c: usize, x: V, w: V, [center, outer]: [f32; 2]) -> V {
+    if outer == 1.0 {
+        return x;
+    }
+    let span = center + outer * (1.0 - center);
+    let inner_scale = m.f32((1.0 / span).to_bits());
+    let outer_scale = m.f32((outer / span).to_bits());
+    let split = m.f32(center.to_bits());
+    let zero = m.f32(0);
+    let safe = m.f32(1e-7f32.to_bits());
+    let front = m.cmp(c, pred::OGT, w, safe);
+    let negative = m.cmp(c, pred::OLT, x, zero);
+    let nw = m.bin(c, Bin::Sub, zero, w);
+    let edge = m.select(c, negative, nw, w);
+    let nx = m.bin(c, Bin::Sub, zero, x);
+    let abs = m.select(c, negative, nx, x);
+    let radius = m.bin(c, Bin::Mul, w, split);
+    let inside = m.cmp(c, pred::OLT, abs, radius);
+    let middle = m.bin(c, Bin::Mul, x, inner_scale);
+    let delta = m.bin(c, Bin::Sub, x, edge);
+    let offset = m.bin(c, Bin::Mul, delta, outer_scale);
+    let side = m.bin(c, Bin::Add, edge, offset);
+    let mapped = m.select(c, inside, middle, side);
+    m.select(c, front, mapped, x)
+}
+
+#[test]
+fn mr_projection_is_scoped() {
+    assert_eq!(MR_PROJECTION.get(), None);
+    let rates = [[0.35, 0.75], [0.4, 0.5]];
+    with_mr_projection(rates, || {
+        assert_eq!(MR_PROJECTION.get(), Some(rates));
+        std::thread::spawn(|| assert_eq!(MR_PROJECTION.get(), None)).join().unwrap();
+        with_mr_projection([[f32::NAN, 0.0]; 2], || assert_eq!(MR_PROJECTION.get(), None));
+        assert_eq!(MR_PROJECTION.get(), Some(rates));
+    });
+    assert_eq!(MR_PROJECTION.get(), None);
+}
+
+#[test]
+fn mr_projection_skips_full_density() {
+    let mut m = Module::default();
+    let c = m.new_block();
+    let x = m.f32(0.25f32.to_bits());
+    let w = m.f32(1.0f32.to_bits());
+    assert_eq!(mr_project(&mut m, c, x, w, [0.35, 1.0]), x);
+    assert_eq!(m.inst_count(), 0);
+    assert_ne!(mr_project(&mut m, c, x, w, [0.35, 0.75]), x);
+}
+
 /// Master kill switch for promoted direct root-signature bindings
 /// (`LARP_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
 /// promoted CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
@@ -18190,6 +18264,22 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let x = if mesh && !primitive && matches!(e.target, Target::Position(0)) && col < 2
+                && let Some(rates) = MR_PROJECTION.get()
+                && rates[usize::from(col)][1] != 1.0
+            {
+                let vw = e.values[3].ok_or("multi-resolution mesh position missing w")?;
+                let w = match self.floats.get(&vw) {
+                    Some(&f) => f,
+                    None => {
+                        let bits = self.i32_of(vw)?;
+                        self.as_float(bits)
+                    }
+                };
+                mr_project(&mut self.s.m, self.cur, x, w, rates[usize::from(col)])
+            } else {
+                x
             };
             let output_id = if mesh && !primitive && !self.linked_vertices.is_empty() {
                 let (new_id, cols) = self.linked_vertices[id];

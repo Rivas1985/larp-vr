@@ -3170,6 +3170,8 @@ struct StagedMemo {
     epoch: u16,
     scope: StagedScope,
     enabled: bool,
+    #[cfg(target_arch = "x86_64")]
+    prefetch: bool,
 }
 
 impl Default for StagedMemo {
@@ -3180,11 +3182,31 @@ impl Default for StagedMemo {
             epoch: 1,
             scope: StagedScope::default(),
             enabled: *ON.get_or_init(|| opt_flag("LARP_STAGED_MEMO")),
+            #[cfg(target_arch = "x86_64")]
+            prefetch: {
+                static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *PREFETCH.get_or_init(|| opt_flag("LARP_STAND_PREFETCH"))
+            },
         }
     }
 }
 
 impl StagedMemo {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefetch_ahead(&self, records: &[[u64; 4]], i: usize) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // Only look at the coherent CPU snapshot. Do not read a title slot
+        // again, decode a resource, or mark a memo entry ready on a hint.
+        let Some(&words) = i.checked_add(3).and_then(|j| records.get(j)) else { return };
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { return };
+        if self.enabled {
+            let set = &self.entries[Self::index(Self::key(&r))];
+            // SAFETY: the addressed set is inside the memo owned by this state.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(set).cast()) };
+        }
+        crate::descriptor::stage::prefetch_entry(&r);
+    }
     #[inline]
     fn sync(&mut self, scope: StagedScope) {
         if self.scope != scope {
@@ -5843,10 +5865,11 @@ impl State {
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
+        let collect_mr = self.target_handles.len() == 6 && self.depth_view.is_some() && crate::vr::mr_lab::active();
         let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
+                if collect_rr || collect_mr {
                     gb_slots.push((0, 0));
                 }
                 // A typed null view (or a target without a host copy) still
@@ -5864,7 +5887,7 @@ impl State {
                 continue;
             };
             let desc = record.desc();
-            if collect_rr {
+            if collect_rr || collect_mr {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
@@ -5886,11 +5909,16 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        if collect_rr {
+        if collect_rr || collect_mr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
             let complete = rtvs.len() == self.target_handles.len();
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, complete);
+            if collect_rr {
+                crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, complete);
+            }
+            if collect_mr {
+                crate::vr::mr_lab::observe(&gb_slots, self.depth, complete);
+            }
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -6964,6 +6992,21 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                if p.mr_lighting && stage.shader.stage == "pixel" {
+                    crate::vr::mr_lab::bind_lighting(values);
+                }
+                if compute && t.replaced && values.len() >= 8 && crate::vr::mr_lab::active() {
+                    crate::vr::mr_lab::bind(&stage.shader.hash, values);
+                }
+                // Only these two probe replacements reserve ud[0]. Their original
+                // translations must never receive our extra constants.
+                if compute && t.replaced && values.len() == 8
+                    && (stage.shader.hash == "2dc364df5d3278b8" || stage.shader.hash == "940c2635dc1312f4")
+                    && !crate::vr::mr_lab::active()
+                    && let Some(fovea) = crate::dlss::lighting_fovea(stage.shader.hash == "940c2635dc1312f4")
+                {
+                    values[..4].copy_from_slice(&fovea);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };
@@ -8697,7 +8740,7 @@ impl State {
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            self.lab_raster(list, false, || unsafe { list.list7.DispatchMesh(x, 1, 1) });
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8788,13 +8831,13 @@ impl State {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.indirect.rr_hit_distance
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -10842,7 +10885,13 @@ impl State {
             let (mut carried, mut next_bytes) = (0u64, 0);
             let mut lasts_mask = 0u8;
             built.found.clear();
+            #[cfg(target_arch = "x86_64")]
+            let prefetch = self.staged_memo.prefetch && staged_here.is_some();
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if prefetch {
+                    self.staged_memo.prefetch_ahead(&snapshot.entries, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -11945,10 +11994,10 @@ impl State {
                 self.apply_vr_hud_viewport(list, vp);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
+            self.lab_raster(list, vr_hud.is_some() || self.mr_screen_pass(count, instances), || unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
-            };
+            });
             if vr_hud.is_some() {
                 self.restore_vr_hud_viewport(list);
             }
@@ -12134,7 +12183,7 @@ impl State {
                 self.apply_vr_hud_viewport(list, vp);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
+            self.lab_raster(list, vr_hud.is_some() || self.mr_screen_pass(indices, instances), || unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(
                         crate::indirect::expand_rect_vertices(indices),
@@ -12146,7 +12195,7 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
-            };
+            });
             if vr_hud.is_some() {
                 self.restore_vr_hud_viewport(list);
             }
@@ -12198,6 +12247,69 @@ impl State {
             Height: h,
             ..*viewport
         })
+    }
+
+    // Full-screen passes observed against the scene DSV. Projecting these
+    // copies again bends the skyline and shifts the depth and motion fields.
+    fn mr_screen_pass(&self, count: u32, instances: u32) -> bool {
+        if !matches!(count, 3 | 6) || instances != 1 || !crate::vr::mr_lab::matches_depth(self.depth) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return false };
+        let hash = |stage| p.stages.iter().find(|s| s.shader.stage == stage).map(|s| &*s.shader.hash);
+        crate::vr::mr_lab::screen_pass(count, self.target_handles.len(), hash("vertex"), hash("pixel"))
+    }
+    // Replay only the graphics command. Staging, argument rewrites, diagnostics
+    // and query accounting happen once per guest command. Pixel invocations
+    // are partitioned by disjoint scissor rectangles. Pre-raster stages may
+    // run nine times, so exclude stages with independent memory writes.
+    #[inline]
+    fn lab_raster(&self, list: &HostList, hud: bool, mut draw: impl FnMut()) {
+        if self.depth != 0 && !hud && crate::vr::mr_lab::active()
+            && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            && !p.stages.iter().any(|s| s.shader.stage != "pixel"
+                && (s.translated().stores_images || (s.translated().stores
+                    && !(s.shader.stage == "vertex" && !s.translated().replaced
+                        && crate::vr::mr_lab::output_only_vertex(&s.shader.hash)))))
+        {
+            // Keep the original primitive and barycentric inputs for the
+            // hair visibility pass. Use the same clipped columns without GS expansion.
+            let strands = p.stages.iter().any(|s| s.shader.hash == "2d0cace65bc05bb2");
+            // Only the observed single-target scene mesh gets the reduced
+            // viewport mapping. Leave auxiliary views and screen quads alone.
+            let half_scene = p.mesh && self.target_handles.len() == 1
+                && p.stages.iter().any(|s| s.shader.hash == "755e7d4e4c137918")
+                && p.stages.iter().any(|s| s.shader.hash == "7f44975302e32c80");
+            let fast = (!strands && crate::vr::mr_lab::matches_depth(self.depth) && self.host_pipeline == p.pso.as_raw() as usize)
+                .then(||p.projected()).flatten()
+                .map(|variant| (variant, &p.pso));
+            crate::vr::mr_lab::raster(list, &self.viewports, &self.scissors, self.depth, fast, p.mesh, half_scene, strands, false, draw);
+        } else {
+            if !hud && self.depth != 0 && crate::vr::mr_lab::active() && crate::vr::mr_lab::matches_depth(self.depth) {
+                // These scene vertices write raw buffers. A geometry shader
+                // can fan out the *outputs* in one draw without repeating
+                // those writes. Never replay this path when a PSO is absent.
+                if let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                    && !p.mesh && !p.mr_lighting
+                    && self.host_pipeline == p.pso.as_raw() as usize
+                    && p.stages.iter().any(|s| s.shader.stage == "vertex" && !s.translated().replaced
+                        && matches!(s.shader.hash.as_str(), "a0bf9b1825ed73b8" | "7b14ea1622ec2d1e"
+                            | "37ab3687378a8761" | "2634f1e308bc9ae1"))
+                    && let Some(variant) = p.projected()
+                {
+                    return crate::vr::mr_lab::raster(list, &self.viewports, &self.scissors,
+                        self.depth, Some((variant, &p.pso)), false, false, false, true, draw);
+                }
+                static MIXED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = MIXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 6 || n % 10000 == 0 {
+                    let hashes = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                        .map(|p| p.stages.iter().map(|s| (s.shader.hash.to_string(),s.shader.stage,s.translated().stores,s.translated().stores_images)).collect::<Vec<_>>());
+                    crate::vr::log_msg(&format!("MR lab skipped potentially writable draw {n} hud={hud} stages={hashes:?}"));
+                }
+            }
+            draw();
+        }
     }
 
     fn apply_vr_hud_viewport(&mut self, list: &HostList, vp: D3D12_VIEWPORT) {
@@ -12345,8 +12457,7 @@ impl State {
         } else {
             None
         };
-        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
+        let exempt = based.and_then(|_| p.indirect.exempt(crate::vr::active))
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -12403,12 +12514,12 @@ impl State {
                 }
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
                 && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
+                && p.indirect.guarded
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -12433,9 +12544,8 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
-                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded_ref, at), p.indirect.check_tag)
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -12484,7 +12594,7 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.indirect.writes_buffers {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -12530,7 +12640,7 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
-            unsafe {
+            let issue = || unsafe {
                 list.list.ExecuteIndirect(
                     signature,
                     max,
@@ -12539,6 +12649,11 @@ impl State {
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
+            };
+            if exec_kind == DISPATCH {
+                issue();
+            } else {
+                self.lab_raster(list, false, issue);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -13701,6 +13816,28 @@ mod tests {
         hit.copy_standing(&a);
         check(&mut hit, &mut seen);
         assert!(hit.owes(1) && !hit.ready_for(reads));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stand_prefetch_leaves_snapshot_and_memo_untouched_at_the_tail() {
+        let words = [u64::from(u32::from_le_bytes(*b"vVIE")) | (11 << 32), 3, 0, 0];
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { panic!() };
+        let records = [[0; 4], [0; 4], [0; 4], words, [u64::MAX; 4], [words[0] | (u64::MAX << 32), 3, 0, 0]];
+        let key = StagedMemo::key(&r);
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        memo.insert(key, 10, false, 0, 0);
+        for enabled in [true, false] {
+            memo.enabled = enabled;
+            for len in 0..=records.len() {
+                for i in 0..=len {
+                    memo.prefetch_ahead(&records[..len], i);
+                }
+            }
+            memo.prefetch_ahead(&records, usize::MAX);
+            let entry = &memo.entries[StagedMemo::index(key)];
+            assert_eq!((entry.key, entry.slot, entry.epoch), (key, 10, memo.epoch));
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod multires;
 use super::*;
 use crate::host::transition;
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
@@ -11,7 +12,11 @@ fn combined_gpu_readback() {
     let far = std::env::var_os("LARP_TEST_FAR").is_some();
     let restaurant = std::env::var_os("LARP_TEST_RESTAURANT").is_some();
     let disparity = if restaurant { 16 } else if far { 1 } else { 8 };
-    let (w, h) = if far {
+    let (w, h) = if std::env::var_os("LARP_TEST_3840").is_some() {
+        (3840, 3552)
+    } else if std::env::var_os("LARP_TEST_3264").is_some() {
+        (3264, 3024)
+    } else if far {
         (2688, 2496)
     } else if full {
         (3072u32, 2848u32)
@@ -22,6 +27,19 @@ fn combined_gpu_readback() {
     if bypass { set_afw_near(3); }
     let hybrid = std::env::var_os("LARP_TEST_HYBRID").is_some();
     let only = std::env::var_os("LARP_TEST_HYBRID_ONLY").is_some();
+    let raster = std::env::var("LARP_TEST_MULTIRES").ok().map(|preset| {
+        assert!(!hybrid && !restaurant && !bypass);
+        let rates = match preset.as_str() {
+            "native" => [[4, 4]; 2],
+            "75-50" => [[3, 2]; 2],
+            "100-50" => [[4, 2]; 2],
+            "columns-75" => [[4, 3], [4, 4]],
+            "columns-50" => [[4, 2], [4, 4]],
+            "columns-25" => [[4, 1], [4, 4]],
+            _ => panic!("unknown rates"),
+        };
+        multires::Raster::new(dev, [w,h], rates)
+    });
     let mut hybrid_state = None;
     let mut post = crate::dlssfg::afw::Interpolator::default();
     let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -177,11 +195,23 @@ fn combined_gpu_readback() {
                 ],
                 None,
             );
+            if let Some(raster) = &raster {
+                raster.render(&list,&rtvs,seq,[
+                    edge as f32, if far {0.00625} else {0.05},
+                    -2. * disparity as f32 * sign as f32 - step as f32, 0.,
+                ]);
+            }
             list.ResourceBarrier(&[
                 transition(&color, rt, read),
                 transition(&depth, rt, read),
                 transition(&mv, rt, read),
             ]);
+            let check = raster.as_ref().map(|_| {
+                list.ResourceBarrier(&[transition(&depth, read, copy)]);
+                let result = crate::capture::read_back(dev, &list, &depth).unwrap();
+                list.ResourceBarrier(&[transition(&depth, copy, read)]);
+                result
+            });
             let d = DepthSnapshot {
                 reset: false,
                 depth: Some(depth.clone()),
@@ -325,6 +355,19 @@ fn combined_gpu_readback() {
             queue.Signal(&fence, seq).unwrap();
             fence.SetEventOnCompletion(seq, Default::default()).unwrap();
             dev.GetDeviceRemovedReason().unwrap();
+            if let Some((buf, fp)) = check {
+                let mut ptr = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut ptr)).unwrap();
+                let expected = if far { 0.00625f32 } else { 0.05 };
+                for y in 0..h {
+                    let offset = fp.Offset as usize + (fp.Footprint.RowPitch * y) as usize;
+                    let row = std::slice::from_raw_parts(ptr.cast::<u8>().add(offset).cast::<f32>(), w as usize);
+                    if let Some(x) = row.iter().position(|&v| v != expected) {
+                        panic!("invalid projection or guide at ({x},{y}) frame {seq}: {}", row[x]);
+                    }
+                }
+                buf.Unmap(0, None);
+            }
             if let Some((buf, fp)) = mask_readback {
                 let mut ptr = std::ptr::null_mut();
                 buf.Map(0, None, Some(&mut ptr)).unwrap();
@@ -392,6 +435,7 @@ fn combined_gpu_readback() {
                 }
             }
         }
+        println!("{w}x{h} generated {pairs} stereo pairs over eight inputs");
         assert!(pairs >= 4, "generated {pairs} stereo pairs");
     }
 }

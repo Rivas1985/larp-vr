@@ -1,6 +1,6 @@
 //! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! makes (`CreateSampler` and `CreateSamplerX`). Unset selects auto-soft in VR
+//! and off on flatscreen. An empty value disables offset adjustment.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -9,6 +9,10 @@
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
+//!
+//! VR texture clarity additionally subtracts half a mip on anisotropic
+//! material samplers in auto-soft mode. This is a sampler-level setting
+//! shared across the image, latched at VR startup.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
@@ -21,8 +25,8 @@
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
 //! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
 //! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
+//! dispatch receive only the optional fixed clarity offset until recreated.
+//! Static samplers in root signatures are unchanged. One INFO line logs the mode; once, after 30 s
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
 
@@ -242,6 +246,17 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(crate::sampler::console(words))
 }
 
+/// Avoid double bias when a user selected the stronger automatic or a fixed
+/// offset in the launcher. The existing comparison, reduction, and flat-LOD
+/// exclusions in `apply` still take precedence.
+fn clarity_offset(mode: Mode, filter: D3D12_FILTER, clarity: bool) -> f32 {
+    if clarity && mode == Mode::AutoSoft && matches!(filter.0, 0x54 | 0x55) {
+        -0.5
+    } else {
+        0.0
+    }
+}
+
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
@@ -253,7 +268,13 @@ pub(crate) fn adjust(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let clarity = crate::vr::active() && crate::vr::clarity_lod();
+    let extra = clarity_offset(mode, desc.Filter, clarity);
+    let (out, verdict) = apply(desc, offset(mode, ratio) + extra);
+    if extra != 0.0 && verdict == Verdict::Changed {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| crate::vr::log_msg("vr: texture clarity applied (-0.5 mip on anisotropic textures)"));
+    }
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -302,6 +323,21 @@ mod tests {
         assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
         assert_eq!(parse("0.5"), Mode::Offset(0.5));
         assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
+    }
+
+    #[test]
+    fn vr_clarity_only_adjusts_auto_soft_anisotropic_mips() {
+        let aniso = desc(|w| (w[1], w[2], w[13]) = (3, 3, 8));
+        let soft = Mode::AutoSoft;
+        assert_eq!(clarity_offset(soft, aniso.Filter, false), 0.0);
+        let bias = offset(soft, Some(0.5)) + clarity_offset(soft, aniso.Filter, true);
+        assert_eq!(apply(aniso, bias).0.MipLODBias, -1.5);
+        assert_eq!(clarity_offset(soft, desc(|_| {}).Filter, true), 0.0);
+        for m in [Mode::Off, Mode::Auto, Mode::Offset(-1.0)] {
+            assert_eq!(clarity_offset(m, aniso.Filter, true), 0.0);
+        }
+        let flat = D3D12_SAMPLER_DESC { MaxLOD: aniso.MinLOD, ..aniso };
+        assert_eq!(apply(flat, bias).1, Verdict::FlatLod);
     }
 
     #[test]

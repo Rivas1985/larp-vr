@@ -5,6 +5,9 @@ use windows::core::Interface;
 #[test]
 #[ignore = "run separately on a D3D12 adapter"]
 fn cheeky_hdr_readback() {
+    let detail = std::env::var_os("LARP_TEST_DETAIL").is_some();
+    crate::vr::set_clarity_periphery(detail);
+    crate::vr::set_clarity_history(detail);
     let dev = &crate::host::offline_host().unwrap().device;
     let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
