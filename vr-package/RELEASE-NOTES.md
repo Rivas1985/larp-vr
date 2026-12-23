@@ -15,9 +15,9 @@ Thanks to **Tigermaster (@tig3rmast3r)** for the headset roll and OSR improvemen
 
 ### Optional hair color fix
 
-For intermittent hair color flashes, enable **Hair Synchronization** in the launcher under **Graphics & Advanced**, or switch it during play under **F10 → VR Adv**. It applies to new hair color uploads immediately and saves your preference for both renderers. The default is off. This option does not reposition hair geometry. If you installed the earlier v0.9.33 build, download the full ZIP again to update both renderers and the launcher. You can remove the old **Launch-Hair-Test.cmd** shortcut.
+For intermittent hair color flashes, enable **Hair Synchronization** in the launcher under **Graphics & Advanced** and click **Save Settings**, or switch it during play under **F10 → VR Adv**. It applies to new hair color uploads immediately and saves your preference for both renderers. The default is off. This option does not reposition hair geometry. If you installed the earlier v0.9.33 build, download the full ZIP again to update both renderers and the launcher. You can remove the old **Launch-Hair-Test.cmd** shortcut.
 
-These changes draw on [VODKA v0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) and [Leila v2.2](https://github.com/tshadofr/Leila/tree/8c58ecf). See [renderer checks and credits](https://github.com/egaliTechnology/larp-vr/blob/v0.9.33/vr-package/Renderer-checks.md).
+These changes draw on [VODKA v0.9.1](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.1) and [Leila v2.2](https://github.com/tshadofr/Leila/tree/8c58ecf). See [renderer checks and credits](https://github.com/egaliTechnology/larp-vr/blob/3091e303c3d76e4e8d3db08e8c79428d66b48eea/vr-package/Renderer-checks.md).
 
 ### Full Windows install or update
 
@@ -31,4 +31,4 @@ For **PureDark AFW**, choose **AER + Reconstruction** or **AER + Reconstruction 
 
 Offline tests covered stereo geometry, both OSR submission paths, AFW with DLSS Frame Generation, OFA, Hybrid and six nonlinear sampling layouts at 3840 × 3552. Live headset alignment and the visual results in game still need verification.
 
-[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.32...v0.9.33) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.33/vr-package/NONLINEAR.md)
+[Updated renderer and launcher source](https://github.com/egaliTechnology/larp-vr/tree/3091e303c3d76e4e8d3db08e8c79428d66b48eea) · [Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.32...3091e303c3d76e4e8d3db08e8c79428d66b48eea) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/3091e303c3d76e4e8d3db08e8c79428d66b48eea/vr-package/NONLINEAR.md)
