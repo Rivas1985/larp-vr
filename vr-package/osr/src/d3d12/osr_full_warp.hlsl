@@ -58,6 +58,7 @@ Texture2D<float> NativePreviousDepth : register(t12);
 Texture2D<float2> AdjacentMotion : register(t13); // original native current->peer, immutable owned snapshot
 Texture2D<float4> NativePreviousColor : register(t14); // exact source-eye N2 history
 Texture2D<uint> HistoryInterval : register(t15); // classification stored with this exact raw history field
+Texture2D<float2> PreviousEyeMotion : register(t16); // resolve only, same grid and time as HistoryDepth
 // CurrentHistoryData row20: current->peer fraction, history advance fraction.
 SamplerState LinearClamp : register(s0);
 
@@ -74,7 +75,7 @@ cbuffer Osr : register(b0) {
     // History texels at or above this reversed depth are camera-attached
     // whatever the motion (kOsrFullLockedDistanceMetres); 2 = none.
     float LockedDepth;
-    float2 MotionScale;   // history splat: composed motion value -> depth texels; zero = none
+    float2 MotionScale;   // history splat and resolve: composed motion -> depth texels; zero = none
     float2 SourceDejitter;  // for SourceDepth
     float2 HistoryDejitter; // for HistoryDepth
 };
@@ -292,10 +293,23 @@ uint pack_position(float2 p) {
 }
 float2 unpack_position(uint v) { return float2(v & 0xffffu, v >> 16) / 8.0; }
 
+// A nearby railing and a tracked hand are both free to move across the
+// image. Only opt out of the weapon heuristic with continuous LARP N1
+// inputs. Preserve the separate first-person vehicle model.
+bool larp_free_near(float z) {
+#ifdef XRFG_LARP_CABIN
+    const uint required = 512u | 262144u;
+    return z >= LockedDepth && (Flags & required) == required &&
+           (Flags & (CabinFlag | 64u | 1024u | 4096u | 8192u)) == 0 && SceneState[uint2(4,0)] != 0;
+#else
+    return false;
+#endif
+}
+
 float2 history_texel_now(int2 t, float z, out bool locked) {
     float2 pos = float2(t) + 0.5 + HistoryDejitter;
     float2 now = pos; // single exit: fxc rejects early returns here
-    locked = z >= LockedDepth;
+    locked = z >= LockedDepth && !larp_free_near(z);
     if((Flags&2048u)!=0 && z>SkyDepth && SceneState[uint2(4,0)]!=0) {
         const float2 total=HistoryMotion.Load(int3(t,0))*MotionScale;
         const float2 at=pos+total+original_colour_phase(SourceDejitter-HistoryDejitter);
@@ -330,7 +344,8 @@ float2 history_texel_now(int2 t, float z, out bool locked) {
             float2 camera = before - pos;
             float2 object = total - camera;
             const float camera_length = length(camera);
-            locked = camera_length > LockedCameraTexels && length(total) < LockedRatio * camera_length;
+            const bool free_near = larp_free_near(z);
+            locked = !free_near && camera_length > LockedCameraTexels && length(total) < LockedRatio * camera_length;
             // Inferred screen lock cancels the camera's world reprojection,
             // not the surface's measured screen motion. A followed character
             // can still animate by several pixels between its real eye frames.
@@ -338,7 +353,7 @@ float2 history_texel_now(int2 t, float z, out bool locked) {
             // can contain unreliable camera/stereo residue and stays ignored.
             const float advance=(Flags&16384u)!=0?CurrentHistoryData[20].y:.5;
             if (locked) now = pos - advance * total;
-            else if (all(isfinite(object))) now = pos - advance * object;
+            else if (all(isfinite(object)) && (!free_near || any(total != 0))) now = pos - advance * object;
         }
     }
     return now;
@@ -392,7 +407,10 @@ bool history_landing(uint2 id, out float2 p, out uint word, out float2 origin) {
             }
         }
     }
-    if(ok && (Flags&16384u)!=0 && HistoryInterval.Load(int3(0,0,0))==2u) {
+    // Drop a departed wrist before it wins the depth test over the
+    // background. Both history passes bind the current real depth at t12.
+    const bool check_near = larp_free_near(z);
+    [branch] if(ok && (check_near || ((Flags&16384u)!=0 && HistoryInterval.Load(int3(0,0,0))==2u))) {
         // A classified older field may still be wrong on an animated edge.
         // Refuse a landed foreground surface the current eye sees through.
         const float landing_z=asfloat(word&~3u);
@@ -408,7 +426,7 @@ bool history_landing(uint2 id, out float2 p, out uint word, out float2 origin) {
                     const float d=NativePreviousDepth.Load(int3(clamp(base+int2(xx,yy),int2(0,0),int2(DepthSize)-1),0));
                     if(isfinite(d))near=max(near,d);
                 }
-                ok=expected<=SkyDepth || near>=expected*(1-DepthTolerance)-FarDepth;
+                ok=expected<=SkyDepth || near>=expected*(1-DepthTolerance)-FarDepth || (check_near && near==0);
             }
         }
     }
@@ -735,10 +753,13 @@ static uint probe_gate = 0;
 
 #ifdef XRFG_LARP_STILL_EDGE
 #include "still_edge.hlsli"
+static bool g_rejected_edge = false;
+static bool g_coherent_retry = false;
+bool source_halo_stale(float2 at_scene, float at_depth, float2 ndc);
 #endif
 
 bool resolve_history(int2 c, float2 depth_pixel, float2 ndc, bool use_offsets, out float4 result, out uint word,
-                     bool history_only = false) {
+                     bool history_only = false, float3 stereo_hit = 0) {
     word = HistorySplat.Load(int3(c, 0));
     result = 0;
     bool found = false;
@@ -771,6 +792,9 @@ bool resolve_history(int2 c, float2 depth_pixel, float2 ndc, bool use_offsets, o
         const int2 t = int2(floor(at_scene - HistoryDejitter));
         float history_near = 0.0;
         const float2 toward = halo_direction(HistoryDepth, t, at_depth, history_near);
+#ifdef XRFG_LARP_STILL_EDGE
+        bool edge_veto = false;
+#endif
         if((Flags&4096u)!=0 && history_near>at_depth*EdgeRatio+FarDepth &&
            !current_confirms_background(ndc,asfloat(word&~3u),result)) {
             float4 clean=0;float2 clean_at=0;
@@ -783,7 +807,12 @@ bool resolve_history(int2 c, float2 depth_pixel, float2 ndc, bool use_offsets, o
              !nearer_surface_present(c, at_depth)) &&
             !current_confirms_background(ndc,asfloat(word & ~3u),result))
 #ifdef XRFG_LARP_STILL_EDGE
-            found = larp_still_edge(ndc, depth_pixel, at_scene, word, at_depth, history_near, toward);
+        {
+            found = larp_still_edge(ndc, depth_pixel, at_scene, word, at_depth, history_near, toward, history_only);
+            edge_veto = !found;
+            if (!found && use_offsets && !history_only)
+                g_rejected_edge = true;
+        }
         // The peer ray was blocked, but this eye can still see the background.
         // Keep subpixel camera motion instead of snapping to a different texel.
         [branch] if (!local_landing && use_offsets && (history_only || !found) && (Flags & 4096u) == 0) {
@@ -793,6 +822,18 @@ bool resolve_history(int2 c, float2 depth_pixel, float2 ndc, bool use_offsets, o
                 result = HistoryColor.SampleLevel(LinearClamp, uv, 0);
                 g_history_position = uv * DepthSize;
                 found = true;
+            }
+        }
+        // Keep valid stereo and hidden-history hits. Only reopen the
+        // camera-only lookup when we recovered its motion-compensated peer.
+        [branch] if (edge_veto && !found && (use_offsets || g_coherent_retry) &&
+                     (word & HistoryLockedBit) == 0) {
+            found = larp_coherent_edge(t, at_depth, history_near, toward);
+            [branch] if (found && !history_only)
+                found = source_halo_stale(stereo_hit.xy, stereo_hit.z, ndc);
+            if (found) {
+                LARP_GATE(14u);
+                if (use_offsets && !history_only) g_coherent_retry = true;
             }
         }
 #ifdef XRFG_LARP_CABIN
@@ -1008,15 +1049,30 @@ bool adjacent_local_history(float2 source_at,float source_z,bool strict_surface,
     const float2 camera_at=float2((history_camera.x/history_camera.w+1)*.5*DepthSize.x,
                                   (1-history_camera.y/history_camera.w)*.5*DepthSize.y);
     const float camera_length=length(camera_at-peer_at);
-    if(camera_length<=LockedCameraTexels||length(at-peer_at)>=LockedRatio*camera_length)break;
-    const float expected=peer.z/peer.w;
+    const bool free_near = larp_free_near(source_z);
+    if(!free_near && (camera_length<=LockedCameraTexels||length(at-peer_at)>=LockedRatio*camera_length))break;
+    float expected=peer.z/peer.w;
+    if (free_near) {
+        // The raw N1 endpoint already includes the stereo step. Do not
+        // halve it or apply a second baseline. Validate the motion texel
+        // itself, especially on thin fingers against a distant background.
+        const float local = SourceDepth.Load(int3(t,0));
+        if (!isfinite(local) || abs(local-source_z)>DepthTolerance*source_z+FarDepth) break;
+        const float world_z=history_camera.z/history_camera.w;
+        if (length(at-camera_at)<1.0) expected=world_z;
+    }
     // A confirmed original N1 correspondence also identifies near cabin
     // surfaces. The common-peer attachment test above and the exact old
     // surface below still apply; no composed N2 near-motion inference.
     if(!isfinite(expected)||expected<=SkyDepth||expected>1)break;
     if(!surface_agrees(HistoryDepth,at,expected,HistoryDejitter))break;
-    [branch] if(strict_surface&&!surface_quad_agrees(HistoryDepth,at,expected,HistoryDejitter))break;
-    color=sample_nearest(HistoryColor,at/float2(DepthSize));previous_at=at;
+    bool uniform_depth = false;
+    [branch] if(strict_surface || free_near)
+        uniform_depth=surface_quad_agrees(HistoryDepth,at,expected,HistoryDejitter);
+    if(strict_surface && !uniform_depth)break;
+    color=(free_near && uniform_depth) ? HistoryColor.SampleLevel(LinearClamp, at/float2(DepthSize),0) :
+                      sample_nearest(HistoryColor,at/float2(DepthSize));
+    previous_at=at;
     found=true;
     } while(false);
     return found;
@@ -1254,12 +1310,13 @@ void resolve_pixel(uint3 id, bool map_only = false) {
             const bool prefer = (Flags & 4u) != 0 || sky || fringe;
             if (prefer) {
                 float4 previous = 0; uint previous_word = 0;
-                if (resolve_history(c, depth_pixel, ndc, true, previous, previous_word)) {
+                const float3 stereo_hit = float3(stereo_at, stereo_depth);
+                if (resolve_history(c, depth_pixel, ndc, true, previous, previous_word, false, stereo_hit)) {
                     float2 picked_history_at = g_history_position;
                     float history_weight = 1.0;
                     float4 still = 0; uint still_word = 0;
                     if ((previous_word & HistoryLockedBit) == 0 && HistoryOffset.Load(int3(c, 0)) != 0 &&
-                        resolve_history(c, depth_pixel, ndc, false, still, still_word)) {
+                        resolve_history(c, depth_pixel, ndc, false, still, still_word, false, stereo_hit)) {
                         const float3 third = float3(1.0, 1.0, 1.0) / 3.0;
                         const float gap = dot(abs(previous.rgb - still.rgb), third);
                         if (gap > ArbiterGap) {
@@ -1301,13 +1358,20 @@ void resolve_pixel(uint3 id, bool map_only = false) {
                     // alternate between this eye's detail and the other eye's
                     // DLSS reconstruction on every AER publication.
                     const bool near_attached = attached && zh >= LockedDepth;
-                    const bool warp_attached = (Flags & 128u) == 0 && zs >= LockedDepth;
+                    const bool warp_attached = (Flags & 128u) == 0 && zs >= LockedDepth && !larp_free_near(zs);
                     bool use_previous = warp_attached || (same && !near_attached) || nearer_unseen || (fringe && !attached);
 #ifdef XRFG_LARP_CABIN
                     if (cabin_depth(zs) && !same && warp_attached && SceneState[uint2(5,0)]!=CabinUnknown)
                         use_previous = nearer_unseen || (fringe && !attached);
 #endif
 #ifdef XRFG_LARP_STILL_EDGE
+                    [branch] if (!use_previous && !fringe && !attached && zh > SkyDepth &&
+                                  zs > zh * EdgeRatio + FarDepth && zs < LockedDepth &&
+                                  larp_static_seam(stereo_at, stereo_depth, depth_pixel, ndc, picked_history_at, zh)) {
+                        LARP_GATE(12u);
+                        previous = sample_nearest(HistoryColor, picked_history_at / float2(DepthSize));
+                        use_previous = true;
+                    }
                     // A stale fringe can seed a whole run of mirrored foreground.
                     float2 unused_donor;
                     [branch] if (use_previous && zh > zs * (1.0 + ArbiterGap) + FarDepth)
@@ -1342,7 +1406,16 @@ void resolve_pixel(uint3 id, bool map_only = false) {
         if (source_halo_stale(stereo_at, stereo_depth, ndc)) {
             LARP_MARK(64u);
             rejected_source_halo=history && (Flags&(4096u|8192u))!=0;
-            if(!rejected_source_halo) {
+            // Retry a rejected history edge only after the stereo colour
+            // has also failed. Keep the normal visibility vetoes below.
+            bool retry_edge = false;
+#ifdef XRFG_LARP_STILL_EDGE
+            retry_edge = g_rejected_edge;
+#ifdef XRFG_LARP_CABIN
+            retry_edge = retry_edge && (Flags & CabinFlag) == 0;
+#endif
+#endif
+            if(!rejected_source_halo && !retry_edge) {
                 WarpedOut[id.xy]=0;ResolvedOut[id.xy]=0;return;
             }
         } else {

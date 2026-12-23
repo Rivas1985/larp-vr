@@ -13,6 +13,6 @@ The resolve shader checks camera movement and measured foreground motion after a
 
 When a moving character leaves an old silhouette behind, current depth can disprove that foreground even if it appeared camera-locked. The fill pass limits reflection across depth boundaries and can use a nearby exposed patch without making it a reference for other holes.
 
-Only first-person vehicle cameras request cabin motion estimation. This lets OSR follow the dashboard while the car moves and reproject nearby geometry when the driver turns their head. OSR resets its history on transitions into or out of this mode. Other cameras retain the original near-object exemption. AFW is unchanged.
+Only first-person vehicle cameras request cabin motion estimation. This lets OSR follow the dashboard while the car moves and reproject nearby geometry when the driver turns their head. OSR resets its history on transitions into or out of this mode. Outside the cabin, continuous color-aligned N1 motion lets OSR reproject nearby scenery and track hands independently. Current depth rejects stale near surfaces before they obscure background history. If the motion contract is missing, the original 60 cm attachment rule remains in effect. AFW is unchanged.
 
 With OSR running, Ctrl+Home records two reconstructions, adjacent real frames and diagnostic buffers locally. The recorder writes an `ofxr-capture-v23286-*` directory beside the executable or in `%LOCALAPPDATA%\ofxr-bridge\Captures`. At 3072×2848 allow approximately 500 MiB per capture. F8 remains the VR recenter command.

@@ -87,7 +87,7 @@ class OsrFullWarp {
     UINT depth_width_{}, depth_height_{}, color_width_{}, color_height_{};
     DXGI_FORMAT format_{DXGI_FORMAT_UNKNOWN};
     static constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT; // kOsrMotionFormat
-    static constexpr UINT kSrvCount = 16, kUavCount = 8;
+    static constexpr UINT kSrvCount = 17, kUavCount = 8;
     static constexpr UINT kDescriptorsPerBlock = kSrvCount + kUavCount;
     enum Block : UINT { block_clear, block_splat_stereo, block_splat_history, block_splat_offset,
         block_resolve, block_inpaint, block_count };
@@ -211,7 +211,8 @@ class OsrFullWarp {
         const DXGI_FORMAT srv_formats[kSrvCount]{DXGI_FORMAT_R32_FLOAT, format_, DXGI_FORMAT_R32_UINT,
             DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT, format_, DXGI_FORMAT_R32_UINT, format_,
             kMotionFormat, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, adjacent_format, format_, DXGI_FORMAT_R32_UINT};
+            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT, adjacent_format, format_, DXGI_FORMAT_R32_UINT,
+            kMotionFormat};
         const DXGI_FORMAT uav_formats[kUavCount]{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, format_,
             DXGI_FORMAT_R32_UINT, format_, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT};
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -493,10 +494,18 @@ public:
                 std::memcpy(history_constants.backward_source,in.backward_source,sizeof(history_constants.backward_source));
                 std::memcpy(history_constants.source_dejitter,in.source_dejitter,sizeof(in.source_dejitter));
             }
+            bool validate_current_depth = classified_history;
+#ifdef XRFG_LARP_CABIN
+            // Validate near history against the current real eye before
+            // splatting. The native-history path owns t12 when active.
+            validate_current_depth |= current_motion && in.adjacent_motion && !cabin &&
+                !detect_interval && !in.conservative_cabin_history && !in.locked_follows &&
+                in.original_motion_color_aligned && !in.background_history_only;
+#endif
             const std::array<ID3D12Resource*, kSrvCount> srvs{history_depth.resource.Get(), nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, history_motion.resource.Get(), nullptr,nullptr,
                 classified_history?current_history_data_.Get():nullptr,
-                classified_history?in.source_depth:((history_constants.flags&2048u)!=0?history_depth_[source_eye].resource.Get():nullptr),
+                validate_current_depth?in.source_depth:((history_constants.flags&2048u)!=0?history_depth_[source_eye].resource.Get():nullptr),
                 nullptr,nullptr,classified_history?history_interval.resource.Get():nullptr};
             dispatch(list, splat_history_.Get(), bind(device, block_splat_history, srvs, {history_splat_.resource.Get()}),
                 history_constants, depth_width_, depth_height_);
@@ -521,11 +530,21 @@ public:
         barriers.track(warped_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         barriers.track(resolved_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         barriers.flush(list);
+        // t8 changes to current motion during resolve. Keep the destination
+        // eye's composed field available separately, in its own depth grid.
+        const bool compare_edge_motion = current_motion && in.adjacent_motion && in.use_history_motion &&
+            !in.native_history_motion && !classified_history && !detect_interval && !cabin &&
+            in.original_motion_color_aligned && !in.background_history_only;
+        if (compare_edge_motion) {
+            constants.motion_scale[0] = in.history_motion_scale[0];
+            constants.motion_scale[1] = in.history_motion_scale[1];
+        }
         const std::array<ID3D12Resource*,kSrvCount> resolve_srvs{in.source_depth,in.source_color,stereo_.resource.Get(),history_splat_.resource.Get(),
              in.use_history?history_depth.resource.Get():nullptr,in.use_history?history_color.resource.Get():nullptr,
              nullptr,nullptr,current_motion?in.source_motion:nullptr,history_offset_.resource.Get(),nullptr,
              (current_motion)?current_history_data_.Get():nullptr,current_motion?history_depth_[source_eye].resource.Get():nullptr,
-             current_motion?in.adjacent_motion:nullptr};
+             current_motion?in.adjacent_motion:nullptr,nullptr,nullptr,
+             compare_edge_motion?history_motion.resource.Get():nullptr};
         ID3D12Resource* scratch = nullptr;
 #ifdef XRFG_LARP_CAPTURE
         if (in.capture_choice) {
