@@ -212,6 +212,12 @@ enum VrRow {
     WeaponPitch,
     WeaponYaw,
     WeaponRoll,
+    SupportForward,
+    SupportUp,
+    SupportRight,
+    SupportPitch,
+    SupportYaw,
+    SupportRoll,
     WeaponReset,
     WeaponSave,
     Recenter,
@@ -291,9 +297,18 @@ const WEAPON_ROWS: &[VrRow] = &[
     VrRow::WeaponPitch,
     VrRow::WeaponYaw,
     VrRow::WeaponRoll,
+    VrRow::SupportForward,
+    VrRow::SupportUp,
+    VrRow::SupportRight,
+    VrRow::SupportPitch,
+    VrRow::SupportYaw,
+    VrRow::SupportRoll,
     VrRow::WeaponReset,
     VrRow::WeaponSave,
 ];
+
+/// The rows of the submenu that show at once: few, so the weapon stays in sight.
+const WEAPON_VISIBLE: usize = 8;
 
 const NO_WEAPON: &str = "Hold a weapon in your right hand first.";
 
@@ -307,13 +322,19 @@ fn weapon_field(r: VrRow) -> Option<usize> {
         VrRow::WeaponPitch => 3,
         VrRow::WeaponYaw => 4,
         VrRow::WeaponRoll => 5,
+        VrRow::SupportForward => 6,
+        VrRow::SupportUp => 7,
+        VrRow::SupportRight => 8,
+        VrRow::SupportPitch => 9,
+        VrRow::SupportYaw => 10,
+        VrRow::SupportRoll => 11,
         _ => return None,
     })
 }
 
 fn weapon_choices(field: usize) -> Vec<String> {
     let lim = larp_gpu::vr::WEAPON_CALIB_LIMITS[field];
-    let unit = if field < 3 { "mm" } else { "deg" };
+    let unit = if field % 6 < 3 { "mm" } else { "deg" };
     (-lim..=lim).map(|v| if v == 0 { format!("0 {unit}") } else { format!("{v:+} {unit}") }).collect()
 }
 
@@ -593,7 +614,8 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::WeaponCalibration => vec!["Open >".into()],
         VrRow::WeaponReset => vec!["Reset This Weapon".into()],
         VrRow::WeaponSave => vec![if larp_gpu::vr::weapon_calib_unsaved() { "Save (unsaved changes)" } else { "Saved" }.into()],
-        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
+        | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
             weapon_field(r).map(weapon_choices).unwrap_or_default()
         }
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
@@ -682,7 +704,8 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
         VrRow::Recenter => 0,
         VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
-        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
+        | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
             weapon_field(r).map_or(0, |f| {
                 (i32::from(vr::weapon_calib(vr::current_weapon())[f]) + vr::WEAPON_CALIB_LIMITS[f]) as usize
             })
@@ -970,7 +993,8 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 Err(e) => format!("Could not save weapon_calibration.ini ({e})."),
             });
         }
-        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll => {
+        VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
+        | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
             // The weapon this edit began on, even if another is drawn meanwhile.
             let id = s.menu.weapon_edit.map_or_else(vr::current_weapon, |(id, _)| id);
             if let Some(f) = weapon_field(r) {
@@ -1037,7 +1061,13 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::WeaponPitch => ("Pitch", "Tilts the muzzle (+ = up)."),
         VrRow::WeaponYaw => ("Yaw", "Turns the muzzle left or right (+ = right)."),
         VrRow::WeaponRoll => ("Roll", "Rolls the weapon around its barrel (+ = clockwise seen from behind)."),
-        VrRow::WeaponReset => ("Reset", "Returns the weapon in your hand to the default grip. Use Save to keep it that way."),
+        VrRow::SupportForward => ("Left Hand: Forward / Back", "Moves the left hand along the barrel while it holds the weapon (+ = toward the muzzle). Grip the weapon with both hands to see it."),
+        VrRow::SupportUp => ("Left Hand: Up / Down", "Moves the left hand up or down on the weapon (+ = up)."),
+        VrRow::SupportRight => ("Left Hand: Left / Right", "Moves the left hand sideways on the weapon (+ = right)."),
+        VrRow::SupportPitch => ("Left Hand: Pitch", "Tilts the left hand on the weapon (+ = fingers up)."),
+        VrRow::SupportYaw => ("Left Hand: Yaw", "Turns the left hand on the weapon (+ = right)."),
+        VrRow::SupportRoll => ("Left Hand: Roll", "Rolls the left hand around the barrel, to bring the palm under the weapon (+ = clockwise seen from behind)."),
+        VrRow::WeaponReset => ("Reset", "Returns this weapon and the left hand on it to the default grip. Use Save to keep it that way."),
         VrRow::WeaponSave => ("Save", "Writes weapon_calibration.ini beside larp.exe; it loads when the game starts. To share it, others copy the file into their own mod folder."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
         VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
@@ -1788,11 +1818,12 @@ fn act_on_vr(s: &mut State, page: usize, act: u32) {
     }
     let page = s.menu.page;
     let at = s.menu.cursor[page];
+    let visible = if page == VR_PAGE && s.menu.weapon_menu.is_some() { WEAPON_VISIBLE } else { VISIBLE };
     let top = &mut s.menu.top[page];
     if at < *top {
         *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
+    } else if at >= *top + visible {
+        *top = at + 1 - visible;
     }
 }
 
@@ -2175,15 +2206,14 @@ fn show_vr(s: &State, page: usize) {
     let mut rows = Vec::new();
     rows.push(title_bar(page));
     let subtitle = if submenu {
-        if larp_gpu::vr::current_weapon() == 0 {
-            "Weapon Calibration: no weapon in your right hand"
-        } else {
-            "Weapon Calibration: adjusting the weapon in your hand"
+        match larp_gpu::vr::current_weapon() {
+            0 => "Weapon Calibration: no weapon in your right hand".to_owned(),
+            id => format!("Weapon Calibration: weapon {id:08X}"),
         }
     } else if page == VR_ADV_PAGE {
-        "Advanced PCVR settings (auto-saved to vr_settings.ini)."
+        "Advanced PCVR settings (auto-saved to vr_settings.ini).".to_owned()
     } else {
-        "Live PCVR settings (auto-saved to vr_settings.ini)."
+        "Live PCVR settings (auto-saved to vr_settings.ini).".to_owned()
     };
     rows.push(row(
         Band::Plain,
@@ -2193,7 +2223,7 @@ fn show_vr(s: &State, page: usize) {
         ],
     ));
     rows.push(rule());
-    for slot in 0..if submenu { WEAPON_ROWS.len() } else { VISIBLE } {
+    for slot in 0..if submenu { WEAPON_VISIBLE } else { VISIBLE } {
         let Some(&item) = vr_rows.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;

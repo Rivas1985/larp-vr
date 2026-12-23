@@ -1220,7 +1220,10 @@ mod copy {
                     // 45% of the view's width: readable, and the weapon below stays in sight.
                     let (w, h) = size(panel, &Look::menu(1));
                     let s = (0.45 * width as f32 / w as f32).min(0.6 * height as f32 / h as f32).max(0.5);
-                    (raster(panel, Look { scale: s, ..Look::menu(1) }), 0)
+                    // The menu's skin draws at whole scales only: draw larger and shrink.
+                    let whole = s.ceil();
+                    let shrink = s / whole;
+                    (squeeze(raster(panel, Look::menu(whole as u32)), shrink, shrink), 0)
                 }
                 Place::Corner | Place::Top => {
                     let look = corner_look(panel, Output::new(place, width, height, format))?;
@@ -1326,7 +1329,7 @@ mod copy {
             }
             Place::Top => ((output.0.saturating_sub(panel.0)) / 2, (inset + pad_y).min(max_y)),
             Place::Middle => ((output.0.saturating_sub(panel.0)) / 2, (output.1.saturating_sub(panel.1)) / 2),
-            Place::View => (max_x / 2, ((output.1 as f32 * 0.14) as u32).min(max_y)),
+            Place::View => (max_x / 2, ((output.1 as f32 * 0.25) as u32).min(max_y)),
         }
     }
 
