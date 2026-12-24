@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod fists;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -2067,7 +2068,9 @@ impl Hub {
             controller: larp_gpu::vr::controller_state(),
             physical_pressed: host_pad.pressed(),
         };
-        let vr_pad = host::vr_controller_pad(sample.controller);
+        let mut controller = sample.controller;
+        controller.right_stick_click &= !larp_gpu::vr::look_behind_off();
+        let vr_pad = host::vr_controller_pad(controller);
         if let Some(vp) = vr_pad {
             if vp.pressed() {
                 note_input(LastInput::Pad);
@@ -3002,7 +3005,7 @@ mod host {
             buttons |= B;
         }
         let fist_mode = larp_gpu::vr::unarmed_fist_mode();
-        let swing_punch = fist_mode && larp_gpu::vr::swing_melee_active();
+        let swing_punch = (fist_mode || larp_gpu::vr::melee_in_hand()) && larp_gpu::vr::swing_melee_active();
         // Releasing the modifier before X must not send an extra X action.
         let consumed = super::menu_x_consumed(vr.x, thumbrest_mod || both_grips,
             MENU_X.load(std::sync::atomic::Ordering::Relaxed));
@@ -3202,23 +3205,23 @@ mod host {
                 left_y = 0.0;
             }
         }
-        let boxing_guard = fist_mode && vr.left_trigger >= 0.15 && vr.right_trigger >= 0.15;
+        // Two-trigger boxing guard: unarmed, both triggers squeezed together make fists and never
+        // reach the title, whose aim would draw the last weapon. One alone (loot, dancing, gas
+        // pump) passes after a moment, in which the other may still follow.
+        static FISTS: std::sync::Mutex<super::fists::FistGate> = std::sync::Mutex::new(super::fists::FistGate::new());
+        let triggers = [trig_dz(vr.left_trigger), trig_dz(vr.right_trigger)];
+        let mut fists = FISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let [left_trigger, right_trigger] = if fist_mode {
+            fists.pass(triggers, std::time::Instant::now())
+        } else {
+            *fists = super::fists::FistGate::new();
+            triggers
+        };
+        drop(fists);
         Some(PadState {
             buttons,
-            // Two-trigger boxing guard: suppress LT & RT only when BOTH triggers are squeezed
-            // together (or during a swing pulse) when unarmed so holding both triggers lets you
-            // box with both fists without canned punches/aiming, while LT alone (loot/pickup)
-            // and RT alone (dancing, gas pump, boat wash, RT prompts) pass through normally.
-            left_trigger: if swing_punch || boxing_guard {
-                0.0
-            } else {
-                trig_dz(vr.left_trigger)
-            },
-            right_trigger: if pointed.takes_right || swing_punch || boxing_guard {
-                0.0
-            } else {
-                trig_dz(vr.right_trigger)
-            },
+            left_trigger: if swing_punch { 0.0 } else { left_trigger },
+            right_trigger: if pointed.takes_right || swing_punch { 0.0 } else { right_trigger },
             left_x,
             left_y,
             right_x,

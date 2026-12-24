@@ -3848,6 +3848,44 @@ extern "system" fn render_attachment(entity:usize,out:*mut [[f32;4];4],flag:u8)-
     result
 }
 
+static RELOAD_START:AtomicUsize=AtomicUsize::new(0);
+
+/// The reload task's start. Address from dariulone/VI-vr-port (GPL-3.0-or-later).
+extern "system" fn start_reload(task:usize,slot:i32)->u8 {
+    // SAFETY: the task is live for this call; its owner is at + 0x10.
+    let owner=if task>65536 {unsafe{((task+0x10) as *const usize).read_unaligned()}} else {0};
+    if larp_hle::arm_ik::gunplay::blocks_reload(owner) {return 0;}
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,i32)->u8=
+        unsafe{std::mem::transmute(RELOAD_START.load(Ordering::Acquire))};
+    original(task,slot)
+}
+
+static WEAPON_DRAW:AtomicUsize=AtomicUsize::new(0);
+
+// Address from dariulone/VI-vr-port (GPL-3.0-or-later), vrik_hooks.rs.
+extern "system" fn draw_weapon(data:usize,entity:usize,frame:u32,mask:u64)->u64 {
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,usize,u32,u64)->u64=
+        unsafe{std::mem::transmute(WEAPON_DRAW.load(Ordering::Acquire))};
+    larp_hle::arm_ik::gunplay::round_weapon_draw(entity,false);
+    let r=original(data,entity,frame,mask);
+    larp_hle::arm_ik::gunplay::round_weapon_draw(entity,true);
+    r
+}
+
+static WEAPON_FIRE:AtomicUsize=AtomicUsize::new(0);
+
+/// One shot of any weapon. Address and layout from dariulone/VI-vr-port (GPL-3.0-or-later).
+extern "system" fn fire_weapon(weapon:usize,shot:usize,a:usize,b:u32)->u64 {
+    larp_hle::arm_ik::gunplay::fired(weapon,shot);
+    larp_hle::arm_ik::gunplay::aim_shot(weapon,shot);
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,usize,usize,u32)->u64=
+        unsafe{std::mem::transmute(WEAPON_FIRE.load(Ordering::Acquire))};
+    original(weapon,shot,a,b)
+}
+
 pub fn arm_palettes(hash:&str,base:usize) {
     if !larp_gpu::vr::active(){return;}
     let Some(h)=larp_game::hooks::hooks(hash) else{return;};
@@ -3863,6 +3901,24 @@ pub fn arm_palettes(hash:&str,base:usize) {
     // A partial installation only passes calls through.
     larp_hle::arm_ik::enable_for_title(base);
     larp_gpu::vr::log_msg("vr: skeletal IK palette callbacks ready");
+    // push r14; push rsi; push rdi; push rbx; sub rsp, 28h.
+    match unsafe{larp_loader::detour(base+0x0E0_A130,&[0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28],&[],fire_weapon as *const () as usize,&WEAPON_FIRE)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: weapon fire callback ready"),
+        Err(e)=>larp_gpu::vr::log_msg(&format!("vr: weapon fire callback unavailable, the title aims: {e:?}")),
+    }
+    // push r15; push r14; push r13.
+    match unsafe{larp_loader::detour(base+0x35A_B540,&[0x41,0x57,0x41,0x56,0x41,0x55],&[],draw_weapon as *const () as usize,&WEAPON_DRAW)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: weapon draw callback ready"),
+        Err(e)=>larp_gpu::vr::log_msg(&format!("vr: weapon draw callback unavailable: {e:?}")),
+    }
+    // push r15; push r14; push rsi; push rdi.
+    match unsafe{larp_loader::detour(base+0x169_79F0,&[0x41,0x57,0x41,0x56,0x56,0x57],&[],start_reload as *const () as usize,&RELOAD_START)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: manual reload callback ready"),
+        Err(e)=>{
+            larp_hle::arm_ik::gunplay::disable_reload();
+            larp_gpu::vr::log_msg(&format!("vr: manual reload unavailable, the title reloads: {e:?}"));
+        }
+    }
     let lookup=h.prop_lookup;
     let addr=base+lookup.rva;
     // The reference lookup is called directly, never patched.

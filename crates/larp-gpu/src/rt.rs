@@ -1028,8 +1028,12 @@ impl CopyAccess {
         true
     }
 
+    fn can_land(&self) -> bool {
+        self.writers.is_empty() && self.readers == 0
+    }
+
     fn can_compact(&self) -> bool {
-        self.writers.is_empty() && self.compacting == 0
+        self.can_land() && self.compacting == 0
     }
 
     fn compact(&mut self) -> bool {
@@ -3856,8 +3860,9 @@ impl Drop for Landed {
                 let Some(v) = m.get_mut(&c.name) else { continue };
                 let Some(g) = v.standing().filter(|g| g.build == c.from_build) else { continue };
                 // A writer can have sized against g without publishing its
-                // pending generation yet. Do not invalidate that snapshot.
-                if active.get(&c.name).is_some_and(|a| !a.writers.is_empty()) {
+                // pending generation yet. A title copy can also have pinned
+                // this source since we claimed it. Preserve both snapshots.
+                if active.get(&c.name).is_some_and(|a| !a.can_land()) {
                     continue;
                 }
                 let data = Structure {
@@ -3893,8 +3898,10 @@ impl Drop for Landed {
             COMPACTED.fetch_add(replaced.len() as u64, Ordering::Relaxed);
             COMPACTED_FROM.fetch_add(from, Ordering::Relaxed);
             COMPACTED_TO.fetch_add(to, Ordering::Relaxed);
+            // Later flights may have read the old table while the copy ran.
+            // Retire against their submission tags, outside both locks.
+            crate::host::retire(replaced);
         }
-        // The old generations and both leases are released outside both locks.
     }
 }
 
@@ -8490,6 +8497,18 @@ mod prebuilt_tests {
     }
 
     #[test]
+    fn a_pinned_title_reader_blocks_compaction_until_reset() {
+        let (v, _) = submitted();
+        let mut access = CopyAccess::default();
+        assert_eq!(access.read(&v, 7), Some(CopySource::Pinned));
+        assert!(!access.compact());
+        assert!(!access.can_land());
+        access.readers -= 1;
+        assert!(access.compact());
+        assert!(access.can_land());
+    }
+
+    #[test]
     fn a_compaction_claim_does_not_refuse_a_write_but_forbids_in_place_reuse() {
         let name = NAME + 2;
         let mut writer = ListAccess::new(5);
@@ -8805,6 +8824,20 @@ mod prebuilt_tests {
             drop(Landed(copies));
             assert_eq!(first.build, current(NAME).unwrap().build);
             assert_eq!(memory().compacted, count + 1);
+        });
+    }
+
+    #[test]
+    fn a_title_reader_pinned_after_claim_blocks_landing() {
+        with_copy(|_access, copies| {
+            let mut reader = ListAccess::new(3);
+            assert!(reader.copy(NAME, &map_read().as_ref().unwrap()[&NAME], NAME + 20));
+            let from = copies[0].from_build;
+            drop(Landed(copies.clone()));
+            assert_eq!(current(NAME).unwrap().build, from);
+            drop(reader);
+            drop(Landed(copies));
+            assert_ne!(current(NAME).unwrap().build, from);
         });
     }
 

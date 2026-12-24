@@ -9,6 +9,42 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 ---
 
 
+
+## LarpCity VR 0.9.340 (beta, on larp-vr v0.9.33)
+
+### Weapons in your hands
+- **Two-hand grip.** Hold the left trigger near the fore-end: the left hand takes the weapon's own support point and steers the barrel. Virtual Stock steadies the aim.
+- **Manual reload.** Click the right stick to drop the magazine or open the weapon. Take a new load at your belt with the left trigger, push it in, and draw the slide if the chamber is empty.
+  - **Revolvers:** all rounds together, or one by one (*Revolver Reload*).
+  - **Pump shotguns:** shells one by one, and you work the pump after each shot (*Shotgun Pump*).
+  - **Break-open shotguns:** lift the barrels with your left hand to close them.
+- **Shots leave the barrel**, so you can aim with the iron sights. The red dot can be turned off (*Aim Dot*).
+- **Recoil** in your hands, steadier with both (*Weapon Recoil*: Off, Light, Medium, Strong).
+- **Finger poses** for 53 weapons.
+- **Weapon calibration** (F10 > VR > Weapon Calibration): position and rotation per weapon, for each hand, saved in `weapon_calibration.ini`.
+- **Weapons stay still in your hand** while you walk, and no longer stick to the view.
+
+### Your body
+- **Shoulders, elbows and forearms** hang on your chest instead of following the game's animation.
+- **The torso leans and squats** under the headset, with the feet on the ground (*Body Model*).
+- **Crouching for real** works with empty hands too.
+
+### Hands
+- **Knives and clubs:** hold the right trigger and swing. The game has no command to throw knives.
+- **Both triggers with empty hands** make fists and no longer draw a weapon.
+
+All options are in **F10 > VR**. To go back to the old behaviour, turn off *Manual Reload*, *Shots From Barrel* and *Weapon Recoil*, and set *Body Model* to *Old Arms*.
+
+### Known limits
+- **Only a few weapons are calibrated so far** (9, among them the Duke 556, Kozlov KZ-59, Girardi ES9, Scorpio Akulus, Fortune & Son Gorse 425 and Shrewsbury Drifter). The others may sit a little off, with a finger through the weapon. **You can adjust any weapon yourself in the mod's menu:** hold it, open **F10 > VR > Weapon Calibration**, move it until it fits your hand and choose Save. **More weapons will come calibrated in a future update.**
+- The aim dot is exact at about 15 m and drifts a little at other distances.
+- The **nonlinear** renderer has the same changes but has been tested less.
+- Magazine and shell positions of some weapons were not checked in the headset.
+
+### Also
+- **RTX 50 (Blackwell):** automatic prebuilt ray-tracing compaction is off by default, as in VODKA v0.9.0 (#4149, #4322). `LARP_RT_COMPACT_PREBUILT=1` turns it back on.
+- **Distant building windows no longer stay white or flash at night** (#3340; #4360 by `BUZZARDGTA`, design by `Obuk0`). `LARP_WINDOW_FENCE=0` turns the fix off.
+
 ## LarpCity VR 0.9.271 (beta, on larp-vr v0.9.27)
 
 - **Kestrel Hybrid: car mirrors and cockpit no longer jump sideways.** With **Disable AFW in Vehicle** On (the default), anything in the car closer than 1.35 m (dashboard, pillars, rear-view and side mirrors) now comes from that eye's own last real view, turned with the head, the same bypass PureDark AFW uses. Projecting the other eye moved a mirror's reflection by the mirror's own disparity, so it alternated left and right every frame.
@@ -129,6 +165,7 @@ See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scri
 ## Credits
 - **[larp-vr (`egaliTechnology/larp-vr`)](https://github.com/egaliTechnology/larp-vr)** — the standalone PCVR project (v0.9.5).
 - **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3)** & **[LC (`larp`)](https://github.com/LC/larp)** — Xbox Series → PC compatibility layer.
+- **[VI-vr-port (`dariulone/VI-vr-port`)](https://git.gtahub.st/dariulone/VI-vr-port)** (GPL-3.0-or-later for the parts used) — skeleton layout and bone names used to find each weapon's grip points, the left hand's pose and grab limits in the two-hand grip, the finger poses of its 53 weapons, the title's ammunition, reload, firing and sound entry points, the body solver (shoulders, elbows, forearm twist, torso and knees, which it shares with the author's MIT-licensed [`dariulone/cyberpunk-vr-port`](https://github.com/dariulone/cyberpunk-vr-port)), how the title records which character carries a weapon, and the reference for the weapon handling work.
 - **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)** — Depth-based stereo warp architecture and VR design baseline; the aiming-eye and hand-marker ideas in 0.9.6. Thanks also to its forks: [zcoppola/vivr](https://github.com/zcoppola/vivr), [ytc44/vivr](https://github.com/ytc44/vivr), [shehbajdhillon/vivr](https://github.com/shehbajdhillon/vivr), [alxxqzz/vivr](https://github.com/alxxqzz/vivr), [Gaijin81/vivr](https://github.com/Gaijin81/vivr), [esp1esp1/vivr](https://github.com/esp1esp1/vivr), [mattymattmattmatt/VRVI](https://github.com/mattymattmattmatt/VRVI), [mtp-24/vivr](https://github.com/mtp-24/vivr), and [Joehoehoepi/vivr](https://github.com/Joehoehoepi/vivr).
 - **[Rivas1985 (`Rivas1985/larp-vr`)](https://github.com/Rivas1985/larp-vr)** — Tunable **RT Stereo History Fix** and **RT Reflection History** (`F10 → VR Adv`) controls and startup reflection-history inspection.
 - **[kagian2 (`kagian2/larp-vr`)](https://github.com/kagian2/larp-vr)** — Halo-free epipolar disocclusion search, 2×2 nearest-depth filtering, and adaptive footprint supersampling for Depth 3D stereo warp.

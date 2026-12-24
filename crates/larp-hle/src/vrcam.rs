@@ -37,6 +37,26 @@ struct FpAnchor {
     recenter_gen: u32,
 }
 static FP_ANCHOR: Mutex<Option<FpAnchor>> = Mutex::new(None);
+/// Yaw and pitch of the view last drawn in first person, and when.
+static LAST_VIEW: std::sync::Mutex<Option<(f32, f32, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+fn last_view() -> Option<(f32, f32)> {
+    (*LAST_VIEW.lock().unwrap_or_else(|e| e.into_inner()))
+        .filter(|(.., at)| at.elapsed() < std::time::Duration::from_millis(300))
+        .map(|(yaw, pitch, _)| (yaw, pitch))
+}
+
+/// A camera's right, forward and up without roll; the fourth column of each row stays.
+fn level_basis(f: &[[f32; 4]; 4], yaw: f32, pitch: f32) -> [[f32; 4]; 3] {
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    [
+        [sy, -cy, 0.0, f[0][3]],
+        [cy * cp, sy * cp, sp, f[1][3]],
+        [-cy * sp, -sy * sp, cp, f[2][3]],
+    ]
+}
+
 /// The drawn view's yaw on the last motion-aim frame. When LT is released the first-person anchor
 /// resumes from it, so the world stays where it was in the headset instead of snapping to the
 /// game camera the gun had turned (each snap left the view a few degrees off the HMD).
@@ -342,7 +362,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         if larp_gpu::vr::level_recenter() && AIM_RECENTER_GEN.swap(hd.recenter_gen, Ordering::Relaxed) != hd.recenter_gen {
             *AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // `LAST_DECOUPLED_YAW` stays: with a weapon out the title's camera looks along its
+            // barrel, and the new centre is where the player looks.
         }
         let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
             if in_vehicle {
@@ -394,6 +415,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                     *py = Some(gta_yaw);
                     if is_third_person {
                         tp_in_place_basis(f).unwrap_or([f[0], f[1], f[2]])
+                    } else if let Some((yaw, pitch)) = last_view() {
+                        level_basis(f, yaw, pitch)
                     } else {
                         [f[0], f[1], f[2]]
                     }
@@ -433,6 +456,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             let head_yaw = f[1][1].atan2(f[1][0]);
             if !is_third_person {
                 *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = Some(head_yaw);
+                *LAST_VIEW.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((head_yaw, f[1][2].clamp(-1.0, 1.0).asin(), std::time::Instant::now()));
             }
             // Keep left-stick locomotion aligned with the player's HEAD rather than gun aim.
             larp_gpu::vr::set_move_yaw_offset(wrap_pi(head_yaw - gta_yaw));
@@ -527,24 +552,10 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                     wrap_pi(a.anchor_yaw + hd.yaw)
                 };
                 let target_pitch = hd.pitch.clamp(-1.45, 1.45);
-                let (sy, cy) = target_yaw.sin_cos();
-                let hfwd = [cy, sy, 0.0, f[1][3]];
-                let hright = [sy, -cy, 0.0, f[0][3]];
-                let hup = [0.0, 0.0, 1.0, f[2][3]];
-                let (sp, cp) = target_pitch.sin_cos();
-                f[0] = hright;
-                f[1] = [
-                    hfwd[0] * cp + hup[0] * sp,
-                    hfwd[1] * cp + hup[1] * sp,
-                    hfwd[2] * cp + hup[2] * sp,
-                    f[1][3],
-                ];
-                f[2] = [
-                    hup[0] * cp - hfwd[0] * sp,
-                    hup[1] * cp - hfwd[1] * sp,
-                    hup[2] * cp - hfwd[2] * sp,
-                    f[2][3],
-                ];
+                let basis = level_basis(f, target_yaw, target_pitch);
+                f[..3].copy_from_slice(&basis);
+                *LAST_VIEW.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((target_yaw, target_pitch, std::time::Instant::now()));
                 if hd.right_stick_active || look_locked {
                     larp_gpu::vr::set_cam_residual(0.0, 0.0);
                 } else {
@@ -574,11 +585,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                         lm.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
                     }
                 };
-                if larp_gpu::vr::unarmed_fist_mode() || recently_swung {
+                // LarpCity VR: only with fists made, and never against crouching.
+                let fists = larp_gpu::vr::unarmed_fist_levels().iter().all(|&l| l > 0.3);
+                if fists || recently_swung {
                     // Keep the camera tightly tethered to the player's eye socket during boxing/melee
                     // lunges and never allow leaning backward into the neck/head mesh.
                     dx = dx.clamp(-0.08, 0.08);
-                    dy = dy.clamp(-0.15, 0.06);
+                    dy = dy.min(0.06);
                     dz = dz.clamp(-0.08, 0.02);
                 }
             }
@@ -615,7 +628,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
         // Use the center camera, before any per-eye shift.
         if !larp_gpu::vr::synced_freeze_active() {
-            crate::arm_ik::camera(*f);
+            crate::arm_ik::camera(*f, total_delta);
         }
 
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
