@@ -27,6 +27,8 @@ option!(WEAPON_FINGERS, weapon_fingers, set_weapon_fingers, 1, 1);
 /// The red dot where the weapon points, and shots that start at the muzzle along the barrel.
 option!(AIM_DOT, aim_dot, set_aim_dot, 1, 1);
 option!(BARREL_SHOTS, barrel_shots, set_barrel_shots, 1, 1);
+/// The player's body around the hands: 0 the old arms, 1 new arms, 2 new arms and body.
+option!(BODY_IK, body_ik, set_body_ik, 2, 2);
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);

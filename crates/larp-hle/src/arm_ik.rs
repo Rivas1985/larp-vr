@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "gunplay.rs"]
 pub mod gunplay;
+#[path = "body.rs"]
+mod body;
 
 type Matrix = [[f32; 4]; 4];
 type Bone = [f32; 12];
@@ -43,6 +45,7 @@ struct Frame {
     body: Matrix,
     view: Matrix,
     targets: [Option<Target>; 2],
+    posture: body::Posture,
 }
 
 fn xyz(row: [f32; 4]) -> V {
@@ -107,7 +110,8 @@ fn read<T: Copy + Default>(at: usize) -> Option<T> {
 /// Along the thing itself, as with a barrel, the title would throw it at the sky or the feet.
 const AHEAD: V = [0.0, 1.0, 0.0];
 
-fn capture(base: usize, cam: Matrix) -> Option<Frame> {
+/// `moved` is how far the headset took the camera from the title's own place.
+fn capture(base: usize, cam: Matrix, moved: V) -> Option<Frame> {
     let hands = vr::grip_samples()?;
     let player = read::<usize>(base.checked_add(PLAYER_SLOT)?)?;
     let instance = read::<usize>(player.checked_add(0x28)?)?;
@@ -139,16 +143,19 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
             }
         }
     }
+    let to_body = |v: V| axes.map(|axes| axes.map(|a| dot(a, v)));
+    let posture = body::posture(to_body(moved)?, to_body(xyz(cam[1]))?, to_body(xyz(cam[2]))?, carried.is_some());
     targets.iter().any(Option::is_some).then_some(Frame {
         player,
         instance,
         body,
         view: cam,
         targets,
+        posture,
         when: Instant::now(),
     })
 }
-pub fn camera(cam: Matrix) {
+pub fn camera(cam: Matrix, moved: V) {
     let base = BASE.load(Acquire);
     if base == 0 {
         return;
@@ -162,7 +169,7 @@ pub fn camera(cam: Matrix) {
         && !crate::vehicle::is_cinematic_camera_active()
         && !crate::mouselook::look_locked()
     {
-        capture(base, cam)
+        capture(base, cam, moved)
     } else {
         None
     };
@@ -854,7 +861,7 @@ fn plan(
     targets: [Option<Target>; 2],
     wrists: &mut [Option<Wrist>; 2],
 ) -> Option<Vec<(usize, Bone)>> {
-    plan_with_fists(rig, &[], poses, map, targets, [0.0, 0.0], wrists)
+    plan_with_fists(rig, &[], poses, map, targets, [0.0, 0.0], None, wrists)
 }
 
 fn plan_with_fists(
@@ -864,6 +871,7 @@ fn plan_with_fists(
     map: &[i16],
     targets: [Option<Target>; 2],
     fists: [f32; 2],
+    posed: Option<(&body::Map, &body::Posed)>,
     wrists: &mut [Option<Wrist>; 2],
 ) -> Option<Vec<(usize, Bone)>> {
     let index = |i: usize| {
@@ -887,7 +895,10 @@ fn plan_with_fists(
         }
         sides[side] = true;
         let Some(goal) = targets[side] else { continue };
-        let new = solve(old, goal.wrist)?;
+        let new = match posed.and_then(|(_, p)| p.joints[side]) {
+            Some(joints) => joints,
+            None => solve(old, goal.wrist)?,
+        };
         let mut turns = [
             qbetween(sub(old[1], old[0]), sub(new[1], new[0]))?,
             qbetween(sub(old[2], old[1]), sub(new[2], new[1]))?,
@@ -985,6 +996,15 @@ fn plan_with_fists(
             if !valid(bone) {
                 return None;
             }
+            if let Some((q, at)) = posed.filter(|_| part < 2).and_then(|(_, p)| p.bones.get(i).copied().flatten()) {
+                bone[..4].copy_from_slice(&q);
+                bone[4..7].copy_from_slice(&at);
+                if !valid(bone) {
+                    return None;
+                }
+                changes.push((idx, bone));
+                continue;
+            }
             let p = position(bone);
             if part < 2 && i != s && i != e {
                 part = usize::from(distance(p, old[1], old[2]) < distance(p, old[0], old[1]));
@@ -1054,7 +1074,7 @@ fn plan_with_fists(
         // Two passes handle child bones whose index precedes or follows their parent.
         for _ in 0..2 {
             for i in 0..parents.len() {
-                if arm_ancestor[i] || worn_side[i].is_some() {
+                if arm_ancestor[i] || worn_side[i].is_some() || posed.is_some_and(|(m, _)| m.is_torso(i)) {
                     continue;
                 }
                 let Some(idx) = index(i) else { continue };
@@ -1112,6 +1132,18 @@ fn plan_with_fists(
             }
         }
     }
+    // LarpCity VR: the rest of the body.
+    for (i, place) in posed.iter().flat_map(|(_, p)| p.bones.iter().enumerate()) {
+        let Some((q, at)) = *place else { continue };
+        let Some(idx) = index(i).filter(|&idx| !seen[idx]) else { continue };
+        let mut bone = poses[idx];
+        bone[..4].copy_from_slice(&q);
+        bone[4..7].copy_from_slice(&at);
+        if valid(bone) {
+            seen[idx] = true;
+            changes.push((idx, bone));
+        }
+    }
     (!changes.is_empty()).then_some(changes)
 }
 
@@ -1143,7 +1175,16 @@ struct Cache {
     parents: Vec<i16>,
     rig: Rig,
     fingers: [Option<gunplay::FingerRig>; 2],
+    body: Option<body::Map>,
 }
+/// The body posed last, for what the title attaches to it.
+struct Worn {
+    player: usize,
+    when: Instant,
+    moved: Vec<Option<(V, V, Q)>>,
+}
+static WORN: Mutex<Option<Worn>> = Mutex::new(None);
+static BODY: Mutex<Option<body::State>> = Mutex::new(None);
 static RIG: Mutex<Option<Cache>> = Mutex::new(None);
 static BUSY: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
 static COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1190,6 +1231,7 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
     // SAFETY: title owns these arrays throughout the callback. Counts, alignment
     // and committed ranges are validated. End all immutable borrows before writes.
     let mut wrists = [None, None];
+    let mut posed = None;
     let changes = {
         let p = unsafe { std::slice::from_raw_parts(parents as *const i16, n) };
         let poses = unsafe { std::slice::from_raw_parts(first as *const Bone, m) };
@@ -1212,14 +1254,40 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
                 "vr: IK player rig bones={n} model={m} arms={:?}",
                 rig.each_ref().map(|a| a.joints)
             ));
+            let skeleton = gunplay::read_skeleton(data, p);
+            let body = skeleton.as_ref().and_then(|(names, rest)| body::map(names, p, rest));
+            vr::log_msg(&format!("vr: body rig found={}", body.is_some()));
             *cache = Some(Cache {
+                body,
                 data,
                 parents: p.to_vec(),
                 rig,
-                fingers: gunplay::read_finger_rigs(data, p),
+                fingers: gunplay::read_finger_rigs(skeleton, p),
             });
         }
         let cache = cache.as_ref()?;
+        let map = cache.body.as_ref().filter(|_| vr::body_ik() != 0);
+        let live = |i: usize| {
+            let b = *poses.get(usize::try_from(*indices.get(i)?).ok()?)?;
+            valid(b).then(|| (qnorm(orientation(b)), position(b)))
+        };
+        let posture = (vr::body_ik() == 2).then_some(&frame.posture);
+        posed = map.and_then(|map| {
+            let mut state = BODY.lock().unwrap_or_else(|e| e.into_inner());
+            body::pose(map, live, frame.targets, posture, frame.when, state.get_or_insert_default())
+        });
+        if map.is_some() {
+            static POSED: AtomicUsize = AtomicUsize::new(0);
+            static FAILED: AtomicUsize = AtomicUsize::new(0);
+            let count = if posed.is_some() { &POSED } else { &FAILED };
+            let n = count.fetch_add(1, Relaxed);
+            if n < 5 || n % 900 == 0 {
+                vr::log_msg(&format!(
+                    "vr: body posed={} ({n}) {:.2?} wrists={:.2?} joints={:.2?}",
+                    posed.is_some(), frame.posture, frame.targets.map(|t| t.map(|t| t.wrist)), posed.as_ref().map(|p| p.joints),
+                ));
+            }
+        }
         let mut changes = plan_with_fists(
             &cache.rig,
             p,
@@ -1227,6 +1295,7 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
             indices,
             frame.targets,
             vr::unarmed_fist_levels(),
+            map.zip(posed.as_ref()),
             &mut wrists,
         )?;
         // The rig's arms come in the order found; the fingers are left, right.
@@ -1264,6 +1333,8 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
         DATA.store(data, Release);
     }
     if s == SKELETON.load(Acquire) {
+        *WORN.lock().unwrap_or_else(|e| e.into_inner()) =
+            posed.map(|p| Worn { player: frame.player, when: frame.when, moved: p.moved });
         *WRISTS.lock().unwrap_or_else(|e| e.into_inner()) = wrists.map(|w| {
             w.map(|motion| Motion {
                 motion,
@@ -1898,6 +1969,7 @@ mod tests {
             view: identity(),
 
             targets: [Some(target(-1.)), Some(target(1.))],
+            posture: body::Posture { lean: [0.; 3], yaw: 0., armed: false },
         };
         for _ in 0..4 {
             let guard = unsafe { apply(s, frame, false) }.unwrap();
@@ -2945,6 +3017,20 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             skipped("transform", raw, direct);
         }
         return;
+    }
+    // A holster, a bag or a weapon on the back goes with the bone it hangs on.
+    if attached_to(record, player) || direct {
+        let worn = WORN.lock().unwrap_or_else(|e| e.into_inner());
+        let place = worn.as_ref().filter(|w| w.player == player && w.when.elapsed() < Duration::from_millis(300));
+        let place = place.and_then(|w| w.moved.get(bone).copied().flatten());
+        if let Some((from, to, delta)) = place {
+            let hung = Wrist { from, to, delta, ..Wrist::on_controller(Target { wrist: to, rotation: delta }, bone) };
+            if let Some(new) = hung.transform(frame.body, rows) {
+                unsafe {
+                    out.write_unaligned(new);
+                }
+            }
+        }
     }
     // Seen elsewhere (holster, back) with the hand's pose known: it was put away.
     if wrists[1].as_ref().is_some_and(live) {

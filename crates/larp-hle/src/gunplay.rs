@@ -1224,23 +1224,25 @@ fn measure(right_hand: bool, chains: &[Vec<(V, Q)>; 5]) -> Option<(Holds, Finger
     (sane(holds.pinch) && sane(holds.fist)).then_some((holds, pose))
 }
 
-/// Reads the finger bones of the player's skeleton.
-pub(super) fn read_finger_rigs(data: usize, parents: &[i16]) -> [Option<FingerRig>; 2] {
-    let read_all = || -> Option<(Vec<String>, Vec<(Q, V)>)> {
-        let (bones, inverse) = (read::<usize>(data + 0x28)?, read::<usize>(data + 0x30)?);
-        let n = parents.len().min(read::<u16>(data + 0x6c)? as usize);
-        let mut names = Vec::with_capacity(n);
-        let mut rest = Vec::with_capacity(n);
-        for i in 0..n {
-            names.push(read::<usize>(bones + i * 0x50 + 0x30).and_then(read_name).unwrap_or_default().to_ascii_lowercase());
-            let m = read::<[f32; 16]>(inverse + i * 64)?;
-            // The inverse's columns are the bone's axes.
-            let axis = |k: usize| unit([m[k], m[4 + k], m[8 + k]]).unwrap_or([0.0; 3]);
-            rest.push((qfrom_columns(axis(0), axis(1), axis(2)), rest_place(&m)));
-        }
-        Some((names, rest))
-    };
-    let Some((names, rest)) = read_all() else { return [None, None] };
+/// The names of the skeleton's bones, and their rest pose in model space.
+pub(super) fn read_skeleton(data: usize, parents: &[i16]) -> Option<(Vec<String>, Vec<(Q, V)>)> {
+    let (bones, inverse) = (read::<usize>(data + 0x28)?, read::<usize>(data + 0x30)?);
+    let n = parents.len().min(read::<u16>(data + 0x6c)? as usize);
+    let mut names = Vec::with_capacity(n);
+    let mut rest = Vec::with_capacity(n);
+    for i in 0..n {
+        names.push(read::<usize>(bones + i * 0x50 + 0x30).and_then(read_name).unwrap_or_default().to_ascii_lowercase());
+        let m = read::<[f32; 16]>(inverse + i * 64)?;
+        // The inverse's columns are the bone's axes.
+        let axis = |k: usize| unit([m[k], m[4 + k], m[8 + k]]).unwrap_or([0.0; 3]);
+        rest.push((qfrom_columns(axis(0), axis(1), axis(2)), rest_place(&m)));
+    }
+    Some((names, rest))
+}
+
+/// The finger bones of the player's skeleton.
+pub(super) fn read_finger_rigs(skeleton: Option<(Vec<String>, Vec<(Q, V)>)>, parents: &[i16]) -> [Option<FingerRig>; 2] {
+    let Some((names, rest)) = skeleton else { return [None, None] };
     let rigs = [0, 1].map(|side| finger_rig(side, &names, &parents[..names.len()], &rest));
     vr::log_msg(&format!("vr: finger rig bones={} left={} right={}", names.len(), rigs[0].is_some(), rigs[1].is_some()));
     let hand = names.iter().position(|n| n == "skel_l_hand").map(|h| rest[h]);

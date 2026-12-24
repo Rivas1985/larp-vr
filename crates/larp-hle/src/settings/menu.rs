@@ -212,6 +212,7 @@ enum VrRow {
     WeaponFingers,
     BarrelShots,
     AimDot,
+    BodyModel,
     WeaponForward,
     WeaponUp,
     WeaponRight,
@@ -265,6 +266,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::WeaponFingers,
     VrRow::BarrelShots,
     VrRow::AimDot,
+    VrRow::BodyModel,
     VrRow::VirtualStock,
     VrRow::Recenter,
     VrRow::AfwNear,
@@ -625,6 +627,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::Recenter => vec!["Recenter Now".into()],
         VrRow::WeaponCalibration => vec!["Open >".into()],
         VrRow::ManualReload | VrRow::WeaponFingers | VrRow::BarrelShots | VrRow::AimDot => vec!["Off".into(), "On".into()],
+        VrRow::BodyModel => vec!["Old Arms".into(), "New Arms".into(), "New Arms + Body".into()],
         VrRow::TwoHandGrab => vec!["Left Trigger".into(), "Automatic".into()],
         VrRow::VirtualStock => vec!["Off".into(), "Low".into(), "Medium".into(), "High".into()],
         VrRow::WeaponReset => vec!["Reset This Weapon".into()],
@@ -724,6 +727,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::WeaponFingers => vr::weapon_fingers() as usize,
         VrRow::BarrelShots => vr::barrel_shots() as usize,
         VrRow::AimDot => vr::aim_dot() as usize,
+        VrRow::BodyModel => vr::body_ik() as usize,
         VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
         | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
@@ -1008,6 +1012,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::WeaponFingers => vr::set_weapon_fingers(idx as u32),
         VrRow::BarrelShots => vr::set_barrel_shots(idx as u32),
         VrRow::AimDot => vr::set_aim_dot(idx as u32),
+        VrRow::BodyModel => vr::set_body_ik(idx as u32),
         VrRow::WeaponReset => {
             let id = vr::current_weapon();
             vr::reset_weapon_calib(id);
@@ -1087,6 +1092,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::WeaponFingers => ("Weapon Hand Poses", "Fingers close around each weapon, its foregrip, magazine and slide."),
         VrRow::BarrelShots => ("Shots From Barrel", "Bullets leave the muzzle along the barrel, so you can aim with the weapon's own sights. Off: the title aims from its camera."),
         VrRow::AimDot => ("Aim Dot", "The red dot where the weapon points. Turn it off to aim with the sights alone."),
+        VrRow::BodyModel => ("Body Model", "Shoulders, elbows and forearms that hang on your chest, and a torso that leans and squats under the headset with the feet on the ground."),
         VrRow::TwoHandGrab => ("Two-Hand Grip", "Left Trigger: bring the left hand to the weapon and hold its trigger; the hand locks to the weapon until you let go. Automatic: being near is enough."),
         VrRow::WeaponForward => ("Forward / Back", "Moves the weapon along your forearm (+ = away from the wrist). It moves live while you choose."),
         VrRow::WeaponUp => ("Up / Down", "Moves the weapon up or down relative to your hand (+ = up)."),

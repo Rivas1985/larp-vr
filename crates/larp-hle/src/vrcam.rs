@@ -626,7 +626,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
         // Use the center camera, before any per-eye shift.
         if !larp_gpu::vr::synced_freeze_active() {
-            crate::arm_ik::camera(*f);
+            crate::arm_ik::camera(*f, total_delta);
         }
 
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
