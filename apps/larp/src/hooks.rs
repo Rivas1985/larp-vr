@@ -3861,6 +3861,28 @@ extern "system" fn start_reload(task:usize,slot:i32)->u8 {
     original(task,slot)
 }
 
+static SKELETON_UPDATE:AtomicUsize=AtomicUsize::new(0);
+static WEAPON_DRAW:AtomicUsize=AtomicUsize::new(0);
+
+// Both addresses from dariulone/VI-vr-port (GPL-3.0-or-later), vrik_hooks.rs.
+extern "system" fn update_skeleton(s:usize)->u64 {
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize)->u64=
+        unsafe{std::mem::transmute(SKELETON_UPDATE.load(Ordering::Acquire))};
+    let r=original(s);
+    larp_hle::arm_ik::gunplay::after_skeleton_update(s);
+    r
+}
+extern "system" fn draw_weapon(data:usize,entity:usize,frame:u32,mask:u64)->u64 {
+    // SAFETY: as above.
+    let original:extern "system" fn(usize,usize,u32,u64)->u64=
+        unsafe{std::mem::transmute(WEAPON_DRAW.load(Ordering::Acquire))};
+    larp_hle::arm_ik::gunplay::round_weapon_draw(entity,false);
+    let r=original(data,entity,frame,mask);
+    larp_hle::arm_ik::gunplay::round_weapon_draw(entity,true);
+    r
+}
+
 pub fn arm_palettes(hash:&str,base:usize) {
     if !larp_gpu::vr::active(){return;}
     let Some(h)=larp_game::hooks::hooks(hash) else{return;};
@@ -3876,6 +3898,17 @@ pub fn arm_palettes(hash:&str,base:usize) {
     // A partial installation only passes calls through.
     larp_hle::arm_ik::enable_for_title(base);
     larp_gpu::vr::log_msg("vr: skeletal IK palette callbacks ready");
+    for (name,rva,entry,callback,original) in [
+        // push rsi; push rdi; sub rsp, 28h.
+        ("skeleton update",0x4DA_4DB0usize,&[0x56u8,0x57,0x48,0x83,0xEC,0x28],update_skeleton as *const () as usize,&SKELETON_UPDATE),
+        // push r15; push r14; push r13.
+        ("weapon draw",0x35A_B540,&[0x41,0x57,0x41,0x56,0x41,0x55],draw_weapon as *const () as usize,&WEAPON_DRAW)] {
+        // SAFETY: the loader compares the entry bytes before it installs.
+        match unsafe{larp_loader::detour(base+rva,entry,&[],callback,original)}{
+            Ok(_)=>larp_gpu::vr::log_msg(&format!("vr: {name} callback ready")),
+            Err(e)=>larp_gpu::vr::log_msg(&format!("vr: {name} callback unavailable: {e:?}")),
+        }
+    }
     // push r15; push r14; push rsi; push rdi.
     match unsafe{larp_loader::detour(base+0x169_79F0,&[0x41,0x57,0x41,0x56,0x56,0x57],&[],start_reload as *const () as usize,&RELOAD_START)}{
         Ok(_)=>larp_gpu::vr::log_msg("vr: manual reload callback ready"),

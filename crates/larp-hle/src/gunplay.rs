@@ -70,6 +70,11 @@ pub struct Mech {
     slide: Option<V>,
     pistol: bool,
 }
+impl Mech {
+    fn slide_travel(&self) -> f32 {
+        if self.pistol { 0.048 } else { 0.068 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mag {
@@ -82,12 +87,22 @@ enum Mag {
     Rail(f32),
 }
 
+/// The left hand on the slide: the wrist where it took hold, the slide's place then, now, and
+/// the farthest it was drawn.
+#[derive(Clone, Copy, Debug)]
+struct Pull {
+    from: V,
+    began: f32,
+    now: f32,
+    far: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Reload {
     mag: Mag,
     /// Loaded, but no round in the chamber yet.
     rack: bool,
-    on_slide: bool,
+    on_slide: Option<Pull>,
     /// The weapon's bones were moved: from now on their rest is written too.
     touched: bool,
     was_trigger: bool,
@@ -95,7 +110,7 @@ struct Reload {
 }
 impl Default for Reload {
     fn default() -> Self {
-        Self { mag: Mag::Seated, rack: false, on_slide: false, touched: false, was_trigger: false, was_button: false }
+        Self { mag: Mag::Seated, rack: false, on_slide: None, touched: false, was_trigger: false, was_button: false }
     }
 }
 
@@ -222,24 +237,39 @@ impl Reload {
         } else if matches!(self.mag, Mag::Hand | Mag::Rail(_)) {
             self.mag = Mag::Out;
         }
-        // The slide waits at the back with an empty chamber: draw it and let go.
+        // The slide waits at the back with an empty chamber. The hand can draw it at any time;
+        // let go after most of its way it loads.
+        let empty = self.rack || i.clip == 0;
+        let rest = if m.slide.is_some() && empty { 1.0 } else { 0.0 };
         let near_slide = m.slide.zip(i.left).is_some_and(|(s, (p, q))| {
             let palm = add(p, qrot(q, LEFT_PALM));
-            off_segment(palm, add(s, [-0.10, 0.0, 0.01]), add(s, [0.05, 0.0, 0.01])) < 0.10
+            let gap = off_segment(palm, add(s, [-0.10, 0.0, 0.01]), add(s, [0.05, 0.0, 0.01]));
+            // Without need it takes a hand at the slide itself, not one going for the grip.
+            if self.rack { gap < 0.12 } else { gap < 0.07 && palm[2] > s[2] - 0.015 }
         });
-        if self.rack && pressed && near_slide {
-            self.on_slide = true;
-        } else if self.on_slide && !squeeze {
-            self.on_slide = false;
-            if self.rack {
-                self.rack = false;
-                out.events.extend([Event::Rack, Event::Fill]);
+        if let (true, true, Some((p, _)), Mag::Seated) = (pressed, near_slide, i.left, self.mag) {
+            self.on_slide = Some(Pull { from: p, began: rest, now: rest, far: rest });
+            self.touched = true;
+        }
+        if let Some(pull) = &mut self.on_slide {
+            if let (true, Some((p, _))) = (squeeze, i.left) {
+                pull.now = (pull.began + (pull.from[0] - p[0]) / m.slide_travel()).clamp(0.0, 1.0);
+                pull.far = pull.far.max(pull.now);
+            } else {
+                if self.rack && pull.far > 0.6 {
+                    self.rack = false;
+                    out.events.extend([Event::Rack, Event::Fill]);
+                } else if pull.far > 0.6 {
+                    out.events.push(Event::Rack);
+                }
+                self.on_slide = None;
             }
         }
-        self.on_slide &= self.rack || squeeze;
-
-        let empty = self.rack || i.clip == 0;
-        out.slide = if m.slide.is_some() && empty { 1.0 } else { 0.0 };
+        out.slide = self.on_slide.map_or(if self.rack || i.clip == 0 { rest } else { 0.0 }, |p| p.now);
+        if let Some((pull, (_, q))) = self.on_slide.zip(i.left) {
+            let back = (pull.now - pull.began) * m.slide_travel();
+            out.left = Some((sub(pull.from, [back, 0.0, 0.0]), q));
+        }
         out.mag = match self.mag {
             Mag::Seated => self.touched.then_some((UNTURNED, m.seat, 1.0)),
             Mag::Out => Some((UNTURNED, m.seat, 0.0)),
@@ -255,7 +285,7 @@ impl Reload {
                 Some((UNTURNED, p, 1.0))
             }
         };
-        out.busy = matches!(self.mag, Mag::Hand | Mag::Rail(_)) || self.on_slide;
+        out.busy = matches!(self.mag, Mag::Hand | Mag::Rail(_)) || self.on_slide.is_some();
         out
     }
 }
@@ -357,12 +387,17 @@ fn play(a: &Ammo, event: Event) {
     start(a.weapon + 848, sound, 0, 0);
 }
 
-/// A bone the reload moves: its place in the skeleton's buffer and its rest pose.
-type Moved = (usize, Bone);
+/// A bone the reload moves: its entry in the skeleton's buffer, its parent's, its rest pose.
+#[derive(Clone, Copy)]
+struct Moved {
+    entry: usize,
+    parent: Option<usize>,
+    rest: Bone,
+}
 
 struct Parts {
     skeleton: usize,
-    buffer: usize,
+    active: usize,
     mag: Vec<Moved>,
     mag_at: V,
     slide: Vec<Moved>,
@@ -434,12 +469,13 @@ fn find_parts(skeleton: usize, parts: usize) -> Option<Parts> {
         let mut bones = Vec::new();
         let mut root = None;
         for i in (0..total.min(names.len())).filter(|&i| belongs(i)) {
-            let Some(at) = map(i).map(|m| first + m * 48) else { continue };
-            let Some(bone) = read::<Bone>(at).filter(|b| b.iter().all(|v| v.is_finite())) else { continue };
+            let Some(entry) = map(i) else { continue };
+            let Some(bone) = read::<Bone>(first + entry * 48).filter(|b| b.iter().all(|v| v.is_finite())) else { continue };
             if root.is_none() || names[i].name == socket {
                 root = Some(position(bone));
             }
-            bones.push((at, bone));
+            let parent = parents[i].filter(|&p| p != i).and_then(map);
+            bones.push(Moved { entry, parent, rest: bone });
         }
         (bones, root)
     };
@@ -449,7 +485,7 @@ fn find_parts(skeleton: usize, parts: usize) -> Option<Parts> {
         slide = tree("wap_bolt", "aap_bolt", &["wpn_anim_bolt"]).0;
     }
     vr::log_msg(&format!("vr: reload bones total={total} active={active} magazine={} at={mag_at:.3?} slide={}", mag.len(), slide.len()));
-    Some(Parts { skeleton, buffer, mag, mag_at: mag_at?, slide })
+    Some(Parts { skeleton, active, mag, mag_at: mag_at?, slide })
 }
 
 /// Places of a weapon's moving parts from its named points.
@@ -464,62 +500,149 @@ fn mech(points: &[Point], pistol: bool) -> Option<Mech> {
     Some(Mech { seat, up, travel: travel.clamp(0.055, 0.18), slide, pistol })
 }
 
+/// The skeleton the title itself uses for an entity.
+fn title_skeleton(entity: usize) -> Option<(String, usize, usize)> {
+    let base = BASE.load(Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the title's own getter on the live entity it is drawing. Address from
+    // dariulone/VI-vr-port (GPL-3.0-or-later).
+    let at = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(base + 0x04E2_58A0) }(entity);
+    let found = skeleton_parts(at).map(|n| ("title".to_owned(), at, n));
+    let searched = find_skeleton(entity).map(|(path, s, _)| (path, s));
+    vr::log_msg(&format!("vr: weapon skeleton title={at:x} valid={} searched={searched:x?}", found.is_some()));
+    found
+}
+
 /// Called from the attachment hook for the weapon in the right hand.
 pub(super) fn note(player: usize, entity: usize, handle: u32, model: u32) {
     if vr::manual_reload() == 0 && vr::weapon_fingers() == 0 {
         return;
     }
-    let mut gun = GUN.lock().unwrap_or_else(|e| e.into_inner());
-    if !gun.as_ref().is_some_and(|g| g.entity == entity && g.handle == handle && g.model == model) {
-        let hash = weapon_hash(player, entity);
-        let spec = hash.and_then(spec);
-        let skeleton = find_skeleton(entity);
-        let mech = spec
-            .filter(|s| s.box_magazine)
-            .zip(skeleton.as_ref())
-            .and_then(|(s, (_, at, n))| mech(&read_points(*at, *n), s.pistol));
-        let parts = mech.and(skeleton).and_then(|(_, at, n)| find_parts(at, n));
-        vr::log_msg(&format!(
-            "vr: gunplay weapon model={model:08x} hash={hash:08x?} name={} ammo={:?} mech={mech:.3?} parts={}",
-            spec.map_or("unknown", |s| s.name), ammo(handle), parts.is_some(),
-        ));
-        *gun = Some(Gun { entity, handle, model, hash, mech, parts });
+    // Weapons put away, with their rest poses: a magazine left out must not become its rest.
+    static PAST: Mutex<Vec<Gun>> = Mutex::new(Vec::new());
+    let is = |g: &Gun| g.entity == entity && g.handle == handle && g.model == model;
+    if !GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(is) {
+        let mut past = PAST.lock().unwrap_or_else(|e| e.into_inner());
+        let known = past.iter().position(is).map(|i| past.remove(i));
+        // The title is asked without `GUN` held: its calls may come back through `show`.
+        let gun = known.unwrap_or_else(|| {
+            let hash = weapon_hash(player, entity);
+            let spec = hash.and_then(spec);
+            let skeleton = title_skeleton(entity).or_else(|| find_skeleton(entity));
+            let mech = spec
+                .filter(|s| s.box_magazine)
+                .zip(skeleton.as_ref())
+                .and_then(|(s, (_, at, n))| mech(&read_points(*at, *n), s.pistol));
+            let parts = mech.and(skeleton).and_then(|(_, at, n)| find_parts(at, n));
+            vr::log_msg(&format!(
+                "vr: gunplay weapon model={model:08x} hash={hash:08x?} name={} ammo={:?} mech={mech:.3?} parts={}",
+                spec.map_or("unknown", |s| s.name), ammo(handle), parts.is_some(),
+            ));
+            Gun { entity, handle, model, hash, mech, parts }
+        });
+        if let Some(old) = GUN.lock().unwrap_or_else(|e| e.into_inner()).replace(gun) {
+            past.push(old);
+            if past.len() > 12 {
+                past.remove(0);
+            }
+        }
     }
-    drop(gun);
     let skeleton = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.parts.as_ref()).map(|p| p.skeleton);
     if let Some(s) = skeleton {
-        show(s);
+        show(s, 0);
     }
 }
 
-/// Puts the magazine and the slide where the reload has them. Called for every skeleton.
-pub(super) fn show(skeleton: usize) {
+/// The skeleton of [`SHOWN`], for the callbacks that run for every skeleton.
+static SHOWN_ON: AtomicUsize = AtomicUsize::new(0);
+
+/// The callbacks installed round the title's skeleton update and weapon drawing. As in
+/// dariulone/VI-vr-port, the bones are put again after each of the title's own passes.
+pub fn after_skeleton_update(skeleton: usize) {
+    if skeleton != 0 && skeleton == SHOWN_ON.load(Acquire) {
+        show(skeleton, 1);
+    }
+}
+pub fn round_weapon_draw(entity: usize, after: bool) {
+    let skeleton = SHOWN_ON.load(Acquire);
+    if skeleton == 0 {
+        return;
+    }
+    let ours = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|g| g.entity == entity);
+    if ours {
+        show(skeleton, if after { 3 } else { 2 });
+    }
+}
+
+/// Puts the magazine and the slide where the reload has them.
+pub(super) fn show(skeleton: usize, route: usize) {
+    if skeleton == 0 || skeleton != SHOWN_ON.load(Acquire) {
+        return;
+    }
     let Some((at, mag, slide, until)) = *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) else { return };
     if at != skeleton {
         return;
     }
     let gun = GUN.lock().unwrap_or_else(|e| e.into_inner());
     let Some((parts, m)) = gun.as_ref().and_then(|g| g.parts.as_ref().zip(g.mech)) else { return };
-    if parts.skeleton != skeleton || read::<usize>(skeleton) != Some(parts.buffer) {
+    let Some(buffer) = read::<usize>(skeleton).filter(|_| parts.skeleton == skeleton) else { return };
+    if read::<u32>(skeleton + 0x1d8) != Some(parts.active as u32) || !region(buffer, 0x30 + parts.active * 96, true) {
         return;
     }
-    let put = |(to, rest): &Moved, turn: Q, from: V, place: V, size: f32| {
-        let mut b = *rest;
-        b[..4].copy_from_slice(&qnorm(qmul(turn, orientation(*rest))));
-        b[4..7].copy_from_slice(&add(place, qrot(turn, sub(position(*rest), from))));
+    let first = buffer + 0x30 + parts.active * 48;
+    let mut undone = false;
+    let mut put = |bone: &Moved, turn: Q, from: V, place: V, size: f32| {
+        let mut b = bone.rest;
+        b[..4].copy_from_slice(&qnorm(qmul(turn, orientation(bone.rest))));
+        b[4..7].copy_from_slice(&add(place, qrot(turn, sub(position(bone.rest), from))));
         b[8..11].iter_mut().for_each(|v| *v *= size);
-        if region(*to, 48, true) {
-            // SAFETY: a bone of the live weapon skeleton whose buffer was just compared.
-            unsafe { (*to as *mut Bone).write_unaligned(b) };
+        let at = (first + bone.entry * 48) as *mut Bone;
+        // SAFETY: a bone of the live weapon skeleton, inside its checked buffer.
+        unsafe {
+            undone |= length(sub(position(at.read_unaligned()), position(b))) > 0.002;
+            at.write_unaligned(b);
         }
     };
+    let mut moved: Vec<&Moved> = Vec::new();
     if let Some((turn, place, size)) = mag {
         let place = add(parts.mag_at, sub(place, m.seat));
         parts.mag.iter().for_each(|b| put(b, turn, parts.mag_at, place, size));
+        moved.extend(&parts.mag);
     }
     if slide > 0.0 || Instant::now() < until {
-        let back = [-slide * if m.pistol { 0.048 } else { 0.068 }, 0.0, 0.0];
+        let back = [-slide * m.slide_travel(), 0.0, 0.0];
         parts.slide.iter().for_each(|b| put(b, UNTURNED, [0.0; 3], back, 1.0));
+        moved.extend(&parts.slide);
+    }
+    // The poses relative to the parents, from which the title rebuilds the ones above.
+    for bone in &moved {
+        let Some(parent) = bone.parent.filter(|&p| p < parts.active) else { continue };
+        // SAFETY: as above.
+        unsafe {
+            let own = ((first + bone.entry * 48) as *const Bone).read_unaligned();
+            let over = ((first + parent * 48) as *const Bone).read_unaligned();
+            if !valid(over) {
+                continue;
+            }
+            let back = conj(qnorm(orientation(over)));
+            let to = (buffer + bone.entry * 48) as *mut Bone;
+            let mut local = to.read_unaligned();
+            local[..4].copy_from_slice(&qnorm(qmul(back, orientation(own))));
+            local[4..7].copy_from_slice(&qrot(back, sub(position(own), position(over))));
+            local[8..11].copy_from_slice(&own[8..11]);
+            to.write_unaligned(local);
+        }
+    }
+    if !moved.is_empty() {
+        static ROUTES: Mutex<([u32; 5], [u32; 5])> = Mutex::new(([0; 5], [0; 5]));
+        let mut routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+        routes.0[route] += 1;
+        routes.1[route] += u32::from(undone);
+        if routes.0.iter().sum::<u32>() % 1500 == 1 {
+            vr::log_msg(&format!("vr: reload bones put [attach,update,draw,drawn,palette]={:?} undone={:?} slide={slide:.2} magazine={mag:.3?}", routes.0, routes.1));
+        }
     }
 }
 
@@ -556,6 +679,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
         return quiet();
     };
     let Some(ammo) = (vr::manual_reload() != 0 && !NO_RELOAD.load(Acquire)).then(|| ammo(handle)).flatten() else {
+        SHOWN_ON.store(0, Release);
         *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return quiet();
     };
@@ -604,6 +728,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
         _ => Instant::now() + Duration::from_millis(250),
     };
     *shown = Some((skeleton, out.mag, out.slide, until));
+    SHOWN_ON.store(skeleton, Release);
     drop(shown);
     if let Some((p, q)) = out.left {
         targets[0] = Some(Target { wrist: add(origin, qrot(turn, p)), rotation: qnorm(qmul(turn, q)) });
@@ -611,7 +736,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
     if out.busy {
         let hash = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.hash);
         if let Some(s) = hash.and_then(spec) {
-            let pose = if state.on_slide { s.rack } else { s.magazine };
+            let pose = if state.on_slide.is_some() { s.rack } else { s.magazine };
             HANDS.lock().unwrap_or_else(|e| e.into_inner())[0] = Some((pose, Instant::now()));
         }
     }
@@ -885,7 +1010,8 @@ mod tests {
             assert!(o.events == [Event::Seat] && s.rack && o.slide == 1.0);
             s.step(&m, &Input { clip: 0, ..input(at(1100)) });
             let on = (sub(m.slide.unwrap(), LEFT_PALM), UNTURNED);
-            assert!(s.step(&m, &held(1120, on)).busy);
+            let o = s.step(&m, &held(1120, on));
+            assert!(o.busy && o.slide == 1.0);
             let o = s.step(&m, &Input { clip: 0, ..input(at(1140)) });
             assert_eq!(o.events, [Event::Rack, Event::Fill]);
             let o = s.step(&m, &Input { clip: 17, ..input(at(1160)) });
@@ -903,6 +1029,16 @@ mod tests {
         assert_eq!(s.step(&m, &held(1, 0.0)).events, [Event::Seat, Event::Fill]);
         let mut s = Reload { rack: true, ..Reload::default() };
         assert_eq!(s.step(&m, &Input { button: true, clip: 0, ..input(t0) }).events, [Event::Rack, Event::Fill]);
+        // A loaded weapon's slide follows the hand and goes back; no round is spent.
+        let mut s = Reload::default();
+        let on = |back: f32| Input { trigger: 1.0, left: Some((sub(sub(m.slide.unwrap(), LEFT_PALM), [back, 0.0, 0.0]), UNTURNED)), ..input(t0) };
+        assert_eq!(s.step(&m, &on(0.0)).slide, 0.0);
+        let o = s.step(&m, &on(0.024));
+        assert!((o.slide - 0.5).abs() < 0.01 && o.busy);
+        let o = s.step(&m, &on(0.10));
+        near(o.left.unwrap().0, on(0.048).left.unwrap().0, 1e-4);
+        let o = s.step(&m, &input(t0));
+        assert!(o.events == [Event::Rack] && o.slide == 0.0);
         // Letting go of a magazine drops it.
         let mut s = Reload { mag: Mag::Hand, was_trigger: true, ..Reload::default() };
         s.step(&m, &input(t0));

@@ -1282,7 +1282,7 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
     if !vr::larp_arms() || s < 65536 {
         return None;
     }
-    gunplay::show(s);
+    gunplay::show(s, 4);
     let instance = INSTANCE.load(Acquire);
     if instance == 0 {
         return None;
