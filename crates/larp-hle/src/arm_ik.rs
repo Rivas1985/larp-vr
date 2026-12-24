@@ -1242,6 +1242,45 @@ mod tests {
     }
 
     #[test]
+    fn a_weapon_settles_after_its_draw_once_per_hold() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut slot = None;
+        let still = calib_turn(5.0, 0.0, 0.0);
+        let mut fired = Vec::new();
+        for ms in (0..4000).step_by(28) {
+            // Turning until 1.2 s, except a pause at 300-700 ms; then still with a slight sway.
+            let q = match ms {
+                0..300 | 700..1200 => calib_turn(ms as f32 * 0.1, 0.0, 0.0),
+                300..700 => calib_turn(30.0, 0.0, 0.0),
+                _ => qmul(still, calib_turn(0.0, (ms as f32 * 0.01).sin() * 0.5, 0.0)),
+            };
+            if Settle::step(&mut slot, 7, q, at(ms)) {
+                fired.push(ms);
+            }
+        }
+        assert_eq!(fired.len(), 1);
+        assert!((1900..2000).contains(&fired[0]));
+        // Taken in hand again: learned again.
+        assert!(!Settle::step(&mut slot, 7, still, at(5000)));
+        assert!((5028..7000).step_by(28).any(|ms| Settle::step(&mut slot, 7, still, at(ms))));
+    }
+
+    #[test]
+    fn a_grip_restores_the_weapon_in_any_hand_pose() {
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let grip = calib_turn(20.0, -35.0, 80.0);
+        for hand in [calib_turn(0.0, 0.0, 0.0), calib_turn(50.0, 120.0, -30.0)] {
+            let mut rows = identity();
+            for i in 0..3 {
+                rows[i][..3].copy_from_slice(&qrot(hand, qrot(grip, axes[i])));
+            }
+            let got = grip_of(&rows, axes, hand).unwrap();
+            assert!(got.iter().zip(grip).map(|(a, b)| a * b).sum::<f32>().abs() > 0.99999);
+        }
+    }
+
+    #[test]
     fn two_hand_aim_engages_along_barrel_and_releases_with_hysteresis() {
         let mut state = TwoHandState::default();
         let right = Target {
@@ -1887,6 +1926,57 @@ fn calib_turn(pitch: f32, yaw: f32, roll: f32) -> Q {
     qnorm(qmul(qmul(axis([0.0, -1.0, 0.0], yaw), axis([0.0, 0.0, 1.0], pitch)), axis([1.0, 0.0, 0.0], roll)))
 }
 
+/// The rotation of `rows` in the hand's frame; `None` unless its axes are a plain rotation.
+fn grip_of(rows: &Matrix, axes: [V; 3], hand: Q) -> Option<Q> {
+    let mut l = [[0.0; 3]; 3];
+    for i in 0..3 {
+        let v = unit(xyz(rows[i]))?;
+        l[i] = qrot(conj(hand), axes.map(|a| dot(a, v)));
+    }
+    (dot(cross(l[0], l[1]), l[2]) > 0.98).then(|| qfrom_columns(l[0], l[1], l[2]))
+}
+
+/// Learns the rotation a weapon is held at once its draw is over. The animation turns the
+/// weapon in the hand while it is drawn or reloaded; whatever rotation was caught then used to
+/// stay for as long as the weapon was held.
+struct Settle {
+    model: u32,
+    start: Instant,
+    seen: Instant,
+    /// The rotation held still since `since`.
+    at: Q,
+    since: Instant,
+    done: bool,
+}
+static SETTLE: Mutex<Option<Settle>> = Mutex::new(None);
+
+impl Settle {
+    /// One frame of `model` at `live`. True once per time the weapon is taken in hand, when it
+    /// has been still long enough (longer than a pause in the slow motion of the weapon wheel).
+    fn step(slot: &mut Option<Self>, model: u32, live: Q, now: Instant) -> bool {
+        let gap = |t: Instant| now.saturating_duration_since(t);
+        let s = match slot {
+            Some(s) if s.model == model && gap(s.seen) < Duration::from_millis(500) => s,
+            _ => {
+                *slot = Some(Self { model, start: now, seen: now, at: live, since: now, done: false });
+                return false;
+            }
+        };
+        s.seen = now;
+        // Half the turn between the two has this cosine: 1.5 degrees apart.
+        let still = live.iter().zip(s.at).map(|(a, b)| a * b).sum::<f32>().abs() > 0.999_914;
+        if !still {
+            s.at = live;
+            s.since = now;
+        }
+        if s.done || gap(s.start) < Duration::from_millis(1500) || gap(s.since) < Duration::from_millis(700) {
+            return false;
+        }
+        s.done = true;
+        true
+    }
+}
+
 // Cache the attachment in wrist space, never in a previous world frame.
 type SocketKey = (usize, u32, u32, usize, i16);
 struct Binding {
@@ -2160,7 +2250,16 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         // (`&w.motion`) instead of jumping ahead to `frame.targets` before the hand mesh
         // has been re-skinned (which caused 10-30 mm weapon/hand separation during motion).
         let wrist = &w.motion;
-        let new = if own >= 0 {
+        // LarpCity VR: the weapon model, and the weapon whose calibration applies. A part drawn
+        // along with it (a magazine) must not take over the weapon's latch.
+        let weapon = (side == 1 && own >= 0).then(|| {
+            let (model, size, stable) = weapon_model(entity);
+            let used = vr::note_weapon_in_hand(model, size, stable);
+            log_weapon_model(entity, handle, model, used, stable, bone, own, source);
+            (model, used)
+        });
+        let part = weapon.is_some_and(|(model, used)| model != used);
+        let new = if own >= 0 && !part {
             Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows)
         } else {
             wrist.transform(body, rows)
@@ -2183,10 +2282,30 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                     add(world(body[3]), world_dir(wrist.to)),
                     world_dir(qrot(wrist.rotation, [0.100, 0.062, -0.020])),
                 );
+                // The weapon keeps one rotation in the hand, whatever animation was running
+                // when it was taken: the grip it was calibrated on, or the one learned.
+                let used = weapon.map_or(0, |(_, used)| used);
+                let live = wrist.transform(body, rows).and_then(|m| grip_of(&m, axes, wrist.rotation));
+                if let Some(live) = live.filter(|_| !part && used != 0) {
+                    let settled = Settle::step(&mut SETTLE.lock().unwrap_or_else(|e| e.into_inner()), used, live, w.when);
+                    if settled {
+                        let was = vr::weapon_grip(used);
+                        let kept = vr::learn_weapon_grip(used, live);
+                        let apart = was.map(|q| {
+                            let d = q.iter().zip(live).map(|(a, b)| a * b).sum::<f32>().abs().min(1.0);
+                            (2.0 * d.acos()).to_degrees()
+                        });
+                        vr::log_msg(&format!("vr: weapon grip still model={used:08x} kept={kept} apart_deg={apart:.1?} grip={live:.4?}"));
+                    }
+                    // Until a grip is known the weapon follows the draw animation.
+                    let grip = vr::weapon_grip(used).unwrap_or(live);
+                    for (i, unit_axis) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].into_iter().enumerate() {
+                        let size = length(xyz(new[i]));
+                        let v = world_dir(qrot(wrist.rotation, qrot(grip, unit_axis)));
+                        new[i][..3].copy_from_slice(&scale(v, size));
+                    }
+                }
                 // LarpCity VR: per-weapon grip calibration from F10 (`vr::weapon_calib`).
-                let (model, size, stable) = weapon_model(entity);
-                let used = vr::note_weapon_in_hand(model, size, stable);
-                log_weapon_model(entity, handle, model, used, stable, bone, own, source);
                 let c = vr::weapon_calib(used);
                 if c[..6] != [0; 6] {
                     let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
@@ -2205,7 +2324,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             unsafe {
                 out.write_unaligned(new);
             }
-            if side == 1 && own >= 0 {
+            if side == 1 && own >= 0 && !part {
                 // Use the same view-space axis as the original model marker.
                 if let (Some(axes), Some(axis)) = (basis(frame.view), unit(xyz(new[0]))) {
                     vr::set_visual_attachment(Some(axes.map(|a| dot(a, axis))));
