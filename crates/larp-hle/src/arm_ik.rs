@@ -2666,11 +2666,11 @@ fn known_long_weapon(entity: usize) -> bool {
 
 /// Logs how a weapon reaches the hand, on each change (first 200).
 fn log_weapon_route(handle: u32, bone: usize, source: &'static str, dist: Option<f32>) {
-    static LAST: Mutex<Option<(u32, usize, &'static str)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(u32, usize)>> = Mutex::new(None);
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != Some((handle, bone, source)) {
-        *last = Some((handle, bone, source));
+    if *last != Some((handle, bone)) {
+        *last = Some((handle, bone));
         if COUNT.fetch_add(1, Relaxed) < 200 {
             let mm = dist.map(|d| (d * 1000.0).round());
             vr::log_msg(&format!("vr: weapon to right hand handle={handle:08x} bone={bone} source={source} anim_dist_mm={mm:?}"));
@@ -2828,7 +2828,8 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         // along with it (a magazine) must not take over the weapon's latch.
         let weapon = (side == 1 && own >= 0).then(|| {
             let (model, size, stable) = weapon_model(entity);
-            let used = vr::note_weapon_in_hand(model, size, stable);
+            let own_weapon = ours && gunplay::is_weapon(player, entity, handle);
+            let used = vr::note_weapon_in_hand(model, size, stable, own_weapon);
             log_weapon_model(entity, handle, model, used, stable, bone, own, source);
             if model == used {
                 log_weapon_route(handle, bone, source, anim_dist);

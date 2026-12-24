@@ -24,15 +24,6 @@ option!(TWO_HAND_GRAB, two_hand_grab, set_two_hand_grab, 1);
 // Weapon magazines, slides and finger poses by hand (this test build starts with them on).
 option!(MANUAL_RELOAD, manual_reload, set_manual_reload, 1, 1);
 option!(WEAPON_FINGERS, weapon_fingers, set_weapon_fingers, 1, 1);
-static RELOAD_OWNS_B: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-/// While a weapon is reloaded by hand its button is not also the title's. This ends by itself
-/// when the weapon is no longer followed (menus, vehicles).
-pub fn reload_owns_b() -> bool {
-    RELOAD_OWNS_B.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed().as_millis() < 200)
-}
-pub fn set_reload_owns_b() {
-    *RELOAD_OWNS_B.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-}
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);

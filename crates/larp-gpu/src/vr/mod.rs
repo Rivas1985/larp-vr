@@ -35,7 +35,7 @@ pub fn level_recenter() -> bool {
     *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
 }
 
-pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, reload_owns_b, set_reload_owns_b, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
+pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
 pub mod framegen;
@@ -2084,6 +2084,11 @@ pub fn view_decouple_state() -> Option<(f32, f32)> {
         VIEW_DECOUPLE_YAW_URAD.load(Ordering::Relaxed) as f32 * 1e-6,
         VIEW_DECOUPLE_PITCH_URAD.load(Ordering::Relaxed) as f32 * 1e-6,
     ))
+}
+/// On foot in first person the right stick's click is not the title's "look behind", which only
+/// turns the view against the head there. It drops the magazine instead (`larp-hle` gunplay).
+pub fn look_behind_off() -> bool {
+    head_tracking_live() && !third_person_active() && !in_vehicle()
 }
 pub fn recenter() {
     RECENTER_REQ.store(true, Ordering::Release);

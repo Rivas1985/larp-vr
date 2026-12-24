@@ -2067,9 +2067,8 @@ impl Hub {
             controller: larp_gpu::vr::controller_state(),
             physical_pressed: host_pad.pressed(),
         };
-        // B belongs to the manual reload while a weapon is in hand.
         let mut controller = sample.controller;
-        controller.b &= !larp_gpu::vr::reload_owns_b();
+        controller.right_stick_click &= !larp_gpu::vr::look_behind_off();
         let vr_pad = host::vr_controller_pad(controller);
         if let Some(vp) = vr_pad {
             if vp.pressed() {
