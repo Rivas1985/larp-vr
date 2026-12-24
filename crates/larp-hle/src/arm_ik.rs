@@ -2187,7 +2187,7 @@ fn right_hand_free(held: Option<(u32, Instant)>, handle: u32, now: Instant) -> b
 /// through the left one.
 fn known_long_weapon(entity: usize) -> bool {
     let (model, size, stable) = weapon_model(entity);
-    stable && size >= LONG_WEAPON && (vr::weapon_grip(model).is_some() || vr::weapon_calib(model).iter().any(|&v| v != 0))
+    stable && size >= LONG_WEAPON && (vr::weapon_grip(model).is_some() || vr::weapon_is_calibrated(model))
 }
 
 /// Logs how a weapon reaches the hand, on each change (first 200).
