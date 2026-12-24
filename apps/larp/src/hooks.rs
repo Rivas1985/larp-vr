@@ -3878,6 +3878,7 @@ static WEAPON_FIRE:AtomicUsize=AtomicUsize::new(0);
 
 /// One shot of any weapon. Address and layout from dariulone/VI-vr-port (GPL-3.0-or-later).
 extern "system" fn fire_weapon(weapon:usize,shot:usize,a:usize,b:u32)->u64 {
+    larp_hle::arm_ik::gunplay::fired(weapon,shot);
     larp_hle::arm_ik::gunplay::aim_shot(weapon,shot);
     // SAFETY: installed only for the verified title and the matching ABI.
     let original:extern "system" fn(usize,usize,usize,u32)->u64=

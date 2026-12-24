@@ -128,6 +128,10 @@ fn capture(base: usize, cam: Matrix, moved: V) -> Option<Frame> {
     let busy = gunplay::step(player, &mut targets, carried.as_ref(), head, down);
     let supported = apply_two_hand(&mut targets, carried.filter(|c| !busy && gunplay::is_gun(c.handle)).map(|c| c.hold), stance);
     gunplay::hold_pose(carried.as_ref(), supported, vr::controller_state().right_trigger);
+    vr::set_melee_in_hand(carried.is_some_and(|c| gunplay::is_melee(c.handle)));
+    if let Some(c) = &carried {
+        gunplay::recoil(&mut targets, c.hold.turn, supported);
+    }
     gunplay::note_muzzle(player, carried.as_ref(), targets[1], body, cam);
     // The aim follows the weapon in the hand also while the title does not draw it.
     if let Some((c, right)) = carried.zip(targets[1]).filter(|(c, _)| c.drawn.elapsed() > Duration::from_millis(60)) {
@@ -1255,8 +1259,9 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
                 rig.each_ref().map(|a| a.joints)
             ));
             let skeleton = gunplay::read_skeleton(data, p);
-            let body = skeleton.as_ref().and_then(|(names, rest)| body::map(names, p, rest));
-            vr::log_msg(&format!("vr: body rig found={}", body.is_some()));
+            let body = skeleton.as_ref().ok_or("no skeleton".to_string()).and_then(|(names, rest)| body::map(names, p, rest));
+            vr::log_msg(&format!("vr: body rig found={} {}", body.is_ok(), body.as_ref().err().map_or("", String::as_str)));
+            let body = body.ok();
             *cache = Some(Cache {
                 body,
                 data,

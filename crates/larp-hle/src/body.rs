@@ -50,11 +50,24 @@ pub(super) struct Map {
 
 const SIDES: [&str; 2] = ["l", "r"];
 
-pub(super) fn map(names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Option<Map> {
+/// The skeleton's body, or what it lacks.
+pub(super) fn map(names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Result<Map, String> {
+    let map = find(names, parents, rest).ok_or_else(|| {
+        let main: Vec<&str> = names.iter().map(String::as_str).filter(|n| n.starts_with("skel_") && !n.contains("finger")).collect();
+        format!("bones not found among [{}]", main.join(" "))
+    })?;
+    if map.sane() {
+        return Ok(map);
+    }
+    let at = |b: usize| map.rest[b].1;
+    Err(format!("rest pose hips={:.2?} neck={:.2?} arms={:.2?}", at(map.pelvis), at(map.neck), map.arms.map(|a| a.map(at))))
+}
+
+fn find(names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Option<Map> {
     let n = names.len().min(parents.len()).min(rest.len());
     let find = |name: &str| names[..n].iter().position(|x| x == name);
     let pelvis = find("skel_pelvis")?;
-    let neck = find("skel_neck0").or_else(|| find("skel_neck_1")).or_else(|| find("skel_neck1"))?;
+    let neck = names[..n].iter().position(|x| x.starts_with("skel_neck")).or_else(|| find("skel_head"))?;
     let spine: Vec<usize> = (0..7).filter_map(|i| find(&format!("skel_spine{i}"))).collect();
     if spine.len() < 2 {
         return None;
@@ -108,8 +121,15 @@ pub(super) fn map(names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Option<
             Part::Loose
         })
         .collect();
-    let map = Map { parts, rest: rest[..n].to_vec(), pelvis, spine, neck, arms, legs };
-    map.sane().then_some(map)
+    // The title's rest pose looks the other way from its people: the left shoulder at +X.
+    let mut rest = rest[..n].to_vec();
+    if rest[arms[0][1]].1[0] > rest[arms[1][1]].1[0] {
+        for (q, p) in &mut rest {
+            *q = qnorm(qmul([0.0, 0.0, 1.0, 0.0], *q));
+            *p = [-p[0], -p[1], p[2]];
+        }
+    }
+    Some(Map { parts, rest, pelvis, spine, neck, arms, legs })
 }
 
 impl Map {
@@ -663,7 +683,15 @@ mod tests {
             let k = bone(&format!("skel_{s}_calf"), t, [0.09 * o, 0.02, -0.48]);
             bone(&format!("skel_{s}_foot"), k, [0.09 * o, 0.0, -0.90]);
         }
-        (map(&names, &parents, &rest).unwrap(), rest)
+        // As the title has it, looking the other way.
+        let behind: Vec<(Q, V)> = rest.iter().map(|&(q, p)| (qmul([0.0, 0.0, 1.0, 0.0], q), [-p[0], -p[1], p[2]])).collect();
+        let map = super::map(&names, &parents, &behind).unwrap();
+        for (a, b) in map.rest.iter().zip(&rest) {
+            near(a.1, b.1, 1e-5);
+            near(qrot(a.0, [1.0, 0.0, 0.0]), qrot(b.0, [1.0, 0.0, 0.0]), 1e-5);
+        }
+        assert!(super::map(&names[..5], &parents, &rest).is_err());
+        (map, rest)
     }
     fn target(at: V) -> Target {
         Target { wrist: at, rotation: qfrom_columns([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]) }

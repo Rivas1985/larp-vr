@@ -35,7 +35,7 @@ pub fn level_recenter() -> bool {
     *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
 }
 
-pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, aim_dot, set_aim_dot, barrel_shots, set_barrel_shots, body_ik, set_body_ik, revolver_reload, set_revolver_reload, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
+pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, aim_dot, set_aim_dot, barrel_shots, set_barrel_shots, body_ik, set_body_ik, revolver_reload, set_revolver_reload, weapon_recoil, set_weapon_recoil, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
 pub mod framegen;
@@ -963,6 +963,16 @@ pub fn swing_melee_active() -> bool {
     active() && SWING_MELEE_UNTIL_MS.load(Ordering::Relaxed) > elapsed_ms()
 }
 
+static MELEE_IN_HAND: AtomicU64 = AtomicU64::new(0);
+/// A blade or a club is in the right hand. Forgotten soon when it is not said again.
+pub fn set_melee_in_hand(yes: bool) {
+    MELEE_IN_HAND.store(if yes { elapsed_ms() + 200 } else { 0 }, Ordering::Relaxed);
+}
+/// Whether a swing of the right hand with its trigger held strikes with what it holds.
+pub fn melee_in_hand() -> bool {
+    active() && motion_controls() && larp_arms() && !in_vehicle() && MELEE_IN_HAND.load(Ordering::Relaxed) > elapsed_ms()
+}
+
 /// True when the player is on foot in VR, unarmed (no held weapon/prop attached to hands),
 /// with motion controls + tracked hands active and no overlay open. In this state, squeezing
 /// LT/RT curls the left/right hand into a fist and arms fist-swing melee instead of firing/aiming.
@@ -1308,6 +1318,7 @@ pub fn save_settings() {
          barrel_shots = {}\n\
          body_ik = {}\n\
          revolver_reload = {}\n\
+         weapon_recoil = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1376,6 +1387,7 @@ pub fn save_settings() {
         barrel_shots(),
         body_ik(),
         revolver_reload(),
+        weapon_recoil(),
         wrist_pitch_deg(),
         tracked_hands(),
         if alternate_selected() { VR_FPS_LOCK.load(Ordering::Relaxed) } else { fps_lock_mode() },
@@ -1489,6 +1501,7 @@ fn load_saved_settings() {
             "barrel_shots" => if let Ok(n) = val.parse::<u32>() { set_barrel_shots(n); loaded += 1; },
             "body_ik" => if let Ok(n) = val.parse::<u32>() { set_body_ik(n); loaded += 1; },
             "revolver_reload" => if let Ok(n) = val.parse::<u32>() { set_revolver_reload(n); loaded += 1; },
+            "weapon_recoil" => if let Ok(n) = val.parse::<u32>() { set_weapon_recoil(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {
@@ -3671,11 +3684,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 && motion_controls()
                 && !menu_open
                 && !in_vehicle()
-                && camera_hook_recently_live()
-                && attachment_axis().is_none();
+                && camera_hook_recently_live();
+            let unarmed = attachment_axis().is_none();
             let swing_armed = [
-                base_armed && cs.left_trigger >= 0.45,
-                base_armed && cs.right_trigger >= 0.45,
+                base_armed && unarmed && cs.left_trigger >= 0.45,
+                base_armed && (unarmed || melee_in_hand()) && cs.right_trigger >= 0.45,
             ];
             let hands = [
                 cs.left_pos_valid.then_some([cs.left_pos.x, cs.left_pos.y, cs.left_pos.z]),

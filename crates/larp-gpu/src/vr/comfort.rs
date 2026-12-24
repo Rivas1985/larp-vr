@@ -26,6 +26,8 @@ option!(MANUAL_RELOAD, manual_reload, set_manual_reload, 1, 1);
 option!(WEAPON_FINGERS, weapon_fingers, set_weapon_fingers, 1, 1);
 /// How a revolver is loaded: 0 round by round, 1 all rounds together.
 option!(REVOLVER_RELOAD, revolver_reload, set_revolver_reload, 1);
+/// How hard a shot throws the weapon in the hands: 0 not at all, 1 light, 2 medium, 3 strong.
+option!(WEAPON_RECOIL, weapon_recoil, set_weapon_recoil, 3, 2);
 /// The red dot where the weapon points, and shots that start at the muzzle along the barrel.
 option!(AIM_DOT, aim_dot, set_aim_dot, 1, 1);
 option!(BARREL_SHOTS, barrel_shots, set_barrel_shots, 1, 1);
