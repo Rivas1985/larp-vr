@@ -28,8 +28,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const FIELDS: usize = 12;
 /// Limits: of each six, millimetres for the first three and degrees for the rest.
 pub const LIMITS: [i32; FIELDS] = [400, 300, 300, 60, 60, 90, 500, 300, 300, 90, 90, 180];
-/// What a weapon without its own calibration uses: 8 degrees of pitch down.
-const DEFAULT: Calib = [0, 0, 0, -8, 0, 0, 0, 0, 0, 0, 0, 0];
+/// What a weapon without its own calibration uses: 11 degrees of pitch down.
+const DEFAULT: Calib = [0, 0, 0, -11, 0, 0, 0, 0, 0, 0, 0, 0];
 /// Fields of the weapon itself, the whole of a line in older files.
 const WEAPON_FIELDS: usize = 6;
 
@@ -285,7 +285,7 @@ mod tests {
     fn parses_clamps_and_round_trips() {
         let m = parse(
             "\u{feff}# c\r\n1b06d571 = 12 -8 0 -4 2 0 # pistol\r\n0xdeadbeef = 999 0 0 0 0 0 1 2 3 4 5 -999\n\
-             bad = 1 2\n20002 = 1 x 3 4 5 6\n30003 = 0 0 0 -8 0 0\n40004 = 0 0 0 0 0 0\n00000200 = 39 -17 -13 -7 0 0\n",
+             bad = 1 2\n20002 = 1 x 3 4 5 6\n30003 = 0 0 0 -11 0 0\n40004 = 0 0 0 0 0 0\n00000200 = 39 -17 -13 -7 0 0\n",
         );
         assert_eq!(m[&0x1b06d571], [12, -8, 0, -4, 2, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(m[&0xdeadbeef], [400, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, -180]);
