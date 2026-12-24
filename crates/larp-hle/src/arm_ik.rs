@@ -2037,6 +2037,95 @@ fn log_weapon_model(entity: usize, handle: u32, model: u32, used: u32, stable: b
     ));
 }
 
+/// A short name in the title's memory.
+fn read_name(at: usize) -> Option<String> {
+    let mut out = String::new();
+    for i in 0..6 {
+        for b in read::<[u8; 8]>(at.checked_add(i * 8)?)? {
+            match b {
+                0 => return (out.len() >= 3).then_some(out),
+                b if b.is_ascii_alphanumeric() || b"_.-".contains(&b) => out.push(b as char),
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+/// Whether `at` looks like a skeleton; the number of its parts. Field offsets are from
+/// dariulone/VI-vr-port (GPL-3.0-or-later), crates/vi-vr-proxy/src/vrik_hooks.rs.
+fn skeleton_parts(at: usize) -> Option<usize> {
+    if at < 0x1_0000 || at >> 47 != 0 || at % 8 != 0 {
+        return None;
+    }
+    let [base, total, active] = read::<[u32; 3]>(at + 0x1d0)?;
+    let parts = read::<u32>(at + 20)?;
+    let sane = (1..=512).contains(&base) && (base..=1024).contains(&total) && (1..=total).contains(&active);
+    if !sane || !(1..=32).contains(&parts) {
+        return None;
+    }
+    let first = read::<usize>(at + 24)?;
+    let bones = read::<usize>(first.checked_add(0x28)?)?;
+    read_name(read::<usize>(bones.checked_add(0x30)?)?)?;
+    Some(parts as usize)
+}
+
+/// Logs the named points of a weapon's skeleton (grips, muzzle, stock) once per model. It only
+/// reads: the skeleton is searched for among the pointers of the entity and one step on, so no
+/// function of the title is called.
+fn log_weapon_points(entity: usize, model: u32) {
+    static DONE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if done.len() >= 24 || done.contains(&model) {
+            return;
+        }
+        done.push(model);
+    }
+    let pointers = |at: usize| read::<[usize; 32]>(at).unwrap_or_default();
+    let mut found = None;
+    let first: Vec<usize> = pointers(entity).into_iter().chain(pointers(entity.wrapping_add(0x100))).collect();
+    'search: for (i, &p) in first.iter().enumerate() {
+        if let Some(n) = skeleton_parts(p) {
+            found = Some((format!("+{:x}", i * 8), p, n));
+            break;
+        }
+        if p < 0x1_0000 || p >> 47 != 0 {
+            continue;
+        }
+        for (j, q) in pointers(p).into_iter().enumerate() {
+            if let Some(n) = skeleton_parts(q) {
+                found = Some((format!("+{:x}+{:x}", i * 8, j * 8), q, n));
+                break 'search;
+            }
+        }
+    }
+    let Some((path, skeleton, parts)) = found else {
+        vr::log_msg(&format!("vr: weapon points model={model:08x}: no skeleton found"));
+        return;
+    };
+    vr::log_msg(&format!("vr: weapon points model={model:08x} path={path} parts={parts}"));
+    for part in 0..parts.min(16) {
+        let Some(data) = read::<usize>(skeleton + 24 + 8 * part).filter(|&d| d >= 0x1_0000 && d >> 47 == 0) else {
+            continue;
+        };
+        let count = read::<u16>(data + 0x6c).unwrap_or(0).min(256) as usize;
+        let bones = read::<usize>(data + 0x28).unwrap_or(0);
+        let inverse = read::<usize>(data + 0x30).unwrap_or(0);
+        let mut names = Vec::new();
+        for bone in 0..count {
+            let name = read::<usize>(bones.wrapping_add(bone * 0x50 + 0x30)).and_then(read_name).unwrap_or_default();
+            let low = name.to_ascii_lowercase();
+            if ["grip", "muzzle", "stock", "sight"].iter().any(|w| low.contains(w)) {
+                let m = read::<[f32; 16]>(inverse.wrapping_add(bone * 64)).unwrap_or_default();
+                vr::log_msg(&format!("vr: weapon point model={model:08x} part={part} bone={bone} {name} inverse={m:.3?}"));
+            }
+            names.push(name);
+        }
+        vr::log_msg(&format!("vr: weapon bones model={model:08x} part={part} [{}]", names.join(" ")));
+    }
+}
+
 /// The calibration turn in the hand's frame (+X ahead, +Y up, +Z right): yaw about up,
 /// then pitch about right, then roll about ahead, in degrees.
 fn calib_turn(pitch: f32, yaw: f32, roll: f32) -> Q {
@@ -2414,6 +2503,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 if let Some(live) = live.filter(|_| !part && used != 0) {
                     let settled = Settle::step(&mut SETTLE.lock().unwrap_or_else(|e| e.into_inner()), used, live, w.when);
                     if settled {
+                        log_weapon_points(entity, used);
                         let was = vr::weapon_grip(used);
                         let kept = vr::learn_weapon_grip(used, live);
                         let apart = was.map(|q| {
