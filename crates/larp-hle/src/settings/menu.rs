@@ -207,6 +207,7 @@ enum VrRow {
     DpadMod,
     WeaponCalibration,
     VirtualStock,
+    TwoHandGrab,
     WeaponForward,
     WeaponUp,
     WeaponRight,
@@ -255,6 +256,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::HandMarkers,
     VrRow::DpadMod,
     VrRow::WeaponCalibration,
+    VrRow::TwoHandGrab,
     VrRow::VirtualStock,
     VrRow::Recenter,
     VrRow::AfwNear,
@@ -614,6 +616,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
         VrRow::WeaponCalibration => vec!["Open >".into()],
+        VrRow::TwoHandGrab => vec!["Left Trigger".into(), "Automatic".into()],
         VrRow::VirtualStock => vec!["Off".into(), "Low".into(), "Medium".into(), "High".into()],
         VrRow::WeaponReset => vec!["Reset This Weapon".into()],
         VrRow::WeaponSave => vec![if larp_gpu::vr::weapon_calib_unsaved() { "Save (unsaved changes)" } else { "Saved" }.into()],
@@ -707,6 +710,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
         VrRow::Recenter => 0,
         VrRow::VirtualStock => vr::virtual_stock() as usize,
+        VrRow::TwoHandGrab => vr::two_hand_grab() as usize,
         VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
         | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
@@ -986,6 +990,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::Recenter => vr::recenter(),
         VrRow::WeaponCalibration => open_weapon_menu(s),
         VrRow::VirtualStock => vr::set_virtual_stock(idx as u32),
+        VrRow::TwoHandGrab => vr::set_two_hand_grab(idx as u32),
         VrRow::WeaponReset => {
             let id = vr::current_weapon();
             vr::reset_weapon_calib(id);
@@ -1060,7 +1065,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HybridReflect => ("Mirror & reflection fix", "PureDark AFW and Kestrel Hybrid. Keeps mirrors, windshields, reflections, and highlights from jumping sideways in the reconstructed eye by matching them to that eye's own last view. Debug tints fixed pixels magenta and unmatched pixels cyan."),
         VrRow::HybridDebug => ("Kestrel debug view", "Diagnosis of halos in Kestrel Hybrid. No reconstruction: both eyes show the newest real view (flat, no 3D); a halo that stays comes from the upscaler or the game, not Kestrel. Color paths: red/blue = fringe/hole stretched from the side, magenta/cyan = fringe/hole from this eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass; untinted = direct projection."),
         VrRow::WeaponCalibration => ("Weapon Calibration", "Adjust how each weapon sits in your right hand. Hold the weapon, then open this menu. Every weapon model keeps its own values."),
-        VrRow::VirtualStock => ("Virtual Stock", "Steadies the aim while you hold a weapon with both hands and its rear at your right shoulder. Higher is steadier; fast turns stay direct."),
+        VrRow::VirtualStock => ("Virtual Stock", "Steadies the aim while you hold a weapon with both hands. Higher is steadier; fast turns stay direct."),
+        VrRow::TwoHandGrab => ("Two-Hand Grip", "Left Trigger: bring the left hand to the weapon and hold its trigger; the hand locks to the weapon until you let go. Automatic: being near is enough."),
         VrRow::WeaponForward => ("Forward / Back", "Moves the weapon along your forearm (+ = away from the wrist). It moves live while you choose."),
         VrRow::WeaponUp => ("Up / Down", "Moves the weapon up or down relative to your hand (+ = up)."),
         VrRow::WeaponRight => ("Left / Right", "Moves the weapon sideways relative to your hand (+ = right)."),

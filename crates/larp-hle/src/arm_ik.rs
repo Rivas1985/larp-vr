@@ -109,10 +109,7 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     }
     let body = read::<Matrix>(player.checked_add(0x40)?)?;
     let mut targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
-    let stance = basis(body).zip(basis(cam)).map(|(axes, view)| {
-        let local = |v: V| axes.map(|a| dot(a, v));
-        Stance { axes, head: local(sub(world(cam[3]), world(body[3]))), right: local(view[0]) }
-    });
+    let stance = basis(body).map(|axes| Stance { axes });
     apply_two_hand(&mut targets, vr::attachment_axis().is_some(), stance);
     targets.iter().any(Option::is_some).then_some(Frame {
         player,
@@ -284,31 +281,30 @@ struct TwoHandState {
     held: bool,
     blend: f32,
     stock: Stock,
+    /// The hold being let go of: the hand eases back from it.
+    last: Option<Hold>,
 }
 
 static TWO_HAND: Mutex<TwoHandState> = Mutex::new(TwoHandState {
     held: false,
     blend: 0.0,
-    stock: Stock { shouldered: false, amount: 0.0, aim: None },
+    stock: Stock { amount: 0.0, aim: None },
+    last: None,
 });
 
-/// Where the player stands, for [`Stock`]: the actor's axes, and the head and the view's right
-/// in the actor's frame (+Z up).
+/// The actor's axes, for [`Stock`].
 #[derive(Clone, Copy)]
 struct Stance {
     axes: [V; 3],
-    head: V,
-    right: V,
 }
 
-/// LarpCity VR virtual stock (F10). With a two-handed weapon's rear at the right shoulder its
-/// direction goes through a speed-adaptive low pass (the One Euro filter of Casiez et al.):
-/// hand tremor is damped while a deliberate turn passes nearly unchanged. The filter runs in
-/// the title's world frame, so the actor turning under the weapon adds nothing to it.
+/// LarpCity VR virtual stock (F10). While both hands hold the weapon its direction goes
+/// through a speed-adaptive low pass (the One Euro filter of Casiez et al.): hand tremor is
+/// damped while a deliberate turn passes nearly unchanged. The filter runs in the title's
+/// world frame, so the actor turning under the weapon adds nothing to it.
 #[derive(Default)]
 struct Stock {
-    shouldered: bool,
-    /// 0 to 1, eased so that taking or leaving the shoulder never jumps.
+    /// 0 to 1, eased so that taking hold never jumps.
     amount: f32,
     aim: Option<Aim>,
 }
@@ -322,9 +318,9 @@ struct Aim {
 }
 
 impl Stock {
-    /// `dir` is the weapon's direction and `wrist` the right one, both in the actor's frame.
-    fn steady(&mut self, level: u32, dir: V, wrist: V, stance: Option<&Stance>, now: Instant) -> V {
-        let Some((s, min_hz)) = stance.zip([3.0, 1.5, 0.7].get((level as usize).wrapping_sub(1))) else {
+    /// `dir` is a direction fixed to the weapon, in the actor's frame.
+    fn steady(&mut self, level: u32, dir: V, stance: Option<&Stance>, now: Instant) -> V {
+        let Some((s, min_hz)) = stance.zip([2.0, 1.0, 0.45].get((level as usize).wrapping_sub(1))) else {
             *self = Self::default();
             return dir;
         };
@@ -332,7 +328,6 @@ impl Stock {
         let raw = to_world(dir);
         let previous = self.aim.filter(|a| now.saturating_duration_since(a.when) < Duration::from_millis(250));
         let Some(a) = previous else {
-            self.shouldered = false;
             self.amount = 0.0;
             self.aim = Some(Aim { dir: raw, rate: 0.0, raw, when: now });
             return dir;
@@ -341,18 +336,11 @@ impl Stock {
         if dt <= 0.0 {
             return self.mixed(dir, a.dir, s);
         }
-        // The shoulder, and how far the weapon's line behind the wrist passes from it.
-        let side = unit([s.right[0], s.right[1], 0.0]).unwrap_or([1.0, 0.0, 0.0]);
-        let shoulder = add(add(s.head, scale(side, 0.17)), [0.0, 0.0, -0.20]);
-        let behind = dot(sub(wrist, shoulder), dir).clamp(0.05, 0.50);
-        let gap = length(sub(sub(wrist, scale(dir, behind)), shoulder));
-        self.shouldered = gap < if self.shouldered { 0.27 } else { 0.19 };
-        let step = dt / 0.2;
-        self.amount = (self.amount + if self.shouldered { step } else { -step }).clamp(0.0, 1.0);
+        self.amount = (self.amount + dt / 0.2).min(1.0);
         let pass = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz * dt).exp();
         let turned = dot(a.raw, raw).clamp(-1.0, 1.0).acos() / dt;
         let rate = a.rate + (turned - a.rate) * pass(1.0);
-        let out = unit(add(a.dir, scale(sub(raw, a.dir), pass(min_hz + 8.0 * rate)))).unwrap_or(raw);
+        let out = unit(add(a.dir, scale(sub(raw, a.dir), pass(min_hz + 5.0 * rate)))).unwrap_or(raw);
         self.aim = Some(Aim { dir: out, rate, raw, when: now });
         self.mixed(dir, out, s)
     }
@@ -363,102 +351,155 @@ impl Stock {
     }
 }
 
-/// Two-handed weapon stabilization: when a weapon is held in the right hand
-/// and the left hand moves near the barrel ahead of the right wrist, rotate
-/// the right hand's pointing axis onto the right->left vector (preserving
-/// right-hand roll) and place the left wrist cleanly along the foregrip.
+/// The weapon in the right hand as the left one finds it, in the right wrist's frame (+X
+/// ahead, +Y up, +Z right). It does not depend on where the hands are.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    /// Turns the weapon's axes (+X muzzle, +Y left, +Z up) into the wrist's.
+    turn: Q,
+    /// The middle of the right hand's grip.
+    grip: V,
+    /// Where the left hand belongs.
+    support: V,
+    /// The support hand's calibration from F10.
+    adjust: [i16; 6],
+}
+/// The weapon last drawn in the right hand.
+static HOLD: Mutex<Option<(Hold, Instant)>> = Mutex::new(None);
+
+/// How the left hand takes the weapon.
+#[derive(Clone, Copy)]
+struct Take {
+    trigger: f32,
+    /// Near the weapon is enough, without the trigger.
+    automatic: bool,
+}
+
+/// The left hand's palm in its wrist's frame. The palm faces +Z on that hand.
+const LEFT_PALM: V = [0.080, 0.0, 0.030];
+/// From this distance between grip and support on, the left hand steers the weapon.
+const STEER_FROM: f32 = 0.09;
+
+fn turn_about(axis: V, deg: f32) -> Q {
+    let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+/// From `a` to `b` by `t`, the short way.
+fn qblend(a: Q, b: Q, t: f32) -> Q {
+    let sign = if a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
+    qnorm(std::array::from_fn(|i| a[i] * (1.0 - t) + b[i] * sign * t))
+}
+
+/// Distance of `p` from the segment `a`-`b`.
+fn off_segment(p: V, a: V, b: V) -> f32 {
+    let ab = sub(b, a);
+    let t = (dot(sub(p, a), ab) / dot(ab, ab).max(1e-9)).clamp(0.0, 1.0);
+    length(sub(p, add(a, scale(ab, t))))
+}
+
+/// Two-handed hold. With the left hand at the weapon and its trigger held, the hand locks to
+/// the weapon's own support point. A long weapon then turns about the right wrist until its
+/// line through that point passes through the real left palm, keeping the right hand's roll;
+/// a pistol keeps the right hand's aim. The left hand's pose on the weapon and the grab and
+/// release limits follow dariulone/VI-vr-port (GPL-3.0-or-later), crates/vr-runtime/src/two_hand.rs.
 fn apply_two_hand_with(
     state: &mut TwoHandState,
     targets: &mut [Option<Target>; 2],
-    armed: bool,
-    support: &[i16],
+    hold: Option<Hold>,
+    take: Take,
     stock: Option<(u32, Stance, Instant)>,
 ) -> bool {
     let (Some(left), Some(right)) = (targets[0], targets[1]) else {
-        state.held = false;
-        state.blend = (state.blend - 0.25).max(0.0);
+        *state = TwoHandState::default();
         return false;
     };
-    let Some(aim_dir) = unit(qrot(right.rotation, [1.0, 0.0, 0.0])) else {
-        state.held = false;
-        state.blend = 0.0;
-        return false;
-    };
-    let delta = sub(left.wrist, right.wrist);
-    let along = dot(delta, aim_dir);
-    let radial = length(sub(delta, scale(aim_dir, along)));
-
-    if !armed {
-        state.held = false;
-    } else if !state.held {
-        if (0.14..=0.62).contains(&along) && radial <= 0.16 {
-            state.held = true;
+    let at = |v: V| add(right.wrist, qrot(right.rotation, v));
+    let palm = add(left.wrist, qrot(left.rotation, LEFT_PALM));
+    let mut turn = None;
+    let mut keep = false;
+    if let Some(h) = hold {
+        let ahead = qrot(right.rotation, qrot(h.turn, [1.0, 0.0, 0.0]));
+        let (grip, support) = (at(h.grip), at(h.support));
+        let steers = length(sub(h.support, h.grip)) >= STEER_FROM;
+        let gap = if steers {
+            off_segment(palm, sub(support, scale(ahead, 0.05)), add(support, scale(ahead, 0.14)))
+        } else {
+            length(sub(palm, grip))
+        };
+        let mut aim = Some((ahead, ahead));
+        if steers {
+            // The point of the weapon's line as far from the wrist as the palm is.
+            let (a, reach) = (sub(support, right.wrist), sub(palm, right.wrist));
+            let m = dot(a, ahead);
+            let far = m * m - dot(a, a) + dot(reach, reach);
+            let point = add(a, scale(ahead, -m + far.max(0.0).sqrt()));
+            aim = unit(point).zip(unit(reach)).filter(|(p, q)| dot(*p, *q) > 0.34);
         }
-    } else if !(0.08..=0.72).contains(&along) || radial > 0.24 {
-        state.held = false;
+        let (take_at, drop_at) = if take.automatic { (0.11, 0.22) } else { (0.17, 0.65) };
+        let wanted = take.automatic || take.trigger >= if state.held { 0.25 } else { 0.5 };
+        keep = wanted && aim.is_some() && gap <= if state.held { drop_at } else { take_at };
+        if keep && !state.held {
+            static TAKEN: AtomicUsize = AtomicUsize::new(0);
+            if TAKEN.fetch_add(1, Relaxed) < 60 {
+                let turned = aim.map_or(0.0, |(p, q)| dot(p, q).clamp(-1.0, 1.0).acos().to_degrees());
+                vr::log_msg(&format!("vr: two-hand hold taken gap_mm={:.0} steers={steers} turn_deg={turned:.1} {h:.3?}", gap * 1000.0));
+            }
+        }
+        turn = aim;
+        state.last = Some(h);
     }
-
-    state.blend = if state.held {
-        (state.blend + 0.25).min(1.0)
+    state.held = keep;
+    state.blend = (state.blend + if keep { 0.2 } else { -0.2 }).clamp(0.0, 1.0);
+    let Some(h) = state.last.filter(|_| state.blend > 0.01) else {
+        state.stock = Stock::default();
+        return false;
+    };
+    let mut held = right.rotation;
+    if let Some((from, to)) = turn {
+        let mut dir = unit(add(scale(from, 1.0 - state.blend), scale(to, state.blend))).unwrap_or(from);
+        match stock {
+            Some((level, stance, now)) if keep => dir = state.stock.steady(level, dir, Some(&stance), now),
+            _ => state.stock = Stock::default(),
+        }
+        if let Some(q) = qbetween(from, dir) {
+            held = qnorm(qmul(q, right.rotation));
+            targets[1] = Some(Target { wrist: right.wrist, rotation: held });
+        }
+    }
+    // The left hand on the weapon: under the handguard, or round the right hand on a pistol.
+    let at = |v: V| add(right.wrist, qrot(held, v));
+    let axis = |v: V| qrot(held, qrot(h.turn, v));
+    let (f, u, right_of) = (axis([1.0, 0.0, 0.0]), axis([0.0, 0.0, 1.0]), axis([0.0, -1.0, 0.0]));
+    let along = qfrom_columns(f, u, right_of);
+    let (pose, point) = if length(sub(h.support, h.grip)) >= STEER_FROM {
+        (qmul(turn_about(f, -58.0), qmul(turn_about(u, -14.0), along)), at(h.support))
     } else {
-        (state.blend - 0.25).max(0.0)
+        let yawed = qmul(turn_about(u, -26.0), along);
+        let side = qrot(yawed, [0.0, 0.0, 1.0]);
+        let point = add(at(h.grip), add(scale(right_of, -0.020), add(scale(f, 0.010), scale(u, -0.012))));
+        (qmul(turn_about(side, -12.0), yawed), point)
     };
-    if state.blend <= 0.01 {
-        return false;
-    }
-    let Some(two_dir) = unit(delta) else {
-        return false;
-    };
-    let blended_dir = unit(add(
-        scale(aim_dir, 1.0 - state.blend),
-        scale(two_dir, state.blend),
-    ))
-    .unwrap_or(two_dir);
-    let blended_dir = match stock {
-        Some((level, stance, now)) if state.held => {
-            state.stock.steady(level, blended_dir, right.wrist, Some(&stance), now)
-        }
-        _ => {
-            state.stock = Stock::default();
-            blended_dir
-        }
-    };
-    let mut weapon_rot = right.rotation;
-    if let Some(turn) = qbetween(aim_dir, blended_dir) {
-        let new_rot = qnorm(qmul(turn, right.rotation));
-        weapon_rot = new_rot;
-        targets[1] = Some(Target {
-            wrist: right.wrist,
-            rotation: new_rot,
-        });
-    }
-    let foregrip_dist = along.clamp(0.16, 0.52);
-    // LarpCity VR: the support hand's calibration for this weapon (F10 > Weapon Calibration),
-    // along the weapon's axes. It places the visible hand only; the aim stays on the line
-    // between the two controllers.
-    let c = |i: usize| f32::from(support.get(i).copied().unwrap_or(0));
-    let offset = qrot(weapon_rot, [c(0) * 0.001, c(1) * 0.001, c(2) * 0.001]);
-    let foregrip_pos = add(add(right.wrist, scale(blended_dir, foregrip_dist)), offset);
-    let new_left_wrist = add(
-        scale(left.wrist, 1.0 - state.blend),
-        scale(foregrip_pos, state.blend),
-    );
+    let c = h.adjust.map(f32::from);
+    let pose = qnorm(qmul(pose, calib_turn(c[3], c[4], c[5])));
+    let moved = add(scale(f, c[0] * 0.001), add(scale(u, c[1] * 0.001), scale(right_of, c[2] * 0.001)));
+    let wrist = sub(add(point, moved), qrot(pose, LEFT_PALM));
     targets[0] = Some(Target {
-        wrist: new_left_wrist,
-        rotation: qnorm(qmul(
-            left.rotation,
-            calib_turn(c(3) * state.blend, c(4) * state.blend, c(5) * state.blend),
-        )),
+        wrist: add(scale(left.wrist, 1.0 - state.blend), scale(wrist, state.blend)),
+        rotation: qblend(left.rotation, pose, state.blend),
     });
     state.held
 }
 
 fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool, stance: Option<Stance>) {
-    let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
-    let calib = vr::weapon_calib(vr::current_weapon());
+    let hold = (*HOLD.lock().unwrap_or_else(|e| e.into_inner()))
+        .filter(|(_, at)| armed && at.elapsed() < Duration::from_millis(300))
+        .map(|(h, _)| h);
     let level = vr::virtual_stock();
     let stock = stance.filter(|_| level > 0).map(|s| (level, s, Instant::now()));
-    apply_two_hand_with(&mut state, targets, armed, &calib[6..], stock);
+    let take = Take { trigger: vr::controller_state().left_trigger, automatic: vr::two_hand_grab() == 1 };
+    let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
+    apply_two_hand_with(&mut state, targets, hold, take, stock);
 }
 
 #[derive(Debug)]
@@ -1388,27 +1429,25 @@ mod tests {
     }
 
     #[test]
-    fn the_stock_damps_tremor_at_the_shoulder_only() {
+    fn the_stock_damps_tremor() {
         let t0 = Instant::now();
-        let stance = Stance { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], head: [0.0, 0.0, 1.65], right: [1.0, 0.0, 0.0] };
+        let stance = Stance { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
         // Largest error against the steady direction, in degrees, with a 9 Hz 0.4 degree tremor.
-        let run = |level: u32, wrist: V| {
+        let run = |level: u32| {
             let mut stock = Stock::default();
             let mut worst = 0.0f32;
             for i in 0..150 {
                 let s = i as f32 * 0.02;
                 let a = (0.4 * (s * 9.0 * std::f32::consts::TAU).sin()).to_radians();
-                let out = stock.steady(level, [a.sin(), a.cos(), 0.0], wrist, Some(&stance), t0 + Duration::from_millis(i * 20));
+                let out = stock.steady(level, [a.sin(), a.cos(), 0.0], Some(&stance), t0 + Duration::from_millis(i * 20));
                 if i > 75 {
                     worst = worst.max(out[0].atan2(out[1]).to_degrees().abs());
                 }
             }
             worst
         };
-        let shoulder = [0.17, 0.30, 1.45];
-        let hip = [0.25, 0.30, 1.05];
-        assert!(run(0, shoulder) > 0.36 && run(3, hip) > 0.36);
-        let (low, medium, high) = (run(1, shoulder), run(2, shoulder), run(3, shoulder));
+        assert!(run(0) > 0.36);
+        let (low, medium, high) = (run(1), run(2), run(3));
         println!("tremor 0.40 -> low {low:.2} medium {medium:.2} high {high:.2}");
         assert!(high < medium && medium < low && low < 0.32 && high < 0.2);
         // A deliberate 90 degrees/s turn stays close behind the hands.
@@ -1416,7 +1455,7 @@ mod tests {
         let mut lag = 0.0f32;
         for i in 0..100u64 {
             let a = (i as f32 * 0.02 * 90.0 - 45.0).clamp(-45.0, 45.0).to_radians();
-            let out = stock.steady(3, [a.sin(), a.cos(), 0.0], [0.17 + 0.3 * a.sin(), 0.3 * a.cos(), 1.45], Some(&stance), t0 + Duration::from_millis(i * 20));
+            let out = stock.steady(3, [a.sin(), a.cos(), 0.0], Some(&stance), t0 + Duration::from_millis(i * 20));
             lag = lag.max((a - out[0].atan2(out[1])).to_degrees().abs());
         }
         println!("turn lag {lag:.2}");
@@ -1424,46 +1463,79 @@ mod tests {
     }
 
     #[test]
-    fn two_hand_aim_engages_along_barrel_and_releases_with_hysteresis() {
-        let mut state = TwoHandState::default();
+    fn the_left_hand_takes_the_support_point_and_steers_the_barrel() {
+        // The right wrist looks along +Y; the barrel is 20 degrees left of it, as in the title.
         let right = Target {
             wrist: [0.15, 0.30, 1.25],
-            // Pointing straight along +Y (`ahead = [0, 1, 0]`).
             rotation: qfrom_columns([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
         };
-        let left_near = Target {
-            wrist: [0.22, 0.65, 1.28], // 0.35 m ahead, ~0.076 m radial
-            rotation: right.rotation,
+        let turn = qmul(calib_turn(-18.0, 4.0, -6.0), USUAL_GRIP);
+        let grip = [0.10, 0.045, -0.03];
+        let hold = |ahead: f32| Hold { turn, grip, support: add(grip, qrot(turn, [ahead, 0.0, 0.02])), adjust: [0; 6] };
+        let take = |trigger| Take { trigger, automatic: false };
+        let world_of = |t: Target, v: V| add(t.wrist, qrot(t.rotation, v));
+        let left_at = |palm: V| {
+            let rotation = qnorm([0.2, 0.5, -0.3, 0.7]);
+            Target { wrist: sub(palm, qrot(rotation, LEFT_PALM)), rotation }
         };
-        // Unarmed never engages.
-        let mut t = [Some(left_near), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, false, &[], None));
-
-        // Armed engages and rotates right aim toward right->left line.
-        for _ in 0..4 {
-            t = [Some(left_near), Some(right)];
-            assert!(apply_two_hand_with(&mut state, &mut t, true, &[], None));
-        }
-        let aimed = unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap();
-        let expected = unit(sub(left_near.wrist, right.wrist)).unwrap();
-        assert!(dot(aimed, expected) > 0.999);
-
-        // Support calibration moves only the left hand: 50 mm on along the barrel, turned 90.
-        let base = t[0].unwrap();
-        t = [Some(left_near), Some(right)];
-        assert!(apply_two_hand_with(&mut state, &mut t, true, &[50, 0, 0, 0, 0, 90], None));
-        assert!(length(sub(sub(t[0].unwrap().wrist, base.wrist), scale(expected, 0.05))) < 1e-4);
-        assert!(dot(unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap(), expected) > 0.999);
-        let up = qrot(base.rotation, [0.0, 0.0, 1.0]);
-        assert!(dot(qrot(t[0].unwrap().rotation, [0.0, 1.0, 0.0]), up) > 0.999);
-
-        // Moving left hand far away disengages.
-        let left_far = Target {
-            wrist: [-0.30, 0.10, 1.00],
-            rotation: right.rotation,
+        let run = |state: &mut TwoHandState, h: Hold, palm: V, trigger: f32, n: usize| {
+            let mut t = [None, None];
+            for _ in 0..n {
+                t = [Some(left_at(palm)), Some(right)];
+                apply_two_hand_with(state, &mut t, Some(h), take(trigger), None);
+            }
+            t.map(Option::unwrap)
         };
-        t = [Some(left_far), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, true, &[], None));
+        let h = hold(0.30);
+        let support = world_of(right, h.support);
+        let near = add(support, [0.05, 0.06, -0.04]);
+        let mut state = TwoHandState::default();
+        // Near without the trigger, or with it but far away: nothing is taken.
+        run(&mut state, h, near, 0.0, 4);
+        assert!(!state.held && state.blend == 0.0);
+        run(&mut state, h, add(support, [-0.40, -0.20, -0.30]), 1.0, 4);
+        assert!(!state.held);
+        // Taken: the barrel's line through the support point passes through the real palm.
+        let t = run(&mut state, h, near, 1.0, 8);
+        assert!(state.held);
+        let s = world_of(t[1], h.support);
+        let f = qrot(t[1].rotation, qrot(turn, [1.0, 0.0, 0.0]));
+        let d = sub(near, s);
+        assert!(length(sub(d, scale(f, dot(d, f)))) < 1e-3, "{d:?} {f:?}");
+        // The visible palm is on the support point, facing up, its thumb side to the left.
+        close(world_of(t[0], LEFT_PALM), s);
+        assert!(qrot(t[0].rotation, [0.0, 0.0, 1.0])[2] > 0.5 && qrot(t[0].rotation, [0.0, 1.0, 0.0])[0] < 0.0);
+        // Held while the hand moves off with the trigger down, released with it.
+        run(&mut state, h, add(near, [0.25, 0.0, 0.10]), 1.0, 1);
+        assert!(state.held);
+        let t = run(&mut state, h, near, 0.0, 8);
+        assert!(!state.held);
+        close(t[1].wrist, right.wrist);
+        assert!(dot(qrot(t[1].rotation, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]) > 0.9999);
+        close(t[0].wrist, left_at(near).wrist);
+        // A pistol keeps the right hand's aim; the left palm goes to the grip.
+        let h = hold(-0.01);
+        let t = run(&mut TwoHandState::default(), h, add(world_of(right, h.grip), [-0.05, 0.02, -0.03]), 1.0, 8);
+        assert!(dot(qrot(t[1].rotation, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]) > 0.9999);
+        assert!(length(sub(world_of(t[0], LEFT_PALM), world_of(right, h.grip))) < 0.03);
+    }
+
+    #[test]
+    fn grip_points_come_from_the_part_they_are_on() {
+        // From the title's submachine gun (model f3c93d44).
+        let turned = |x: f32, y: f32| [1., 0., 0., 0., 0., 0., -1., 0., 0., 1., 0., 0., x, y, 0., 0.];
+        close(rest_place(&turned(-0.096, -0.010)), [0.096, 0.0, 0.010]);
+        let p = |part, first, name: &str, at| Point { part, first, name: name.into(), at };
+        let points = [
+            p(0, true, "wpn_root", [0.0; 3]),
+            p(0, false, "wap_receiver", [0.05, 0.0, 0.01]),
+            p(1, true, "aap_receiver", [0.0; 3]),
+            p(1, false, "wpn_anim_gripprimary", rest_place(&turned(0.018, 0.020))),
+            p(1, false, "wpn_anim_gripsecondary", rest_place(&turned(-0.096, -0.010))),
+        ];
+        let (grip, support) = grip_points(&points).unwrap();
+        close(grip, [0.032, 0.0, -0.010]);
+        close(support, [0.146, 0.0, 0.020]);
     }
 
     #[test]
@@ -2092,9 +2164,115 @@ fn skeleton_parts(at: usize) -> Option<usize> {
     Some(parts as usize)
 }
 
-/// Logs the named points of a weapon's skeleton (grips, muzzle, stock) once per model. It only
-/// reads: the skeleton is searched for among the pointers of the entity and one step on, so no
-/// function of the title is called.
+/// Finds a weapon's skeleton: how it was reached, its address and its number of parts. It is
+/// searched for among the pointers of the entity and one step on; nothing of the title is called.
+fn find_skeleton(entity: usize) -> Option<(String, usize, usize)> {
+    let known = read::<usize>(entity + 0xf0).and_then(|p| read::<usize>(p.checked_add(0x10)?));
+    if let Some((s, n)) = known.and_then(|s| Some((s, skeleton_parts(s)?))) {
+        return Some(("+f0+10".to_owned(), s, n));
+    }
+    let pointers = |at: usize| read::<[usize; 32]>(at).unwrap_or_default();
+    let first: Vec<usize> = pointers(entity).into_iter().chain(pointers(entity.wrapping_add(0x100))).collect();
+    for (i, &p) in first.iter().enumerate() {
+        if let Some(n) = skeleton_parts(p) {
+            return Some((format!("+{:x}", i * 8), p, n));
+        }
+        if p < 0x1_0000 || p >> 47 != 0 {
+            continue;
+        }
+        for (j, q) in pointers(p).into_iter().enumerate() {
+            if let Some(n) = skeleton_parts(q) {
+                return Some((format!("+{:x}+{:x}", i * 8, j * 8), q, n));
+            }
+        }
+    }
+    None
+}
+
+/// A bone of a weapon: its part, its name in lower case and its place in that part.
+struct Point {
+    part: usize,
+    first: bool,
+    name: String,
+    at: V,
+}
+
+/// Where a bone is, from the inverse of its rest matrix (row vectors).
+fn rest_place(m: &[f32; 16]) -> V {
+    std::array::from_fn(|j| -(0..3).map(|k| m[12 + k] * m[j * 4 + k]).sum::<f32>())
+}
+
+fn read_points(skeleton: usize, parts: usize) -> Vec<Point> {
+    let mut out = Vec::new();
+    for part in 0..parts.min(16) {
+        let Some(data) = read::<usize>(skeleton + 24 + 8 * part).filter(|&d| d >= 0x1_0000 && d >> 47 == 0) else {
+            continue;
+        };
+        let count = read::<u16>(data + 0x6c).unwrap_or(0).min(256) as usize;
+        let (Some(bones), Some(inverse)) = (read::<usize>(data + 0x28), read::<usize>(data + 0x30)) else { continue };
+        for bone in 0..count {
+            let name = read::<usize>(bones.wrapping_add(bone * 0x50 + 0x30)).and_then(read_name);
+            let place = read::<[f32; 16]>(inverse.wrapping_add(bone * 64)).map(|m| rest_place(&m));
+            if let Some((name, at)) = name.zip(place).filter(|(_, p)| p.iter().all(|v| v.abs() < 3.0)) {
+                out.push(Point { part, first: bone == 0, name: name.to_ascii_lowercase(), at });
+            }
+        }
+    }
+    out
+}
+
+/// Where a part's origin is on the weapon. A part's first bone `AAP_x` sits on a bone `WAP_x`
+/// of another part, up to the weapon's own.
+fn part_origin(points: &[Point], part: usize, depth: usize) -> Option<V> {
+    if part == 0 {
+        return Some([0.0; 3]);
+    }
+    let root = points.iter().find(|p| p.part == part && p.first)?.name.strip_prefix("aap_")?;
+    let on = points.iter().find(|p| p.part != part && p.name.strip_prefix("wap_") == Some(root))?;
+    (depth < 6).then(|| part_origin(points, on.part, depth + 1)).flatten().map(|o| add(o, on.at))
+}
+
+/// The right hand's grip and the left hand's support point on the weapon (+X muzzle, +Y left,
+/// +Z up). Bone names from dariulone/VI-vr-port (GPL-3.0-or-later).
+fn grip_points(points: &[Point]) -> Option<(V, V)> {
+    let find = |names: &[&str]| {
+        names.iter().find_map(|n| {
+            points.iter().filter(|p| p.name == *n).find_map(|p| Some(add(part_origin(points, p.part, 0)?, p.at)))
+        })
+    };
+    let grip = find(&["wpn_anim_gripprimary", "wpn_loc_gripprimary", "gun_gripr"])?;
+    let support = find(&["wpn_anim_gripsecondary", "wpn_loc_gripsecondary", "gun_gripl", "wpn_anim_frontgrip", "wap_frontgrip"])?;
+    let d = sub(support, grip);
+    (length(d) < 0.8 && d[0] > -0.10).then_some((grip, support))
+}
+
+/// [`grip_points`] of the weapon in hand, read once per model. A model still loading is tried
+/// again; without points the usual places on a weapon of its size are used.
+fn weapon_points(entity: usize, model: u32, size: f32) -> (V, V) {
+    struct Known {
+        model: u32,
+        points: Option<(V, V)>,
+        tries: u32,
+        at: Instant,
+    }
+    static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+    let usual = ([-0.02, 0.0, -0.02], if size >= LONG_WEAPON { [0.26, 0.0, 0.01] } else { [-0.03, 0.0, -0.02] });
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let i = known.iter().position(|k| k.model == model).unwrap_or_else(|| {
+        known.push(Known { model, points: None, tries: 0, at: Instant::now() });
+        known.len() - 1
+    });
+    let k = &mut known[i];
+    if k.points.is_none() && k.tries < 5 && (k.tries == 0 || k.at.elapsed() > Duration::from_secs(1)) {
+        k.tries += 1;
+        k.at = Instant::now();
+        k.points = find_skeleton(entity).and_then(|(_, s, n)| grip_points(&read_points(s, n)));
+        vr::log_msg(&format!("vr: weapon hold model={model:08x} size={size:.2} try={} grip,support={:.3?}", k.tries, k.points));
+    }
+    k.points.unwrap_or(usual)
+}
+
+/// Logs the named points of a weapon's skeleton (grips, muzzle, stock) once per model.
 fn log_weapon_points(entity: usize, model: u32) {
     static DONE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     {
@@ -2104,25 +2282,7 @@ fn log_weapon_points(entity: usize, model: u32) {
         }
         done.push(model);
     }
-    let pointers = |at: usize| read::<[usize; 32]>(at).unwrap_or_default();
-    let mut found = None;
-    let first: Vec<usize> = pointers(entity).into_iter().chain(pointers(entity.wrapping_add(0x100))).collect();
-    'search: for (i, &p) in first.iter().enumerate() {
-        if let Some(n) = skeleton_parts(p) {
-            found = Some((format!("+{:x}", i * 8), p, n));
-            break;
-        }
-        if p < 0x1_0000 || p >> 47 != 0 {
-            continue;
-        }
-        for (j, q) in pointers(p).into_iter().enumerate() {
-            if let Some(n) = skeleton_parts(q) {
-                found = Some((format!("+{:x}+{:x}", i * 8, j * 8), q, n));
-                break 'search;
-            }
-        }
-    }
-    let Some((path, skeleton, parts)) = found else {
+    let Some((path, skeleton, parts)) = find_skeleton(entity) else {
         vr::log_msg(&format!("vr: weapon points model={model:08x}: no skeleton found"));
         return;
     };
@@ -2632,6 +2792,14 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 }
                 // LarpCity VR: per-weapon grip calibration from F10 (`vr::weapon_calib`).
                 let c = vr::weapon_calib(used);
+                if !part && used != 0 {
+                    let turn = qmul(calib_turn(c[3] as f32, c[4] as f32, c[5] as f32), vr::weapon_grip(used).unwrap_or(USUAL_GRIP));
+                    let origin = [0.100 + c[0] as f32 * 0.001, 0.062 + c[1] as f32 * 0.001, -0.020 + c[2] as f32 * 0.001];
+                    let (grip, support) = weapon_points(entity, used, weapon_model(entity).1);
+                    let place = |p: V| add(origin, qrot(turn, p));
+                    let hold = Hold { turn, grip: place(grip), support: place(support), adjust: std::array::from_fn(|i| c[6 + i]) };
+                    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((hold, Instant::now()));
+                }
                 if c[..6] != [0; 6] {
                     let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
                     palm = add(palm, world_dir(qrot(wrist.rotation, off)));
