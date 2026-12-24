@@ -14,6 +14,8 @@ macro_rules! option {
     };
 }
 option!(ADAPTIVE_LOD, adaptive_lod, set_adaptive_lod, 2);
+/// Virtual stock for two-handed weapons: 0 off, 1 low, 2 medium, 3 high.
+option!(VIRTUAL_STOCK, virtual_stock, set_virtual_stock, 3);
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);

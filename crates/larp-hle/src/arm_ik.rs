@@ -109,7 +109,11 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     }
     let body = read::<Matrix>(player.checked_add(0x40)?)?;
     let mut targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
-    apply_two_hand(&mut targets, vr::attachment_axis().is_some());
+    let stance = basis(body).zip(basis(cam)).map(|(axes, view)| {
+        let local = |v: V| axes.map(|a| dot(a, v));
+        Stance { axes, head: local(sub(world(cam[3]), world(body[3]))), right: local(view[0]) }
+    });
+    apply_two_hand(&mut targets, vr::attachment_axis().is_some(), stance);
     targets.iter().any(Option::is_some).then_some(Frame {
         player,
         instance,
@@ -279,12 +283,85 @@ fn conj(q: Q) -> Q {
 struct TwoHandState {
     held: bool,
     blend: f32,
+    stock: Stock,
 }
 
 static TWO_HAND: Mutex<TwoHandState> = Mutex::new(TwoHandState {
     held: false,
     blend: 0.0,
+    stock: Stock { shouldered: false, amount: 0.0, aim: None },
 });
+
+/// Where the player stands, for [`Stock`]: the actor's axes, and the head and the view's right
+/// in the actor's frame (+Z up).
+#[derive(Clone, Copy)]
+struct Stance {
+    axes: [V; 3],
+    head: V,
+    right: V,
+}
+
+/// LarpCity VR virtual stock (F10). With a two-handed weapon's rear at the right shoulder its
+/// direction goes through a speed-adaptive low pass (the One Euro filter of Casiez et al.):
+/// hand tremor is damped while a deliberate turn passes nearly unchanged. The filter runs in
+/// the title's world frame, so the actor turning under the weapon adds nothing to it.
+#[derive(Default)]
+struct Stock {
+    shouldered: bool,
+    /// 0 to 1, eased so that taking or leaving the shoulder never jumps.
+    amount: f32,
+    aim: Option<Aim>,
+}
+#[derive(Clone, Copy)]
+struct Aim {
+    dir: V,
+    /// Low-passed turn rate, rad/s.
+    rate: f32,
+    raw: V,
+    when: Instant,
+}
+
+impl Stock {
+    /// `dir` is the weapon's direction and `wrist` the right one, both in the actor's frame.
+    fn steady(&mut self, level: u32, dir: V, wrist: V, stance: Option<&Stance>, now: Instant) -> V {
+        let Some((s, min_hz)) = stance.zip([3.0, 1.5, 0.7].get((level as usize).wrapping_sub(1))) else {
+            *self = Self::default();
+            return dir;
+        };
+        let to_world = |v: V| add(add(scale(s.axes[0], v[0]), scale(s.axes[1], v[1])), scale(s.axes[2], v[2]));
+        let raw = to_world(dir);
+        let previous = self.aim.filter(|a| now.saturating_duration_since(a.when) < Duration::from_millis(250));
+        let Some(a) = previous else {
+            self.shouldered = false;
+            self.amount = 0.0;
+            self.aim = Some(Aim { dir: raw, rate: 0.0, raw, when: now });
+            return dir;
+        };
+        let dt = now.saturating_duration_since(a.when).as_secs_f32();
+        if dt <= 0.0 {
+            return self.mixed(dir, a.dir, s);
+        }
+        // The shoulder, and how far the weapon's line behind the wrist passes from it.
+        let side = unit([s.right[0], s.right[1], 0.0]).unwrap_or([1.0, 0.0, 0.0]);
+        let shoulder = add(add(s.head, scale(side, 0.17)), [0.0, 0.0, -0.20]);
+        let behind = dot(sub(wrist, shoulder), dir).clamp(0.05, 0.50);
+        let gap = length(sub(sub(wrist, scale(dir, behind)), shoulder));
+        self.shouldered = gap < if self.shouldered { 0.27 } else { 0.19 };
+        let step = dt / 0.2;
+        self.amount = (self.amount + if self.shouldered { step } else { -step }).clamp(0.0, 1.0);
+        let pass = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz * dt).exp();
+        let turned = dot(a.raw, raw).clamp(-1.0, 1.0).acos() / dt;
+        let rate = a.rate + (turned - a.rate) * pass(1.0);
+        let out = unit(add(a.dir, scale(sub(raw, a.dir), pass(min_hz + 8.0 * rate)))).unwrap_or(raw);
+        self.aim = Some(Aim { dir: out, rate, raw, when: now });
+        self.mixed(dir, out, s)
+    }
+
+    fn mixed(&self, dir: V, filtered: V, s: &Stance) -> V {
+        let f = s.axes.map(|a| dot(a, filtered));
+        unit(add(scale(dir, 1.0 - self.amount), scale(f, self.amount))).unwrap_or(dir)
+    }
+}
 
 /// Two-handed weapon stabilization: when a weapon is held in the right hand
 /// and the left hand moves near the barrel ahead of the right wrist, rotate
@@ -295,6 +372,7 @@ fn apply_two_hand_with(
     targets: &mut [Option<Target>; 2],
     armed: bool,
     support: &[i16],
+    stock: Option<(u32, Stance, Instant)>,
 ) -> bool {
     let (Some(left), Some(right)) = (targets[0], targets[1]) else {
         state.held = false;
@@ -336,6 +414,15 @@ fn apply_two_hand_with(
         scale(two_dir, state.blend),
     ))
     .unwrap_or(two_dir);
+    let blended_dir = match stock {
+        Some((level, stance, now)) if state.held => {
+            state.stock.steady(level, blended_dir, right.wrist, Some(&stance), now)
+        }
+        _ => {
+            state.stock = Stock::default();
+            blended_dir
+        }
+    };
     let mut weapon_rot = right.rotation;
     if let Some(turn) = qbetween(aim_dir, blended_dir) {
         let new_rot = qnorm(qmul(turn, right.rotation));
@@ -366,10 +453,12 @@ fn apply_two_hand_with(
     state.held
 }
 
-fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool) {
+fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool, stance: Option<Stance>) {
     let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
     let calib = vr::weapon_calib(vr::current_weapon());
-    apply_two_hand_with(&mut state, targets, armed, &calib[6..]);
+    let level = vr::virtual_stock();
+    let stock = stance.filter(|_| level > 0).map(|s| (level, s, Instant::now()));
+    apply_two_hand_with(&mut state, targets, armed, &calib[6..], stock);
 }
 
 #[derive(Debug)]
@@ -1281,6 +1370,42 @@ mod tests {
     }
 
     #[test]
+    fn the_stock_damps_tremor_at_the_shoulder_only() {
+        let t0 = Instant::now();
+        let stance = Stance { axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], head: [0.0, 0.0, 1.65], right: [1.0, 0.0, 0.0] };
+        // Largest error against the steady direction, in degrees, with a 9 Hz 0.4 degree tremor.
+        let run = |level: u32, wrist: V| {
+            let mut stock = Stock::default();
+            let mut worst = 0.0f32;
+            for i in 0..150 {
+                let s = i as f32 * 0.02;
+                let a = (0.4 * (s * 9.0 * std::f32::consts::TAU).sin()).to_radians();
+                let out = stock.steady(level, [a.sin(), a.cos(), 0.0], wrist, Some(&stance), t0 + Duration::from_millis(i * 20));
+                if i > 75 {
+                    worst = worst.max(out[0].atan2(out[1]).to_degrees().abs());
+                }
+            }
+            worst
+        };
+        let shoulder = [0.17, 0.30, 1.45];
+        let hip = [0.25, 0.30, 1.05];
+        assert!(run(0, shoulder) > 0.36 && run(3, hip) > 0.36);
+        let (low, medium, high) = (run(1, shoulder), run(2, shoulder), run(3, shoulder));
+        println!("tremor 0.40 -> low {low:.2} medium {medium:.2} high {high:.2}");
+        assert!(high < medium && medium < low && low < 0.32 && high < 0.2);
+        // A deliberate 90 degrees/s turn stays close behind the hands.
+        let mut stock = Stock::default();
+        let mut lag = 0.0f32;
+        for i in 0..100u64 {
+            let a = (i as f32 * 0.02 * 90.0 - 45.0).clamp(-45.0, 45.0).to_radians();
+            let out = stock.steady(3, [a.sin(), a.cos(), 0.0], [0.17 + 0.3 * a.sin(), 0.3 * a.cos(), 1.45], Some(&stance), t0 + Duration::from_millis(i * 20));
+            lag = lag.max((a - out[0].atan2(out[1])).to_degrees().abs());
+        }
+        println!("turn lag {lag:.2}");
+        assert!(lag < 6.0);
+    }
+
+    #[test]
     fn two_hand_aim_engages_along_barrel_and_releases_with_hysteresis() {
         let mut state = TwoHandState::default();
         let right = Target {
@@ -1294,12 +1419,12 @@ mod tests {
         };
         // Unarmed never engages.
         let mut t = [Some(left_near), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, false, &[]));
+        assert!(!apply_two_hand_with(&mut state, &mut t, false, &[], None));
 
         // Armed engages and rotates right aim toward right->left line.
         for _ in 0..4 {
             t = [Some(left_near), Some(right)];
-            assert!(apply_two_hand_with(&mut state, &mut t, true, &[]));
+            assert!(apply_two_hand_with(&mut state, &mut t, true, &[], None));
         }
         let aimed = unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap();
         let expected = unit(sub(left_near.wrist, right.wrist)).unwrap();
@@ -1308,7 +1433,7 @@ mod tests {
         // Support calibration moves only the left hand: 50 mm on along the barrel, turned 90.
         let base = t[0].unwrap();
         t = [Some(left_near), Some(right)];
-        assert!(apply_two_hand_with(&mut state, &mut t, true, &[50, 0, 0, 0, 0, 90]));
+        assert!(apply_two_hand_with(&mut state, &mut t, true, &[50, 0, 0, 0, 0, 90], None));
         assert!(length(sub(sub(t[0].unwrap().wrist, base.wrist), scale(expected, 0.05))) < 1e-4);
         assert!(dot(unit(qrot(t[1].unwrap().rotation, [1.0, 0.0, 0.0])).unwrap(), expected) > 0.999);
         let up = qrot(base.rotation, [0.0, 0.0, 1.0]);
@@ -1320,7 +1445,7 @@ mod tests {
             rotation: right.rotation,
         };
         t = [Some(left_far), Some(right)];
-        assert!(!apply_two_hand_with(&mut state, &mut t, true, &[]));
+        assert!(!apply_two_hand_with(&mut state, &mut t, true, &[], None));
     }
 
     #[test]
