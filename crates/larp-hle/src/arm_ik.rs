@@ -422,8 +422,8 @@ struct Take {
 
 /// The left hand's palm in its wrist's frame. The palm faces +Z on that hand.
 const LEFT_PALM: V = [0.080, 0.0, 0.030];
-/// How far above the weapon's own point the left hand sits, measured in the headset.
-const SUPPORT_RAISE: f32 = 0.030;
+/// How far above the weapon's own point the left hand sits: below it, as seen in the headset.
+const SUPPORT_RAISE: f32 = -0.030;
 /// From this distance between grip and support on, the left hand steers the weapon.
 const STEER_FROM: f32 = 0.09;
 
@@ -1561,7 +1561,7 @@ mod tests {
         let h = hold(-0.01);
         let t = run(&mut TwoHandState::default(), h, add(world_of(right, h.grip), [-0.05, 0.02, -0.03]), 1.0, 8);
         assert!(dot(qrot(t[1].rotation, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]) > 0.9999);
-        assert!(length(sub(world_of(t[0], LEFT_PALM), world_of(right, h.grip))) < 0.04);
+        assert!(length(sub(world_of(t[0], LEFT_PALM), world_of(right, h.grip))) < 0.05);
     }
 
     #[test]
