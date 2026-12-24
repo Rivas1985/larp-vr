@@ -1,4 +1,4 @@
-import { ComboBox, Slider, CheckBox, ScrollView, LineEdit, Palette } from "std-widgets.slint";
+import { SpinBox, ComboBox, Slider, CheckBox, ScrollView, LineEdit, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 component Card inherits Rectangle {
@@ -55,8 +55,8 @@ component TabPill inherits Rectangle {
     border-color: root.active ? Theme.accent-border : transparent;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: 9px;
+        padding-right: 9px;
         Text {
             text: root.label;
             color: root.active ? Theme.accent : Theme.text-dim;
@@ -114,6 +114,30 @@ export component MainWindow inherits Window {
     init => {
         Palette.color-scheme = ColorScheme.dark;
     }
+
+    in-out property <int> two-hand-grab: 0;
+    in-out property <int> virtual-stock: 0;
+    in-out property <int> weapon-sync: 1;
+    in-out property <int> weapon-fingers: 1;
+    in-out property <int> body-ik: 0;
+    in-out property <int> aim-dot: 1;
+    in-out property <int> barrel-shots: 0;
+    in-out property <int> weapon-recoil: 0;
+    in-out property <int> manual-reload: 0;
+    in-out property <int> revolver-reload: 1;
+    in-out property <int> shotgun-pump: 0;
+
+    in-out property <[string]> weapon-models;
+    in-out property <string> weapon-id;
+    in-out property <[int]> offsets;
+    in-out property <[int]> limits;
+    in-out property <bool> calibration-dirty;
+    in-out property <bool> calibration-reset;
+    in-out property <string> calibration-note;
+    callback open-controls();
+    callback load-weapon(string);
+    callback save-weapon();
+    callback reset-weapon();
 
     // Navigation & status
     in-out property <int> active-tab: 0;
@@ -292,6 +316,11 @@ export component MainWindow inherits Window {
                     label: "VR Settings";
                     active: root.active-tab == 1;
                     clicked => { root.active-tab = 1; }
+                }
+                TabPill {
+                    label: "Controls";
+                    active: root.active-tab == 3;
+                    clicked => { root.open-controls(); root.active-tab = 3; }
                 }
                 TabPill {
                     label: "Graphics & Advanced";
@@ -669,6 +698,16 @@ export component MainWindow inherits Window {
                         }
 
                         SettingRow {
+                            title: "Weapon and Body Settings";
+                            subtitle: "Adjust two-handed grip, reloads, body tracking and weapon calibration.";
+                            ActionButton {
+                                width: 170px;
+                                label: "Open Controls";
+                                clicked => { root.open-controls(); root.active-tab = 3; }
+                            }
+                        }
+
+                        SettingRow {
                             title: "Controller Aim & Locomotion";
                             subtitle: "Built-in controller aiming and physical roomscale walking.";
                             HorizontalLayout {
@@ -879,6 +918,173 @@ export component MainWindow inherits Window {
             }
 
             // TAB 2: GRAPHICS & ADVANCED
+            if root.active-tab == 3 : Card {
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 14px;
+                        SettingRow {
+                            title: "Motion Controls / Arm IK";
+                            subtitle: "Use built-in IK in first person for the weapon and body options below.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Off", "On (Built-in IK)", "External Mod"];
+                                current-index <=> root.skeletal-ik;
+                            }
+                        }
+
+                        Text { text: "Grip and body"; font-size: 15px; font-weight: 700; color: Theme.accent; }
+                        SettingRow {
+                            title: "Two-Hand Grip";
+                            subtitle: "Bring your left hand near the fore-end. Hold the left trigger or grab automatically.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Left Trigger", "Automatic"];
+                                current-index <=> root.two-hand-grab;
+                            }
+                        }
+                        SettingRow {
+                            title: "Virtual Stock";
+                            subtitle: "Steadies your aim while holding a weapon with both hands.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "Low", "Medium", "High"];
+                                current-index <=> root.virtual-stock;
+                            }
+                        }
+                        SettingRow {
+                            title: "Weapon Sync";
+                            subtitle: "Newest keeps the weapon aligned while walking. Try Last Hand Pose if it shakes.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Last Hand Pose", "Newest"];
+                                current-index <=> root.weapon-sync;
+                            }
+                        }
+                        SettingRow {
+                            title: "Weapon Hand Poses";
+                            subtitle: "Wraps fingers around grips, magazines and slides.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "On"];
+                                current-index <=> root.weapon-fingers;
+                            }
+                        }
+                        SettingRow {
+                            title: "Body Model";
+                            subtitle: "Choose the original arms, updated shoulder and arm movement, or full body tracking.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Old Arms", "New Arms", "New Arms + Body"];
+                                current-index <=> root.body-ik;
+                            }
+                        }
+                        Text { text: "Aiming and recoil"; font-size: 15px; font-weight: 700; color: Theme.accent; }
+                        SettingRow {
+                            title: "Aim Dot";
+                            subtitle: "Shows a red dot where the weapon points.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "On"];
+                                current-index <=> root.aim-dot;
+                            }
+                        }
+                        SettingRow {
+                            title: "Shots From Barrel";
+                            subtitle: "Aim with the sights. Shots follow the barrel when enabled.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "On"];
+                                current-index <=> root.barrel-shots;
+                            }
+                        }
+                        SettingRow {
+                            title: "Weapon Recoil";
+                            subtitle: "Controls how far the weapon kicks up and back.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "Light", "Medium", "Strong"];
+                                current-index <=> root.weapon-recoil;
+                            }
+                        }
+                        Text { text: "Reloading"; font-size: 15px; font-weight: 700; color: Theme.accent; }
+                        SettingRow {
+                            title: "Manual Reload";
+                            subtitle: "Click the right stick to start. Use the left trigger at your belt to grab ammunition.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Off", "On"];
+                                current-index <=> root.manual-reload;
+                            }
+                        }
+                        SettingRow {
+                            title: "Revolver Reload";
+                            subtitle: "With manual reload, load individual rounds or use a speedloader.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Round by Round", "All Together"];
+                                current-index <=> root.revolver-reload;
+                            }
+                        }
+                        SettingRow {
+                            title: "Shotgun Pump";
+                            subtitle: "With manual reload, work the fore-end with your left hand or click the right stick.";
+                            ComboBox {
+                                width: 220px;
+                                model: ["Automatic", "By Hand"];
+                                current-index <=> root.shotgun-pump;
+                            }
+                        }
+
+                        Text { text: "Weapon Calibration"; font-size: 15px; font-weight: 700; color: Theme.accent; }
+                        SettingRow {
+                            title: "Weapon model ID";
+                            subtitle: "Choose a saved profile. Use F10 with a weapon in hand to identify it or save a new profile. Close the game before saving here.";
+                            ComboBox {
+                                width: 220px;
+                                enabled: !root.calibration-dirty;
+                                model: root.weapon-models;
+                                current-value <=> root.weapon-id;
+                                selected(id) => { root.load-weapon(id); }
+                            }
+                        }
+                        if root.offsets.length == 12 : VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                Text { text: "Adjustment"; color: Theme.text-dim; }
+                                Text { width: 200px; text: "Weapon"; color: Theme.text; }
+                                Text { width: 200px; text: "Support hand"; color: Theme.text; }
+                            }
+                            for name[i] in ["Forward / Back (mm)", "Up / Down (mm)", "Left / Right (mm)", "Pitch (°)", "Yaw (°)", "Roll (°)"] : HorizontalLayout {
+                                Text { text: name; vertical-alignment: center; color: Theme.text; }
+                                for side in [0, 6] : SpinBox {
+                                    width: 200px;
+                                    minimum: -root.limits[i + side];
+                                    maximum: root.limits[i + side];
+                                    value: root.offsets[i + side];
+                                    edited(v) => {
+                                        root.offsets[i + side] = v;
+                                        root.calibration-reset = false;
+                                        root.calibration-dirty = true;
+                                        root.calibration-note = "Save or discard changes before switching weapons.";
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+                                ActionButton { width: 152px; label: "Reset This Weapon"; clicked => { root.reset-weapon(); } }
+                                ActionButton { width: 100px; label: "Reload"; clicked => { root.load-weapon(root.weapon-id); } }
+                                ActionButton { width: 150px; label: "Save Calibration"; enabled: root.calibration-dirty; clicked => { root.save-weapon(); } }
+                            }
+                        }
+                        Text { text: root.calibration-note; color: root.calibration-dirty ? Theme.amber : Theme.text-dim; wrap: word-wrap; }
+                    }
+                }
+            }
+
             if root.active-tab == 2 : Card {
                 ScrollView {
                     width: parent.width;

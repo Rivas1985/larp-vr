@@ -128,6 +128,28 @@ impl FrameGeneration {
     }
 }
 
+// F10 keys, initial values and maximum choice indices in Controls tab order.
+const HANDLING: [(&str, i32, i32); 11] = [
+    ("two_hand_grab", 0, 1),
+    ("virtual_stock", 0, 3),
+    ("weapon_sync", 1, 1),
+    ("weapon_fingers", 1, 1),
+    ("body_ik", 0, 2),
+    ("aim_dot", 1, 1),
+    ("barrel_shots", 0, 1),
+    ("weapon_recoil", 0, 3),
+    ("manual_reload", 0, 1),
+    ("revolver_reload", 1, 1),
+    ("shotgun_pump", 0, 1),
+];
+
+fn handling_values(vr: &HashMap<String, String>) -> [i32; HANDLING.len()] {
+    HANDLING.map(|(key, default, max)| {
+        vr.get(key).and_then(|s| s.parse::<u32>().ok())
+            .map(|n| n.min(max as u32) as i32).unwrap_or(default)
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct LauncherConfig {
     // Paths
@@ -144,6 +166,7 @@ pub struct LauncherConfig {
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3, 3=1/4 (OFA)
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
+    pub handling: [i32; HANDLING.len()],
     pub skeletal_ik: i32,       // 0=Off, 1=Built-in IK, 2=External Mod
     pub motion_controls: bool,  // Controller Aim
     pub foveated_dlss_pct: i32, // 0 = Off (saved as 100), 20..=95 = box size %
@@ -216,6 +239,7 @@ impl Default for LauncherConfig {
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
+            handling: HANDLING.map(|(_, default, _)| default),
             skeletal_ik: 1,
             motion_controls: true,
             foveated_dlss_pct: 0,
@@ -572,6 +596,16 @@ impl LauncherConfig {
     }
 
     // Both renderers write the same key, including while the launcher is open.
+    pub fn refresh_handling(&self, mut selected: [i32; HANDLING.len()]) -> [i32; HANDLING.len()] {
+        let live = handling_values(&parse_ini_map(&local_app_data_larp().join("vr_settings.ini")));
+        for (i, value) in selected.iter_mut().enumerate() {
+            if *value == self.handling[i] {
+                *value = live[i];
+            }
+        }
+        selected
+    }
+
     pub fn sync_hair_preference(&mut self, selected: bool) {
         self.hair_sync = if selected == self.hair_sync {
             let vr = parse_ini_map(&local_app_data_larp().join("vr_settings.ini"));
@@ -686,6 +720,7 @@ impl LauncherConfig {
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
             .round()
             .clamp(0.0, 100.0) as i32;
+        cfg.handling = handling_values(&vr);
         cfg.skeletal_ik = get_i32(&vr, "skeletal_ik", cfg.skeletal_ik).clamp(0, 2);
         cfg.motion_controls = get_i32(&vr, "motion_controls", 1) != 0;
         let raw_fov_pct = get_i32(&vr, "foveated_dlss_pct", 100);
@@ -927,6 +962,9 @@ impl LauncherConfig {
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
                 ("world_scale", format!("{:.2}", self.world_scale)),
         ];
+        for ((key, _, max), value) in HANDLING.into_iter().zip(self.handling) {
+            vr_updates.push((key, value.clamp(0, max).to_string()));
+        }
         if restore_alternate && matches!(dpad.as_str(), "3" | "4") { vr_updates.push(("dpad_mod", dpad.clone())); }
         if restore_alternate {
             vr_updates.extend([
@@ -1167,6 +1205,31 @@ mod tests {
             assert_eq!(pic["water_quality"], "low");
             assert_eq!(pic["motion_blur"], "default");
             assert_eq!(pic["unrelated"], "keep");
+        }
+    }
+
+    #[test]
+    fn handling_round_trips_and_merges_f10_changes() {
+        let Some((root, path)) = isolated_preferences("handling") else { return };
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        assert_eq!(cfg.handling, [0,0,1,1,0,1,0,0,0,1,0]);
+        for mode in [5, 8, ALTERNATE_AER_INDEX] {
+            cfg.stereo_mode = mode;
+            cfg.handling = HANDLING.map(|(_, _, max)| max);
+            cfg.save_for_mode(true).unwrap();
+            assert_eq!(LauncherConfig::load().handling, cfg.handling);
+            update_ini_preserving(&path, None, &[("virtual_stock", "2".into()), ("weapon_recoil", "1".into())]).unwrap();
+            let mut selected = cfg.handling;
+            selected[7] = 0;
+            cfg.handling = cfg.refresh_handling(selected);
+            assert_eq!(cfg.handling[1], 2);
+            assert_eq!(cfg.handling[7], 0);
+            cfg.save().unwrap();
+            let saved = parse_ini_map(&path);
+            assert_eq!(saved["virtual_stock"], "2");
+            assert_eq!(saved["weapon_recoil"], "0");
         }
     }
 

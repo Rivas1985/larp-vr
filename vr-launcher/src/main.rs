@@ -1,12 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod calibration;
 mod config;
 mod launch;
 mod updater;
 
 use std::sync::{Arc, Mutex};
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model, VecModel};
 
 use crate::config::{FrameGeneration, LauncherConfig, game_dir_valid, local_app_data_larp, normalize_game_dir};
 use crate::updater::{
@@ -15,6 +16,140 @@ use crate::updater::{
 };
 
 slint::include_modules!();
+
+fn show_handling(ui: &MainWindow, values: [i32; 11]) {
+    ui.set_two_hand_grab(values[0]);
+    ui.set_virtual_stock(values[1]);
+    ui.set_weapon_sync(values[2]);
+    ui.set_weapon_fingers(values[3]);
+    ui.set_body_ik(values[4]);
+    ui.set_aim_dot(values[5]);
+    ui.set_barrel_shots(values[6]);
+    ui.set_weapon_recoil(values[7]);
+    ui.set_manual_reload(values[8]);
+    ui.set_revolver_reload(values[9]);
+    ui.set_shotgun_pump(values[10]);
+}
+
+fn handling_selection(ui: &MainWindow) -> [i32; 11] {
+    [
+        ui.get_two_hand_grab(),
+        ui.get_virtual_stock(),
+        ui.get_weapon_sync(),
+        ui.get_weapon_fingers(),
+        ui.get_body_ik(),
+        ui.get_aim_dot(),
+        ui.get_barrel_shots(),
+        ui.get_weapon_recoil(),
+        ui.get_manual_reload(),
+        ui.get_revolver_reload(),
+        ui.get_shotgun_pump(),
+    ]
+}
+
+fn load_weapon(ui: &MainWindow, dir: &std::path::Path, model: &str) {
+    ui.set_weapon_id(model.into());
+    ui.set_calibration_dirty(false);
+    ui.set_calibration_reset(false);
+    match calibration::load(dir, model) {
+        Ok(values) => {
+            ui.set_offsets(VecModel::from_slice(&values));
+            ui.set_calibration_note("Positive values move forward, up and right, or rotate up, right and clockwise.".into());
+        }
+        Err(e) => {
+            ui.set_offsets(Default::default());
+            ui.set_calibration_note(format!("{e:#}").into());
+        }
+    }
+}
+
+fn persist_weapon(ui: &MainWindow, dir: &std::path::Path) -> bool {
+    if !ui.get_calibration_dirty() { return true; }
+    // The game caches its table until exit and could overwrite a launcher edit.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let result = std::process::Command::new("tasklist.exe")
+            .creation_flags(0x08000000)
+            .args(["/fi", "IMAGENAME eq larp.exe", "/fo", "csv", "/nh"])
+            .output();
+        if !result.is_ok_and(|out| out.status.success()
+            && !String::from_utf8_lossy(&out.stdout).to_ascii_lowercase().contains("larp.exe")) {
+            ui.set_status_error(true);
+            ui.set_status_text("Close the game to save calibration.".into());
+            ui.set_calibration_note("Close the game before saving. Use Reload to discard these edits.".into());
+            return false;
+        }
+    }
+    let id = ui.get_weapon_id();
+    let values = ui.get_offsets();
+    let offsets = (!ui.get_calibration_reset()).then(|| {
+        std::array::from_fn(|i| values.row_data(i).expect("twelve calibration offsets"))
+    });
+    match calibration::save(dir, &id, offsets) {
+        Ok(()) => {
+            load_weapon(ui, dir, &id);
+            ui.set_status_error(false);
+            ui.set_status_text("Weapon calibration saved.".into());
+            true
+        }
+        Err(e) => {
+            ui.set_status_error(true);
+            ui.set_status_text("Check calibration in Controls.".into());
+            ui.set_calibration_note(format!("{e:#}").into());
+            false
+        }
+    }
+}
+
+fn wire_controls(ui: &MainWindow, cfg: Arc<Mutex<LauncherConfig>>) {
+    ui.set_limits(VecModel::from_slice(&calibration::LIMITS));
+    let weak = ui.as_weak();
+    let dir = cfg.lock().unwrap().install_dir.clone();
+    let folder = dir.clone();
+    ui.on_load_weapon(move |id| {
+        if let Some(ui) = weak.upgrade() { load_weapon(&ui, &folder, &id); }
+    });
+    let weak = ui.as_weak();
+    let folder = dir.clone();
+    ui.on_save_weapon(move || {
+        if let Some(ui) = weak.upgrade() { persist_weapon(&ui, &folder); }
+    });
+    let weak = ui.as_weak();
+    ui.on_reset_weapon(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_offsets(VecModel::from_slice(&calibration::DEFAULT));
+        ui.set_calibration_reset(true);
+        ui.set_calibration_dirty(true);
+        ui.set_calibration_note("Save to remove this weapon’s custom calibration, or Reload to undo.".into());
+    });
+    let weak = ui.as_weak();
+    ui.on_open_controls(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut c = cfg.lock().unwrap();
+        let selected = handling_selection(&ui);
+        let merged = c.refresh_handling(selected);
+        for (i, current) in c.handling.iter_mut().enumerate() {
+            if selected[i] == *current { *current = merged[i]; }
+        }
+        show_handling(&ui, merged);
+        drop(c);
+        if ui.get_calibration_dirty() { return; }
+        match calibration::profiles(&dir) {
+            Ok(ids) if !ids.is_empty() => {
+                let prior = ui.get_weapon_id();
+                let id = ids.iter().find(|s| s.as_str() == prior.as_str()).unwrap_or(&ids[0]);
+                ui.set_weapon_models(VecModel::from_slice(&ids.iter().map(|s| s.as_str().into()).collect::<Vec<_>>()));
+                load_weapon(&ui, &dir, id);
+            }
+            result => {
+                ui.set_offsets(Default::default());
+                ui.set_weapon_models(Default::default());
+                ui.set_calibration_note(result.err().map_or_else(|| "No saved profiles.".into(), |e| format!("{e:#}").into()));
+            }
+        }
+    });
+}
 
 fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_install_dir(cfg.install_dir.to_string_lossy().into_owned().into());
@@ -43,6 +178,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_vfov(cfg.vfov);
     ui.set_sharpness_pct(cfg.sharpness_pct);
     ui.set_skeletal_ik(cfg.skeletal_ik);
+    show_handling(ui, cfg.handling);
     ui.set_motion_controls(cfg.motion_controls);
     ui.set_foveated_dlss_pct(cfg.foveated_dlss_pct);
     ui.set_foveal_scale_index(cfg.foveal_scale_index);
@@ -119,6 +255,8 @@ fn sync_vr_preferences(ui: &MainWindow, cfg: &mut LauncherConfig) {
     let alternate = config::AlternateAer::from_indices(
         ui.get_alternate_output_idx(), ui.get_alternate_resolution_idx(),
     );
+    cfg.handling = cfg.refresh_handling(handling_selection(ui));
+    show_handling(ui, cfg.handling);
     cfg.sync_hair_preference(ui.get_hair_sync());
     cfg.sync_rt_preference(ui.get_rt_per_eye());
     ui.set_hair_sync(cfg.hair_sync);
@@ -291,6 +429,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let c = cfg.lock().unwrap();
         sync_cfg_to_ui(&c, &ui);
     }
+
+    wire_controls(&ui, cfg.clone());
 
     // Automatic GitHub release check on startup
     {
@@ -534,6 +674,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_save_settings(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut c = cfg.lock().unwrap();
+            if !persist_weapon(&ui, &c.install_dir) { return; }
             read_ui_into_cfg(&ui, &mut c);
             ui.set_game_dir_ok(game_dir_valid(&c.game_dir));
             match c.save() {
@@ -556,6 +697,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let handler = move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut c = cfg.lock().unwrap();
+            if !persist_weapon(&ui, &c.install_dir) { return; }
             read_ui_into_cfg(&ui, &mut c);
             ui.set_game_dir_ok(game_dir_valid(&c.game_dir));
             match launch::launch_game(&c, vr_mode) {
@@ -597,4 +739,39 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an interactive desktop for the Slint window backend"]
+fn controls_tab_syncs_with_f10_and_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let ui = MainWindow::new().unwrap();
+    let mut c = LauncherConfig::load();
+    c.install_dir = dir.path().to_owned();
+    let original = c.handling;
+    let cfg = Arc::new(Mutex::new(c));
+    sync_cfg_to_ui(&cfg.lock().unwrap(), &ui);
+    wire_controls(&ui, cfg.clone());
+    ui.invoke_open_controls();
+    ui.set_active_tab(3);
+    assert_eq!(handling_selection(&ui), original);
+    assert_eq!(ui.get_weapon_models().row_count(), 9);
+    assert_eq!(ui.get_offsets().row_count(), 12);
+    assert_eq!(ui.get_offsets().row_data(0), Some(45));
+    ui.set_two_hand_grab(1);
+    ui.set_weapon_recoil(3);
+    ui.invoke_open_controls();
+    assert_eq!(ui.get_two_hand_grab(), 1);
+    assert_eq!(ui.get_weapon_recoil(), 3);
+    let id = ui.get_weapon_id();
+    ui.get_offsets().set_row_data(7, 47);
+    ui.set_calibration_dirty(true);
+    ui.invoke_save_weapon();
+    assert!(!ui.get_calibration_dirty(), "{}", ui.get_calibration_note());
+    assert_eq!(calibration::load(dir.path(), &id).unwrap()[7], 47);
+    ui.invoke_reset_weapon();
+    assert!(ui.get_calibration_dirty());
+    ui.invoke_save_weapon();
+    assert_eq!(calibration::load(dir.path(), &id).unwrap(), calibration::DEFAULT);
 }
