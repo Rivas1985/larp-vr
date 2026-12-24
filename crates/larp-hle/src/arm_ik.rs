@@ -800,6 +800,7 @@ fn plan_with_fists(
             rotation: goal.rotation,
             delta: turns[2],
             bones: [0; 64],
+            worn: [0; 64],
         };
         let fist_curl = fists[side].clamp(0.0, 1.0);
         // Hand local `up` axis in model space; right-hand rule curls fingers inward toward the
@@ -1004,6 +1005,7 @@ fn plan_with_fists(
                 seen[idx] = true;
                 if i < 4096 {
                     w.bones[i / 64] |= 1u64 << (i % 64);
+                    w.worn[i / 64] |= 1u64 << (i % 64);
                 }
                 changes.push((idx, bone));
             }
@@ -1559,6 +1561,7 @@ mod tests {
             delta: [0., 0., 0., 1.],
             rotation: [0., 0., 0., 1.],
             bones: [0; 64],
+            worn: [0; 64],
         };
         let mut prop = identity();
         prop[3] = [0.24, 0.4, 1.2, 0.];
@@ -1599,6 +1602,7 @@ mod tests {
             rotation: [0., 0., 0., 1.],
             delta: qfrom_columns([0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]),
             bones: [0; 64],
+            worn: [0; 64],
         };
         let mut body = identity();
         body[0] = [0., 1., 0., 0.];
@@ -1943,6 +1947,8 @@ struct Wrist {
     rotation: Q,
     delta: Q,
     bones: [u64; 64],
+    /// Of `bones`, those outside the hand that were only near it (a cuff, but also a holster).
+    worn: [u64; 64],
 }
 struct Motion {
     motion: Wrist,
@@ -2290,13 +2296,17 @@ impl Binding {
                 relative(xyz(posed[2])),
                 offset,
             ];
-            vr::log_msg(&format!(
+            static LATCHES: AtomicUsize = AtomicUsize::new(0);
+            let n = LATCHES.fetch_add(1, Relaxed);
+            if n < 40 || n % 50 == 0 {
+                vr::log_msg(&format!(
                 "vr: IK weapon latched offset_mm=[fwd={:.1}, up={:.1}, right={:.1}] anim_dist_mm={:.1}",
                 offset[0] * 1000.0,
                 offset[1] * 1000.0,
                 offset[2] * 1000.0,
                 anim_dist * 1000.0
             ));
+            }
             *slot = Some(Self {
                 key,
                 seen: time,
@@ -2342,6 +2352,10 @@ impl Wrist {
             delta: qnorm(qmul(turn, self.delta)),
             ..self.clone()
         })
+    }
+
+    fn only_near(&self, bone: usize) -> bool {
+        bone < 4096 && self.worn[bone / 64] & (1u64 << (bone % 64)) != 0
     }
 
     fn carries(&self, bone: usize) -> bool {
@@ -2489,6 +2503,10 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         // animation still has it from the wrist, and a long one carried on the left hand goes
         // to the right controller while that hand holds nothing else.
         let ours = own >= 0 && attached_to(record, player);
+        if ours && w.motion.only_near(bone) {
+            // A weapon in its holster or on the back, with the hand passing by.
+            continue;
+        }
         let (mut side, mut w, mut moved) = (side, w, false);
         if side == 0 && ours && known_long_weapon(entity) {
             let held = *RIGHT_HELD.lock().unwrap_or_else(|e| e.into_inner());
