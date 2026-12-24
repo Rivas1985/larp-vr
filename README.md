@@ -10,13 +10,14 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 
 
-## LarpCity VR 0.9.321 (beta, on larp-vr v0.9.32)
+## LarpCity VR 0.9.331 (beta, on larp-vr v0.9.33)
 
 - **F10 > VR > Weapon Calibration** (below D-Pad Modifier) adjusts how each weapon sits in your hands: forward/back, up/down, left/right, pitch, yaw and roll. The view stays in 3D with your hands tracked, so the weapon moves live while you choose. A/Enter keeps a value, B/Esc restores it, and B/Esc again returns to the VR menu.
 - **Left hand on heavy weapons:** the same six adjustments place the left hand while it steadies the weapon (hold the barrel with both hands to see them). They move the visible hand only; the aim still follows the line between your two controllers.
+- **A weapon always sits the same way.** It used to keep whatever rotation the draw animation had when it reached the hand, so a calibrated weapon could come out tilted. The grip is now learned once the weapon is held still, and Save stores it with the values.
 - **Every weapon model keeps its own values.** The first line of the submenu shows the code of the weapon in your hand.
 - **Save** writes `weapon_calibration.ini` beside `larp.exe`. It loads by itself at start and can be shared by copying it into another player's mod folder.
-- **Nonlinear mode** has its own renderer, built from the `larpcity-vr-0.9.321-nonlinear` branch. It uses the same `weapon_calibration.ini`.
+- **Nonlinear mode** has its own renderer, built from the `larpcity-vr-0.9.331-nonlinear` branch. It uses the same `weapon_calibration.ini`.
 - **RTX 50 (Blackwell):** automatic prebuilt ray-tracing compaction is off by default, as in VODKA v0.9.0 (#4149, #4322). `LARP_RT_COMPACT_PREBUILT=1` turns it back on.
 - **Distant building windows no longer stay white or flash at night** (#3340; #4360 by `BUZZARDGTA`, design by `Obuk0`). `LARP_WINDOW_FENCE=0` turns the fix off.
 

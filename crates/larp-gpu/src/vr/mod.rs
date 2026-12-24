@@ -27,7 +27,7 @@ mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
 mod weapon_calib;
-pub use weapon_calib::{note_weapon_in_hand, current_weapon, weapon_calib, set_weapon_calib, weapon_calib_unsaved, save_weapon_calib, FIELDS as WEAPON_CALIB_FIELDS, LIMITS as WEAPON_CALIB_LIMITS};
+pub use weapon_calib::{note_weapon_in_hand, current_weapon, weapon_calib, set_weapon_calib, reset_weapon_calib, weapon_grip, learn_weapon_grip, weapon_calib_unsaved, save_weapon_calib, FIELDS as WEAPON_CALIB_FIELDS, LIMITS as WEAPON_CALIB_LIMITS};
 mod center;
 
 pub fn level_recenter() -> bool {

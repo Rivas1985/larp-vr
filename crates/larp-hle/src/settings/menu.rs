@@ -983,7 +983,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::WeaponCalibration => open_weapon_menu(s),
         VrRow::WeaponReset => {
             let id = vr::current_weapon();
-            vr::set_weapon_calib(id, [0; vr::WEAPON_CALIB_FIELDS]);
+            vr::reset_weapon_calib(id);
             s.menu.note = Some(if id == 0 { NO_WEAPON } else { "Weapon reset. Use Save to keep it." }.to_owned());
         }
         VrRow::WeaponSave => {
