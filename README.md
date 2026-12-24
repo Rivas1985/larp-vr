@@ -36,7 +36,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 All options are in **F10 > VR**. To go back to the old behaviour, turn off *Manual Reload*, *Shots From Barrel* and *Weapon Recoil*, and set *Body Model* to *Old Arms*.
 
 ### Known limits
-- Hand placement is not calibrated for every weapon yet, so a thumb or finger may go through some of them. Use Weapon Calibration.
+- **Only a few weapons are calibrated so far** (9, among them the Duke 556, Kozlov KZ-59, Girardi ES9, Scorpio Akulus, Fortune & Son Gorse 425 and Shrewsbury Drifter). The others may sit a little off, with a finger through the weapon. **You can adjust any weapon yourself in the mod's menu:** hold it, open **F10 > VR > Weapon Calibration**, move it until it fits your hand and choose Save. **More weapons will come calibrated in a future update.**
 - The aim dot is exact at about 15 m and drifts a little at other distances.
 - The **nonlinear** renderer has the same changes but has been tested less.
 - Magazine and shell positions of some weapons were not checked in the headset.

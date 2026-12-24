@@ -24,14 +24,14 @@
 All options are in **F10 > VR**. To go back to the old behaviour, turn off *Manual Reload*, *Shots From Barrel* and *Weapon Recoil*, and set *Body Model* to *Old Arms*.
 
 ### Known limits
-- Hand placement is not calibrated for every weapon yet, so a thumb or finger may go through some of them. Use Weapon Calibration.
+- **Only a few weapons are calibrated so far** (9, among them the Duke 556, Kozlov KZ-59, Girardi ES9, Scorpio Akulus, Fortune & Son Gorse 425 and Shrewsbury Drifter). The others may sit a little off, with a finger through the weapon. **You can adjust any weapon yourself in the mod's menu:** hold it, open **F10 > VR > Weapon Calibration**, move it until it fits your hand and choose Save. **More weapons will come calibrated in a future update.**
 - The aim dot is exact at about 15 m and drifts a little at other distances.
 - The **nonlinear** renderer has the same changes but has been tested less.
 - Magazine and shell positions of some weapons were not checked in the headset.
 
 ### Install
 1. Close the game and the launcher.
-2. Extract the ZIP into a new folder, or over your installation. Keep your saves, `bindings.ini` and `weapon_calibration.ini`.
+2. Extract the ZIP into a new folder, or over your installation. Keep your saves and `bindings.ini`, and your own `weapon_calibration.ini` if you already made one.
 3. Open **LarpVRLauncher.exe**, choose your game folder and start VR.
 
 PureDark's AFW plugin is not included. Use **Install-PureDark-AFW.cmd** if you want it.
@@ -46,3 +46,5 @@ The source is GPL-3.0, on the branches `larpcity-vr-0.9.340` and `larpcity-vr-0.
 ---
 
 **Em português:** a LarpCity VR 0.9.340 parte da larp-vr v0.9.33 e traz pegada com as duas mãos, recarga manual (pistolas, rifles, revólveres e escopetas), tiros que saem do cano, recuo físico, poses de dedos para 53 armas, calibração por arma e um corpo que acompanha o headset. As opções ficam em **F10 > VR**.
+
+**Atenção:** por enquanto, poucas armas vêm calibradas (9). Nas outras, a arma pode ficar um pouco fora do lugar na mão. Você pode ajustar qualquer uma no próprio menu do mod: segure a arma, abra **F10 > VR > Weapon Calibration**, ajuste e escolha Save. Mais armas virão calibradas em uma próxima atualização.
