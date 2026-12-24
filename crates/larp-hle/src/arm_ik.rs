@@ -110,7 +110,21 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     let body = read::<Matrix>(player.checked_add(0x40)?)?;
     let mut targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
     let stance = basis(body).map(|axes| Stance { axes });
-    apply_two_hand(&mut targets, vr::attachment_axis().is_some(), stance);
+    let carried = (*HOLD.lock().unwrap_or_else(|e| e.into_inner())).filter(|c| c.still(player));
+    apply_two_hand(&mut targets, carried.map(|c| c.hold), stance);
+    // The aim follows the weapon in the hand also while the title does not draw it.
+    if let Some((c, right)) = carried.zip(targets[1]).filter(|(c, _)| c.drawn.elapsed() > Duration::from_millis(60)) {
+        let muzzle = qrot(right.rotation, qrot(c.hold.turn, [1.0, 0.0, 0.0]));
+        if let Some((axes, view)) = basis(body).zip(basis(cam)) {
+            let v = add(add(scale(axes[0], muzzle[0]), scale(axes[1], muzzle[1])), scale(axes[2], muzzle[2]));
+            vr::set_visual_attachment(Some(view.map(|a| dot(a, v))));
+            static KEPT: AtomicUsize = AtomicUsize::new(0);
+            let n = KEPT.fetch_add(1, Relaxed);
+            if n < 20 || n % 200 == 0 {
+                vr::log_msg(&format!("vr: aim kept on the weapon while it is not drawn ({n}) ms={}", c.drawn.elapsed().as_millis()));
+            }
+        }
+    }
     targets.iter().any(Option::is_some).then_some(Frame {
         player,
         instance,
@@ -148,6 +162,15 @@ pub fn camera(cam: Matrix) {
             frame.map(|f| f.targets.map(|t| t.is_some())),
             SKELETON.load(Relaxed) != 0,
             COUNT.load(Relaxed)
+        ));
+    }
+    static LOST: AtomicUsize = AtomicUsize::new(0);
+    static HAD: AtomicUsize = AtomicUsize::new(0);
+    if HAD.swap(usize::from(frame.is_some()), Relaxed) == 1 && frame.is_none() && LOST.fetch_add(1, Relaxed) < 60 {
+        vr::log_msg(&format!(
+            "vr: IK lost its frame arms={} first_person={} vehicle={} cinematic={} look_locked={} grips={}",
+            vr::larp_arms(), crate::firstperson::on(), vr::in_vehicle(),
+            crate::vehicle::is_cinematic_camera_active(), crate::mouselook::look_locked(), vr::grip_samples().is_some(),
         ));
     }
     publish(frame);
@@ -364,8 +387,30 @@ struct Hold {
     /// The support hand's calibration from F10.
     adjust: [i16; 6],
 }
-/// The weapon last drawn in the right hand.
-static HOLD: Mutex<Option<(Hold, Instant)>> = Mutex::new(None);
+/// The weapon last drawn in the right hand, and where the title says it is carried.
+#[derive(Clone, Copy)]
+struct Carried {
+    hold: Hold,
+    drawn: Instant,
+    entity: usize,
+    handle: u32,
+    record: usize,
+    bones: u32,
+}
+static HOLD: Mutex<Option<Carried>> = Mutex::new(None);
+
+impl Carried {
+    /// Whether the weapon is still in the hand. The title can go without drawing it, for one
+    /// when it is aimed far from the view; its attachment record then still tells.
+    fn still(&self, player: usize) -> bool {
+        let age = self.drawn.elapsed();
+        age < Duration::from_millis(300)
+            || age < Duration::from_secs(10)
+                && read::<u32>(self.entity + 0x9c) == Some(self.handle)
+                && attached_to(self.record, player)
+                && read::<u32>(self.record + 0x148) == Some(self.bones)
+    }
+}
 
 /// How the left hand takes the weapon.
 #[derive(Clone, Copy)]
@@ -377,6 +422,8 @@ struct Take {
 
 /// The left hand's palm in its wrist's frame. The palm faces +Z on that hand.
 const LEFT_PALM: V = [0.080, 0.0, 0.030];
+/// How far above the weapon's own point the left hand sits, measured in the headset.
+const SUPPORT_RAISE: f32 = 0.030;
 /// From this distance between grip and support on, the left hand steers the weapon.
 const STEER_FROM: f32 = 0.09;
 
@@ -482,7 +529,7 @@ fn apply_two_hand_with(
     };
     let c = h.adjust.map(f32::from);
     let pose = qnorm(qmul(pose, calib_turn(c[3], c[4], c[5])));
-    let moved = add(scale(f, c[0] * 0.001), add(scale(u, c[1] * 0.001), scale(right_of, c[2] * 0.001)));
+    let moved = add(scale(f, c[0] * 0.001), add(scale(u, SUPPORT_RAISE + c[1] * 0.001), scale(right_of, c[2] * 0.001)));
     let wrist = sub(add(point, moved), qrot(pose, LEFT_PALM));
     targets[0] = Some(Target {
         wrist: add(scale(left.wrist, 1.0 - state.blend), scale(wrist, state.blend)),
@@ -491,10 +538,7 @@ fn apply_two_hand_with(
     state.held
 }
 
-fn apply_two_hand(targets: &mut [Option<Target>; 2], armed: bool, stance: Option<Stance>) {
-    let hold = (*HOLD.lock().unwrap_or_else(|e| e.into_inner()))
-        .filter(|(_, at)| armed && at.elapsed() < Duration::from_millis(300))
-        .map(|(h, _)| h);
+fn apply_two_hand(targets: &mut [Option<Target>; 2], hold: Option<Hold>, stance: Option<Stance>) {
     let level = vr::virtual_stock();
     let stock = stance.filter(|_| level > 0).map(|s| (level, s, Instant::now()));
     let take = Take { trigger: vr::controller_state().left_trigger, automatic: vr::two_hand_grab() == 1 };
@@ -1503,7 +1547,7 @@ mod tests {
         let d = sub(near, s);
         assert!(length(sub(d, scale(f, dot(d, f)))) < 1e-3, "{d:?} {f:?}");
         // The visible palm is on the support point, facing up, its thumb side to the left.
-        close(world_of(t[0], LEFT_PALM), s);
+        close(world_of(t[0], LEFT_PALM), add(s, scale(qrot(t[1].rotation, qrot(turn, [0.0, 0.0, 1.0])), SUPPORT_RAISE)));
         assert!(qrot(t[0].rotation, [0.0, 0.0, 1.0])[2] > 0.5 && qrot(t[0].rotation, [0.0, 1.0, 0.0])[0] < 0.0);
         // Held while the hand moves off with the trigger down, released with it.
         run(&mut state, h, add(near, [0.25, 0.0, 0.10]), 1.0, 1);
@@ -1517,7 +1561,7 @@ mod tests {
         let h = hold(-0.01);
         let t = run(&mut TwoHandState::default(), h, add(world_of(right, h.grip), [-0.05, 0.02, -0.03]), 1.0, 8);
         assert!(dot(qrot(t[1].rotation, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]) > 0.9999);
-        assert!(length(sub(world_of(t[0], LEFT_PALM), world_of(right, h.grip))) < 0.03);
+        assert!(length(sub(world_of(t[0], LEFT_PALM), world_of(right, h.grip))) < 0.04);
     }
 
     #[test]
@@ -2022,6 +2066,7 @@ struct Wrist {
     /// Of `bones`, those outside the hand that were only near it (a cuff, but also a holster).
     worn: [u64; 64],
 }
+#[derive(Clone)]
 struct Motion {
     motion: Wrist,
     player: usize,
@@ -2514,6 +2559,24 @@ impl Wrist {
         })
     }
 
+    /// Stands in for a missing arm pose: the wrist where the controller has it.
+    fn on_controller(goal: Target, bone: usize) -> Self {
+        let mut bones = [0; 64];
+        if bone < 4096 {
+            bones[bone / 64] = 1 << (bone % 64);
+        }
+        Self {
+            chain: [[0.0; 3]; 3],
+            // Far from any prop, so nothing is measured or learned against it.
+            from: [0.0, 0.0, -100.0],
+            to: goal.wrist,
+            rotation: goal.rotation,
+            delta: [0.0, 0.0, 0.0, 1.0],
+            bones,
+            worn: [0; 64],
+        }
+    }
+
     fn only_near(&self, bone: usize) -> bool {
         bone < 4096 && self.worn[bone / 64] & (1u64 << (bone % 64)) != 0
     }
@@ -2649,7 +2712,24 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         skipped("no-bone", raw, direct);
         return;
     };
-    let wrists = WRISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wrists = WRISTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // LarpCity VR: with the arm's pose missing (the title skips it at times, for one when the
+    // weapon is aimed far from the view), the weapon in hand follows the controller itself.
+    let live = |w: &Motion| w.player == player && w.when.elapsed() < Duration::from_millis(300);
+    let in_hand = || (*HOLD.lock().unwrap_or_else(|e| e.into_inner())).is_some_and(|c| c.handle == handle && c.bones == pair);
+    if !wrists[1].as_ref().is_some_and(live) && own >= 0 && attached_to(record, player) && in_hand() {
+        wrists[1] = frame.targets[1].map(|t| Motion {
+            motion: Wrist::on_controller(t, bone),
+            player,
+            body: frame.body,
+            when: frame.when,
+        });
+        static STOOD_IN: AtomicUsize = AtomicUsize::new(0);
+        let n = STOOD_IN.fetch_add(1, Relaxed);
+        if n < 20 || n % 1000 == 0 {
+            vr::log_msg(&format!("vr: weapon follows the controller without the arm's pose ({n}) handle={handle:08x} bone={bone}"));
+        }
+    }
     for (side, wrist) in wrists.iter().enumerate() {
         let Some(w) = wrist else { continue };
         if w.player != player
@@ -2798,7 +2878,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                     let (grip, support) = weapon_points(entity, used, weapon_model(entity).1);
                     let place = |p: V| add(origin, qrot(turn, p));
                     let hold = Hold { turn, grip: place(grip), support: place(support), adjust: std::array::from_fn(|i| c[6 + i]) };
-                    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((hold, Instant::now()));
+                    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Carried { hold, drawn: Instant::now(), entity, handle, record, bones: pair });
                 }
                 if c[..6] != [0; 6] {
                     let off = [c[0] as f32 * 0.001, c[1] as f32 * 0.001, c[2] as f32 * 0.001];
@@ -2833,6 +2913,13 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             skipped("transform", raw, direct);
         }
         return;
+    }
+    // Seen elsewhere (holster, back) with the hand's pose known: it was put away.
+    if wrists[1].as_ref().is_some_and(live) {
+        let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.is_some_and(|c| c.handle == handle && c.bones != pair) {
+            *hold = None;
+        }
     }
     skipped("no-live-hand-bone", raw, direct);
 }
