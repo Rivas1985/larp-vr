@@ -2976,7 +2976,7 @@ mod host {
         if vr.left_stick_click {
             buttons |= LEFT_STICK;
         }
-        if vr.right_stick_click {
+        if vr.right_stick_click && !larp_gpu::vr::look_behind_off() {
             buttons |= RIGHT_STICK;
         }
         // Left Grip + Right Grip + A acts as Pause/Map (MENU) for Steam Link users

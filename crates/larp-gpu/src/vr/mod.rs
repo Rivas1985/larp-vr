@@ -1922,6 +1922,11 @@ pub fn view_decouple_state() -> Option<(f32, f32)> {
         VIEW_DECOUPLE_PITCH_URAD.load(Ordering::Relaxed) as f32 * 1e-6,
     ))
 }
+/// On foot in first person the right stick's click is not the title's "look behind", which only
+/// turns the view against the head there.
+pub fn look_behind_off() -> bool {
+    head_tracking_live() && !third_person_active() && !in_vehicle()
+}
 pub fn recenter() {
     RECENTER_REQ.store(true, Ordering::Release);
 }
