@@ -35,7 +35,7 @@ pub fn level_recenter() -> bool {
     *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
 }
 
-pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
+pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, aim_dot, set_aim_dot, barrel_shots, set_barrel_shots, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
 pub mod framegen;
@@ -296,6 +296,34 @@ pub fn attachment_axis() -> Option<[f32;3]> {
     (*VISUAL_ATTACHMENT.lock().unwrap_or_else(|e|e.into_inner()))
         .filter(|(at,_)|at.elapsed()<std::time::Duration::from_millis(160))
         .map(|(_,axis)|axis)
+}
+
+/// The muzzle from the view, along its right, forward and up, while shots start there.
+static MUZZLE_IN_VIEW: Mutex<Option<(std::time::Instant,[f32;3])>> = Mutex::new(None);
+pub fn set_muzzle_in_view(at:Option<[f32;3]>) {
+    *MUZZLE_IN_VIEW.lock().unwrap_or_else(|e|e.into_inner()) = at.map(|a|(std::time::Instant::now(),a));
+}
+fn muzzle_in_view() -> Option<[f32;3]> {
+    (*MUZZLE_IN_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(at,_)|at.elapsed()<std::time::Duration::from_millis(160))
+        .map(|(_,a)|a)
+}
+
+/// Where a shot from `muzzle` along the direction `(tx, ty)` is seen from the view, at a usual
+/// distance: the barrel is beside the eye, so its line and the eye's part up close.
+fn seen_from_view(tx:f32, ty:f32, muzzle:Option<[f32;3]>) -> (f32,f32) {
+    const FAR:f32 = 15.0;
+    match muzzle {
+        Some([r,f,u]) if f.abs()<2.0 && r.abs()<2.0 && u.abs()<2.0 => ((r+tx*FAR)/(f+FAR),(u+ty*FAR)/(f+FAR)),
+        _ => (tx,ty),
+    }
+}
+
+#[test]
+fn the_dot_is_where_the_barrel_points_at_a_distance() {
+    assert_eq!(seen_from_view(0.1,-0.2,None),(0.1,-0.2));
+    let (x,y) = seen_from_view(0.,0.,Some([0.3,0.,-0.15]));
+    assert!((x-0.02).abs()<1e-6 && (y+0.01).abs()<1e-6);
 }
 
 fn look_target(axis:Option<[f32;3]>, raw:[f32;3]) -> Option<[f32;2]> {
@@ -1276,6 +1304,8 @@ pub fn save_settings() {
          two_hand_grab = {}\n\
          manual_reload = {}\n\
          weapon_fingers = {}\n\
+         aim_dot = {}\n\
+         barrel_shots = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1340,6 +1370,8 @@ pub fn save_settings() {
         two_hand_grab(),
         manual_reload(),
         weapon_fingers(),
+        aim_dot(),
+        barrel_shots(),
         wrist_pitch_deg(),
         tracked_hands(),
         if alternate_selected() { VR_FPS_LOCK.load(Ordering::Relaxed) } else { fps_lock_mode() },
@@ -1449,6 +1481,8 @@ fn load_saved_settings() {
             "two_hand_grab" => if let Ok(n) = val.parse::<u32>() { set_two_hand_grab(n); loaded += 1; },
             "manual_reload" => if let Ok(n) = val.parse::<u32>() { set_manual_reload(n); loaded += 1; },
             "weapon_fingers" => if let Ok(n) = val.parse::<u32>() { set_weapon_fingers(n); loaded += 1; },
+            "aim_dot" => if let Ok(n) = val.parse::<u32>() { set_aim_dot(n); loaded += 1; },
+            "barrel_shots" => if let Ok(n) = val.parse::<u32>() { set_barrel_shots(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {
@@ -4865,6 +4899,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let attached = larp_arms() && !third_person_active() && cs.active
                 && attachment_axis().is_some();
             flags |= marker_flags(show,sampled,attached);
+            if aim_dot() == 0 {
+                // The title's own flat crosshair stays hidden too.
+                flags &= !F_RETICLE;
+            }
             // VR Map / Menu pointer: when the floating menu/map screen is active (`!head_on`),
             // intersect the right controller's aim ray with the floating screen plane (`z = -2 m`)
             // to drive `menumouse::vr_pointer` and draw a stereo cursor dot on the screen.
@@ -4903,6 +4941,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
                  AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
             } else { (0.,0.) };
+            let (reticle_tx,reticle_ty) = seen_from_view(reticle_tx,reticle_ty,muzzle_in_view());
             // The controller feedback loop uses the level camera. Rotate
             // only its display marker into the rendered eye basis.
             let (reticle_tx, reticle_ty) = if use_aer && flags & F_RETICLE != 0 {

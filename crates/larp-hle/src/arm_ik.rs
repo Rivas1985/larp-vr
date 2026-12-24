@@ -103,6 +103,10 @@ fn read<T: Copy + Default>(at: usize) -> Option<T> {
     };
     (ok != 0 && n == size_of::<T>()).then_some(result)
 }
+/// Straight ahead in the view (right, forward, up): how knives, bottles and grenades are aimed.
+/// Along the thing itself, as with a barrel, the title would throw it at the sky or the feet.
+const AHEAD: V = [0.0, 1.0, 0.0];
+
 fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     let hands = vr::grip_samples()?;
     let player = read::<usize>(base.checked_add(PLAYER_SLOT)?)?;
@@ -118,14 +122,16 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     let head = axes.map(|axes| axes.map(|a| dot(a, sub(world(cam[3]), world(body[3])))));
     let down = axes.map_or([0.0, 0.0, -1.0], |axes| axes.map(|a| -a[2]));
     let busy = gunplay::step(player, &mut targets, carried.as_ref(), head, down);
-    let supported = apply_two_hand(&mut targets, carried.filter(|_| !busy).map(|c| c.hold), stance);
+    let supported = apply_two_hand(&mut targets, carried.filter(|c| !busy && gunplay::is_gun(c.handle)).map(|c| c.hold), stance);
     gunplay::hold_pose(carried.as_ref(), supported, vr::controller_state().right_trigger);
+    gunplay::note_muzzle(player, carried.as_ref(), targets[1], body, cam);
     // The aim follows the weapon in the hand also while the title does not draw it.
     if let Some((c, right)) = carried.zip(targets[1]).filter(|(c, _)| c.drawn.elapsed() > Duration::from_millis(60)) {
         let muzzle = qrot(right.rotation, qrot(c.hold.turn, [1.0, 0.0, 0.0]));
         if let Some((axes, view)) = basis(body).zip(basis(cam)) {
             let v = add(add(scale(axes[0], muzzle[0]), scale(axes[1], muzzle[1])), scale(axes[2], muzzle[2]));
-            vr::set_visual_attachment(Some(view.map(|a| dot(a, v))));
+            let axis = if gunplay::is_gun(c.handle) { view.map(|a| dot(a, v)) } else { AHEAD };
+            vr::set_visual_attachment(Some(axis));
             static KEPT: AtomicUsize = AtomicUsize::new(0);
             let n = KEPT.fetch_add(1, Relaxed);
             if n < 20 || n % 200 == 0 {
@@ -2925,7 +2931,8 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             if side == 1 && own >= 0 && !part {
                 // Use the same view-space axis as the original model marker.
                 if let (Some(axes), Some(axis)) = (basis(frame.view), unit(xyz(new[0]))) {
-                    vr::set_visual_attachment(Some(axes.map(|a| dot(a, axis))));
+                    let gun = gunplay::is_gun(handle);
+                    vr::set_visual_attachment(Some(if gun { axes.map(|a| dot(a, axis)) } else { AHEAD }));
                 }
             }
             if PROP_COUNT.fetch_add(1, Relaxed) % 600 == 0 {

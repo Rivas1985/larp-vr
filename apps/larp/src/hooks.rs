@@ -3874,6 +3874,17 @@ extern "system" fn draw_weapon(data:usize,entity:usize,frame:u32,mask:u64)->u64 
     r
 }
 
+static WEAPON_FIRE:AtomicUsize=AtomicUsize::new(0);
+
+/// One shot of any weapon. Address and layout from dariulone/VI-vr-port (GPL-3.0-or-later).
+extern "system" fn fire_weapon(weapon:usize,shot:usize,a:usize,b:u32)->u64 {
+    larp_hle::arm_ik::gunplay::aim_shot(weapon,shot);
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,usize,usize,u32)->u64=
+        unsafe{std::mem::transmute(WEAPON_FIRE.load(Ordering::Acquire))};
+    original(weapon,shot,a,b)
+}
+
 pub fn arm_palettes(hash:&str,base:usize) {
     if !larp_gpu::vr::active(){return;}
     let Some(h)=larp_game::hooks::hooks(hash) else{return;};
@@ -3889,6 +3900,11 @@ pub fn arm_palettes(hash:&str,base:usize) {
     // A partial installation only passes calls through.
     larp_hle::arm_ik::enable_for_title(base);
     larp_gpu::vr::log_msg("vr: skeletal IK palette callbacks ready");
+    // push r14; push rsi; push rdi; push rbx; sub rsp, 28h.
+    match unsafe{larp_loader::detour(base+0x0E0_A130,&[0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28],&[],fire_weapon as *const () as usize,&WEAPON_FIRE)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: weapon fire callback ready"),
+        Err(e)=>larp_gpu::vr::log_msg(&format!("vr: weapon fire callback unavailable, the title aims: {e:?}")),
+    }
     // push r15; push r14; push r13.
     match unsafe{larp_loader::detour(base+0x35A_B540,&[0x41,0x57,0x41,0x56,0x41,0x55],&[],draw_weapon as *const () as usize,&WEAPON_DRAW)}{
         Ok(_)=>larp_gpu::vr::log_msg("vr: weapon draw callback ready"),

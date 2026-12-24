@@ -210,6 +210,8 @@ enum VrRow {
     TwoHandGrab,
     ManualReload,
     WeaponFingers,
+    BarrelShots,
+    AimDot,
     WeaponForward,
     WeaponUp,
     WeaponRight,
@@ -261,6 +263,8 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::TwoHandGrab,
     VrRow::ManualReload,
     VrRow::WeaponFingers,
+    VrRow::BarrelShots,
+    VrRow::AimDot,
     VrRow::VirtualStock,
     VrRow::Recenter,
     VrRow::AfwNear,
@@ -620,7 +624,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
         VrRow::WeaponCalibration => vec!["Open >".into()],
-        VrRow::ManualReload | VrRow::WeaponFingers => vec!["Off".into(), "On".into()],
+        VrRow::ManualReload | VrRow::WeaponFingers | VrRow::BarrelShots | VrRow::AimDot => vec!["Off".into(), "On".into()],
         VrRow::TwoHandGrab => vec!["Left Trigger".into(), "Automatic".into()],
         VrRow::VirtualStock => vec!["Off".into(), "Low".into(), "Medium".into(), "High".into()],
         VrRow::WeaponReset => vec!["Reset This Weapon".into()],
@@ -718,6 +722,8 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::TwoHandGrab => vr::two_hand_grab() as usize,
         VrRow::ManualReload => vr::manual_reload() as usize,
         VrRow::WeaponFingers => vr::weapon_fingers() as usize,
+        VrRow::BarrelShots => vr::barrel_shots() as usize,
+        VrRow::AimDot => vr::aim_dot() as usize,
         VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
         | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
@@ -1000,6 +1006,8 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::TwoHandGrab => vr::set_two_hand_grab(idx as u32),
         VrRow::ManualReload => vr::set_manual_reload(idx as u32),
         VrRow::WeaponFingers => vr::set_weapon_fingers(idx as u32),
+        VrRow::BarrelShots => vr::set_barrel_shots(idx as u32),
+        VrRow::AimDot => vr::set_aim_dot(idx as u32),
         VrRow::WeaponReset => {
             let id = vr::current_weapon();
             vr::reset_weapon_calib(id);
@@ -1077,6 +1085,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::VirtualStock => ("Virtual Stock", "Steadies the aim while you hold a weapon with both hands. Higher is steadier; fast turns stay direct."),
         VrRow::ManualReload => ("Manual Reload", "The right stick's click drops the magazine or opens the cylinder. Take a new load at your belt with the left trigger and push it in. With an empty chamber draw the slide, or click again; a revolver takes one round at a time, and a click closes its cylinder."),
         VrRow::WeaponFingers => ("Weapon Hand Poses", "Fingers close around each weapon, its foregrip, magazine and slide."),
+        VrRow::BarrelShots => ("Shots From Barrel", "Bullets leave the muzzle along the barrel, so you can aim with the weapon's own sights. Off: the title aims from its camera."),
+        VrRow::AimDot => ("Aim Dot", "The red dot where the weapon points. Turn it off to aim with the sights alone."),
         VrRow::TwoHandGrab => ("Two-Hand Grip", "Left Trigger: bring the left hand to the weapon and hold its trigger; the hand locks to the weapon until you let go. Automatic: being near is enough."),
         VrRow::WeaponForward => ("Forward / Back", "Moves the weapon along your forearm (+ = away from the wrist). It moves live while you choose."),
         VrRow::WeaponUp => ("Up / Down", "Moves the weapon up or down relative to your hand (+ = up)."),

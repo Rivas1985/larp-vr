@@ -23,6 +23,7 @@ pub struct Spec {
     /// Loose rounds in a cylinder that swings out.
     cylinder: bool,
     pistol: bool,
+    shotgun: bool,
     grip: Fingers,
     support: Fingers,
     magazine: Fingers,
@@ -46,6 +47,7 @@ fn parse_specs(text: &'static str) -> HashMap<u32, Spec> {
                     box_magazine: matches!(load, "Linear" | "Hinge"),
                     cylinder: load == "Cylinder" && kind == "Revolver",
                     pistol: kind == "Handgun",
+                    shotgun: kind == "Shotgun",
                     grip: fingers(grip)?,
                     support: fingers(support)?,
                     magazine: fingers(magazine)?,
@@ -590,6 +592,8 @@ struct Gun {
     hash: Option<u32>,
     mech: Option<Mech>,
     parts: Option<Parts>,
+    /// The muzzle on the weapon.
+    muzzle: Option<V>,
 }
 static GUN: Mutex<Option<Gun>> = Mutex::new(None);
 /// What the weapon's bones should show: magazine, slide, and until when the slide is written.
@@ -731,11 +735,113 @@ fn title_skeleton(entity: usize) -> Option<(String, usize, usize)> {
     found
 }
 
-/// Called from the attachment hook for the weapon in the right hand.
-pub(super) fn note(player: usize, entity: usize, handle: u32, model: u32) {
-    if vr::manual_reload() == 0 && vr::weapon_fingers() == 0 {
+/// The front end of the barrel, the farthest of the points that mark one.
+fn muzzle(points: &[Point]) -> Option<V> {
+    points
+        .iter()
+        .filter(|p| matches!(p.name.as_str(), "wap_muzzle" | "gun_muzzle" | "wpn_vfx_muzzle" | "wpn_vfx_barrel"))
+        .filter_map(|p| Some(add(part_origin(points, p.part, 0)?, p.at)))
+        .filter(|v| (0.0..1.5).contains(&v[0]) && v[1].abs() < 0.1 && v[2].abs() < 0.3)
+        .max_by(|a, b| a[0].total_cmp(&b[0]))
+}
+
+/// Whether the thing in hand is a firearm, as far as is known: only then is it aimed along
+/// itself.
+pub(super) fn is_gun(handle: u32) -> bool {
+    let gun = GUN.lock().unwrap_or_else(|e| e.into_inner());
+    gun.as_ref().filter(|g| g.handle == handle).and_then(|g| g.hash).is_none_or(|h| spec(h).is_some())
+}
+
+/// The muzzle in the world and the way the barrel points, for one player and weapon.
+#[derive(Clone, Copy)]
+struct Barrel {
+    player: usize,
+    entity: usize,
+    at: V,
+    ahead: V,
+    axes: [V; 3],
+    /// Fires several pellets: each keeps the title's own direction, for their spread.
+    pellets: bool,
+    when: Instant,
+}
+static BARREL: Mutex<Option<Barrel>> = Mutex::new(None);
+
+/// Keeps the barrel of the weapon in hand, once per camera.
+pub(super) fn note_muzzle(player: usize, carried: Option<&Carried>, right: Option<Target>, body: Matrix, cam: Matrix) {
+    let muzzle = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| {
+        carried.filter(|c| c.handle == g.handle)?;
+        Some((g.muzzle?, g.hash.and_then(spec).is_some_and(|s| s.shotgun)))
+    });
+    let barrel = muzzle.zip(carried).zip(right).zip(basis(body)).map(|((((m, pellets), c), right), axes)| {
+        let out = |v: V| add(add(scale(axes[0], v[0]), scale(axes[1], v[1])), scale(axes[2], v[2]));
+        let turn = qnorm(qmul(right.rotation, c.hold.turn));
+        let at = add(add(right.wrist, qrot(right.rotation, c.hold.origin)), qrot(turn, m));
+        let axis = |v: V| out(qrot(turn, v));
+        Barrel {
+            player,
+            entity: c.entity,
+            at: add(world(body[3]), out(at)),
+            ahead: axis([1.0, 0.0, 0.0]),
+            axes: [axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0])],
+            pellets,
+            when: Instant::now(),
+        }
+    });
+    let seen = barrel.filter(|_| vr::barrel_shots() != 0).zip(basis(cam)).map(|(b, view)| {
+        let from = sub(b.at, world(cam[3]));
+        view.map(|a| dot(a, from))
+    });
+    vr::set_muzzle_in_view(seen);
+    *BARREL.lock().unwrap_or_else(|e| e.into_inner()) = barrel;
+}
+
+/// Where a shot starts and ends when it leaves the barrel: as far as the title meant it to go.
+fn along_barrel(b: &Barrel, start: V, end: V) -> Option<(V, V)> {
+    let range = length(sub(end, start));
+    // Elsewhere, or in other coordinates: not a shot of this weapon.
+    let near = length(sub(b.at, start)) < 4.0 && range.is_finite() && b.at.iter().chain(&b.ahead).all(|v| v.is_finite());
+    let way = if b.pellets { unit(sub(end, start))? } else { b.ahead };
+    near.then(|| (b.at, add(b.at, scale(way, range.clamp(30.0, 500.0)))))
+}
+
+/// Called before the title fires `weapon`; `shot` describes the shot. Layout from
+/// dariulone/VI-vr-port (GPL-3.0-or-later).
+pub fn aim_shot(weapon: usize, shot: usize) {
+    if vr::barrel_shots() == 0 || !vr::larp_arms() || weapon < 65536 || !region(shot, 0x160, true) {
         return;
     }
+    let Some(b) = (*BARREL.lock().unwrap_or_else(|e| e.into_inner())).filter(|b| b.when.elapsed() < Duration::from_millis(150)) else {
+        return;
+    };
+    let object = read::<usize>(weapon + 0x340).unwrap_or(0);
+    if read::<usize>(shot + 0x50) != Some(b.player) || (object >= 65536 && object != b.entity) {
+        return;
+    }
+    let (Some(start), Some(end)) = (read::<[f32; 4]>(shot + 0x110), read::<[f32; 4]>(shot + 0x120)) else { return };
+    let aimed = along_barrel(&b, xyz(start), xyz(end));
+    static SHOTS: AtomicUsize = AtomicUsize::new(0);
+    let n = SHOTS.fetch_add(1, Relaxed);
+    if n < 40 || n % 100 == 0 {
+        let was = unit(sub(xyz(end), xyz(start))).map_or(0.0, |d| dot(d, b.ahead).clamp(-1.0, 1.0).acos().to_degrees());
+        vr::log_msg(&format!("vr: shot {n} from the barrel={} start={start:.2?} muzzle={:.2?} turned_deg={was:.2}", aimed.is_some(), b.at));
+    }
+    let Some((from, to)) = aimed else { return };
+    let row = |v: V| [v[0], v[1], v[2], 0.0f32];
+    let matrix = read::<usize>(shot + 0x68).filter(|&m| region(m, 64, true));
+    // SAFETY: fields of the live shot and its muzzle matrix, both checked writable.
+    unsafe {
+        ((shot + 0x110) as *mut [f32; 4]).write_unaligned(row(from));
+        for at in [0x120, 0x140, 0x150] {
+            ((shot + at) as *mut [f32; 4]).write_unaligned(row(to));
+        }
+        if let Some(m) = matrix {
+            (m as *mut [[f32; 4]; 4]).write_unaligned([row(b.axes[0]), row(b.axes[1]), row(b.axes[2]), row(from)]);
+        }
+    }
+}
+
+/// Called from the attachment hook for the weapon in the right hand.
+pub(super) fn note(player: usize, entity: usize, handle: u32, model: u32) {
     // Weapons put away, with their rest poses: a magazine left out must not become its rest.
     static PAST: Mutex<Vec<Gun>> = Mutex::new(Vec::new());
     let is = |g: &Gun| g.entity == entity && g.handle == handle && g.model == model;
@@ -751,12 +857,13 @@ pub(super) fn note(player: usize, entity: usize, handle: u32, model: u32) {
                 .filter(|s| s.box_magazine || s.cylinder)
                 .zip(skeleton.as_ref())
                 .and_then(|(s, (_, at, n))| mech(&read_points(*at, *n), s));
+            let muzzle = spec.and(skeleton.as_ref()).and_then(|(_, at, n)| muzzle(&read_points(*at, *n)));
             let parts = mech.zip(skeleton).and_then(|(m, (_, at, n))| find_parts(at, n, &m));
             vr::log_msg(&format!(
-                "vr: gunplay weapon model={model:08x} hash={hash:08x?} name={} ammo={:?} mech={mech:.3?} parts={}",
+                "vr: gunplay weapon model={model:08x} hash={hash:08x?} name={} ammo={:?} mech={mech:.3?} muzzle={muzzle:.3?} parts={}",
                 spec.map_or("unknown", |s| s.name), ammo(handle), parts.is_some(),
             ));
-            Gun { entity, handle, model, hash, mech, parts }
+            Gun { entity, handle, model, hash, mech, parts, muzzle }
         });
         if let Some(old) = GUN.lock().unwrap_or_else(|e| e.into_inner()).replace(gun) {
             past.push(old);
@@ -1045,10 +1152,10 @@ fn finger_rig(side: usize, names: &[String], parents: &[i16], rest: &[(Q, V)]) -
     Some(FingerRig { chains, below })
 }
 
-/// Fingers closed round a magazine, and about to pinch a round (the thumb and the index finger
-/// are then brought together for the player's own hand).
+/// Fingers closed round a magazine, and about to pinch a round (the thumb, the index and the
+/// middle finger are then brought to it for the player's own hand).
 const FIST: Fingers = [[30.0, 25.0, 14.0, 10.0], [2.0, 46.0, 62.0, 30.0], [0.0, 50.0, 66.0, 32.0], [-2.0, 54.0, 68.0, 34.0], [-4.0, 56.0, 68.0, 34.0]];
-const PINCH: Fingers = [[34.0, 18.0, 10.0, 8.0], [2.0, 44.0, 46.0, 24.0], [0.0, 58.0, 60.0, 34.0], [-2.0, 66.0, 64.0, 36.0], [-4.0, 70.0, 66.0, 36.0]];
+const PINCH: Fingers = [[34.0, 18.0, 10.0, 8.0], [2.0, 44.0, 46.0, 24.0], [-2.0, 50.0, 48.0, 26.0], [-2.0, 66.0, 64.0, 36.0], [-4.0, 70.0, 66.0, 36.0]];
 
 /// The player's left hand: its places and its pinch.
 static MEASURED: Mutex<Option<(Holds, Fingers)>> = Mutex::new(None);
@@ -1068,19 +1175,26 @@ fn measure(right_hand: bool, chains: &[Vec<(V, Q)>; 5]) -> Option<(Holds, Finger
         bend(right_hand, f == 0, axes, &mut c, angles, |_, _, _| {});
         c
     };
-    let pads = |p: &Fingers| pad(&bent(0, p[0])).zip(pad(&bent(1, p[1])));
-    // A round's thickness apart, with as little change of the pose as that takes.
+    let pads = |p: &Fingers| Some([pad(&bent(0, p[0]))?, pad(&bent(1, p[1]))?, pad(&bent(2, p[2]))?]);
+    // The round lies along the fingers, in the groove between the two, the thumb against it.
+    let middle = |[t, i, m]: [V; 3]| scale(add(t, scale(add(i, m), 0.5)), 0.5);
+    // The skin of each touches it: half a round's thickness and half a finger's away.
     let cost = |p: &Fingers| {
-        let gap = pads(p).map_or(1.0, |(a, b)| length(sub(a, b)));
-        let strain: f32 = (0..2).flat_map(|f| (0..4).map(move |k| (f, k))).map(|(f, k)| (p[f][k] - PINCH[f][k]).powi(2)).sum();
-        ((gap - 0.011) * 1000.0).powi(2) + strain * 0.004
+        let Some(at) = pads(p) else { return f32::INFINITY };
+        let c = middle(at);
+        let touch: f32 = at.iter().zip([0.0150, 0.0135, 0.0135]).map(|(v, far)| {
+            let d = sub(*v, c);
+            ((d[1].hypot(d[2]) - far) * 1000.0).powi(2) + (d[0] * 1000.0).powi(2) * 0.10
+        }).sum();
+        let strain: f32 = (0..3).flat_map(|f| (0..4).map(move |k| (f, k))).map(|(f, k)| (p[f][k] - PINCH[f][k]).powi(2)).sum();
+        touch + strain * 0.004
     };
     let mut pose = PINCH;
     let mut best = cost(&pose);
     for step in [8.0f32, 4.0, 2.0, 1.0] {
         for _ in 0..12 {
             let before = best;
-            for (f, k, d) in (0..2).flat_map(|f| (0..4).flat_map(move |k| [(f, k, step), (f, k, -step)])) {
+            for (f, k, d) in (0..3).flat_map(|f| (0..4).flat_map(move |k| [(f, k, step), (f, k, -step)])) {
                 let mut next = pose;
                 let (lo, hi) = if f == 0 { ([10.0, -30.0, 0.0, 0.0][k], [56.0, 42.0, 30.0, 22.0][k]) } else { ([-12.0, 10.0, 10.0, 5.0][k], [12.0, 80.0, 80.0, 50.0][k]) };
                 next[f][k] = (next[f][k] + d).clamp(lo, hi);
@@ -1094,7 +1208,7 @@ fn measure(right_hand: bool, chains: &[Vec<(V, Q)>; 5]) -> Option<(Holds, Finger
             }
         }
     }
-    let (a, b) = pads(&pose)?;
+    let pinch = middle(pads(&pose)?);
     // The middle of the bent middle and ring fingers, from the knuckle to the tip.
     let mut inside = Vec::new();
     for f in [2, 3] {
@@ -1104,7 +1218,7 @@ fn measure(right_hand: bool, chains: &[Vec<(V, Q)>; 5]) -> Option<(Holds, Finger
     }
     let n = inside.len() as f32;
     let fist = scale(inside.iter().fold([0.0; 3], |s, v| add(s, *v)), 1.0 / n);
-    let holds = Holds { pinch: scale(add(a, b), 0.5), fist };
+    let holds = Holds { pinch, fist };
     // A hand read wrongly is worse than an ordinary one.
     let sane = |v: V| (0.03..0.22).contains(&v[0]) && v[1].abs() < 0.09 && v[2].abs() < 0.10;
     (sane(holds.pinch) && sane(holds.fist)).then_some((holds, pose))
@@ -1428,6 +1542,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shot_leaves_the_barrel_as_far_as_the_title_meant() {
+        let b = Barrel { player: 1, entity: 2, at: [100.3, 50.2, 11.4], ahead: [0.0, 1.0, 0.0], axes: [[0.0; 3]; 3], pellets: false, when: Instant::now() };
+        let (from, to) = along_barrel(&b, [100.0, 50.0, 11.7], [100.0, 150.0, 11.7]).unwrap();
+        near(from, b.at, 1e-6);
+        near(to, [100.3, 150.2, 11.4], 1e-3);
+        assert!(along_barrel(&b, [0.0; 3], [0.0, 100.0, 0.0]).is_none());
+        // A pellet keeps its own way, so the spread stays.
+        let (_, to) = along_barrel(&Barrel { pellets: true, ..b }, [100.0, 50.0, 11.7], [110.0, 150.0, 11.7]).unwrap();
+        assert!((to[0] - b.at[0] - 10.0).abs() < 0.01);
+        // The farthest of the points that mark a barrel's end.
+        let p = |part, first, name: &str, at| Point { part, first, name: name.into(), at };
+        let points = [
+            p(0, true, "wpn_root", [0.0; 3]), p(0, false, "wap_barrel", [0.1, 0.0, 0.05]),
+            p(1, true, "aap_barrel", [0.0; 3]), p(1, false, "wap_muzzle", [0.3, 0.0, 0.0]), p(1, false, "wpn_vfx_barrel", [0.05, 0.0, 0.0]),
+        ];
+        near(muzzle(&points).unwrap(), [0.4, 0.0, 0.05], 1e-6);
+    }
+
+    #[test]
     fn a_hand_is_measured_by_its_own_bones() {
         // A left hand of ordinary size, flat: knuckles from the index to the little finger.
         let finger = |x: f32, y: f32, l: [f32; 3]| {
@@ -1455,10 +1588,16 @@ mod tests {
             bend(false, f == 0, axes, &mut c, pose[f], |_, _, _| {});
             pad(&c).unwrap()
         };
-        // Thumb and index hold a round, on the thumb's side and in front of the palm.
-        let gap = length(sub(tip(0), tip(1)));
-        assert!((0.008..0.016).contains(&gap), "{gap}");
-        assert!(h.pinch[1] > 0.02 && h.pinch[2] > 0.02);
+        // The round is clear of all three tips, close to each, with the thumb on the far side.
+        let off = [0, 1, 2].map(|f| sub(tip(f), h.pinch));
+        println!("{off:.4?}");
+        for d in off {
+            let gap = d[1].hypot(d[2]);
+            assert!((0.010..0.019).contains(&gap), "{gap}");
+        }
+        assert!(off[1][1] > off[2][1]);
+        assert!(off[0][1] * (off[1][1] + off[2][1]) + off[0][2] * (off[1][2] + off[2][2]) < 0.0);
+        assert!(h.pinch[2] > 0.02);
         // The fist holds things between the middle fingers and the palm.
         assert!((-0.03..0.01).contains(&h.fist[1]) && (0.02..0.05).contains(&h.fist[2]));
     }
