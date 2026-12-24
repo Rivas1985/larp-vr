@@ -156,6 +156,7 @@ struct Input {
     total: i32,
     max: i32,
     down: V,
+    holds: Holds,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,21 +192,33 @@ fn frame(x: V, y: V) -> Q {
     qfrom_columns(x, cross(z, x), z)
 }
 
-/// How a magazine lies in the left hand (+X fingers, +Y thumb, +Z out of the palm): its turn
-/// and the place of its seat point.
-fn in_hand(m: &Mech) -> (Q, V) {
-    let (up, left, base, along) = if m.drum.is_some() {
-        // A round held by the fingertips, its bullet ahead.
-        ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.110, 0.0, 0.025], 0.0)
-    } else if m.pistol {
-        // Standing on the palm.
-        ([0.263, 0.0, 0.965], [0.0, 1.0, 0.0], [0.060, 0.002, 0.018], m.travel + 0.005)
+/// Places in the left hand (+X fingers, +Y thumb, +Z out of the palm): where the thumb and the
+/// index finger meet, and the middle of what the closed fingers hold.
+#[derive(Clone, Copy, Debug)]
+struct Holds {
+    pinch: V,
+    fist: V,
+}
+/// Of an ordinary hand, until the player's own is measured.
+const USUAL_HOLDS: Holds = Holds { pinch: [0.125, 0.045, 0.045], fist: [0.085, -0.005, 0.030] };
+
+/// How a magazine or a round lies in the left hand: its turn and the place of its seat point.
+fn in_hand(m: &Mech, holds: &Holds) -> (Q, V) {
+    let (up, base, along) = if m.drum.is_some() {
+        // Pinched near its rim, the bullet ahead.
+        ([1.0, 0.0, 0.0], holds.pinch, -0.010)
     } else {
-        // Held round its lower end, so that most of it shows above the hand.
-        ([0.288, 0.958, 0.0], [0.0, 0.0, -1.0], [0.056, 0.0, 0.020], m.travel * 0.5 + 0.050)
+        // The fist round its lower end, the rest standing out above the thumb.
+        ([0.288, 0.958, 0.0], holds.fist, if m.pistol { 0.085 } else { m.travel * 0.5 + 0.050 })
     };
     let up = unit(up).unwrap_or(up);
-    (qmul(frame(up, left), conj(frame(m.up, [0.0, 1.0, 0.0]))), add(base, scale(up, along)))
+    (qmul(frame(up, [0.0, 0.0, -1.0]), conj(frame(m.up, [0.0, 1.0, 0.0]))), add(base, scale(up, along)))
+}
+
+/// How far the hand has slid down a pistol's magazine that is `t` in: its fist would otherwise
+/// go into the one round the grip.
+fn slid(m: &Mech, t: f32) -> f32 {
+    if m.pistol { 0.050 * t } else { 0.0 }
 }
 
 impl Reload {
@@ -217,7 +230,7 @@ impl Reload {
         let squeeze = i.trigger >= if self.was_trigger { 0.25 } else { 0.5 };
         let (pressed, button) = (squeeze && !self.was_trigger, i.button && !self.was_button);
         (self.was_trigger, self.was_button) = (squeeze, i.button);
-        let (turn, off) = in_hand(m);
+        let (turn, off) = in_hand(m, &i.holds);
         let carried = i.left.map(|(p, q)| (qnorm(qmul(q, turn)), add(p, qrot(q, off))));
 
         if button {
@@ -322,7 +335,8 @@ impl Reload {
             Mag::Rail(t) => {
                 let p = sub(m.seat, scale(m.up, (1.0 - t) * m.travel));
                 let hand = conj(turn);
-                out.left = Some((sub(p, qrot(hand, off)), hand));
+                let hand_at = sub(sub(p, qrot(hand, off)), scale(m.up, slid(m, t)));
+                out.left = Some((hand_at, hand));
                 Some((UNTURNED, p, 1.0))
             }
         };
@@ -340,7 +354,7 @@ impl Reload {
         let dt = self.when.map_or(0.0, |t| i.now.saturating_duration_since(t).as_secs_f32());
         self.when = Some(i.now);
         self.open = (self.open + if self.out { dt } else { -dt } / 0.15).clamp(0.0, 1.0);
-        let (turn, off) = in_hand(m);
+        let (turn, off) = in_hand(m, &i.holds);
         let swung = Drum::turn(self.open);
 
         let mut close = button && self.out;
@@ -930,6 +944,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
         total: ammo.total,
         max: ammo.max,
         down: inward(down),
+        holds: MEASURED.lock().unwrap_or_else(|e| e.into_inner()).map_or(USUAL_HOLDS, |(h, _)| h),
     };
     let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let i = states.iter().position(|(m, _)| *m == model).unwrap_or_else(|| {
@@ -962,11 +977,22 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
     if out.busy {
         let hash = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.hash);
         if let Some(s) = hash.and_then(spec) {
-            let pose = if state.on_slide.is_some() { s.rack } else { s.magazine };
+            let pinch = MEASURED.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, pose)| pose);
+            let pose = match (state.on_slide.is_some(), mech.drum.is_some()) {
+                (true, false) => s.rack,
+                (true, true) => s.support,
+                (false, true) => pinch.unwrap_or(PINCH),
+                (false, false) if mech.pistol => FIST,
+                (false, false) => s.magazine,
+            };
             HANDS.lock().unwrap_or_else(|e| e.into_inner())[0] = Some((pose, Instant::now()));
         }
     }
-    out.busy
+    // The squeeze that loaded does not also take the weapon with both hands.
+    static HELD_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = out.busy || (HELD_OVER.load(Acquire) && cs.left_trigger >= 0.25);
+    HELD_OVER.store(held, Release);
+    held
 }
 
 /// The poses of a hand on the weapon: the right one on its grip, the left one on its support.
@@ -1019,6 +1045,71 @@ fn finger_rig(side: usize, names: &[String], parents: &[i16], rest: &[(Q, V)]) -
     Some(FingerRig { chains, below })
 }
 
+/// Fingers closed round a magazine, and about to pinch a round (the thumb and the index finger
+/// are then brought together for the player's own hand).
+const FIST: Fingers = [[30.0, 25.0, 14.0, 10.0], [2.0, 46.0, 62.0, 30.0], [0.0, 50.0, 66.0, 32.0], [-2.0, 54.0, 68.0, 34.0], [-4.0, 56.0, 68.0, 34.0]];
+const PINCH: Fingers = [[34.0, 18.0, 10.0, 8.0], [2.0, 44.0, 46.0, 24.0], [0.0, 58.0, 60.0, 34.0], [-2.0, 66.0, 64.0, 36.0], [-4.0, 70.0, 66.0, 36.0]];
+
+/// The player's left hand: its places and its pinch.
+static MEASURED: Mutex<Option<(Holds, Fingers)>> = Mutex::new(None);
+
+/// A finger's tip pad: past its last bone, along it.
+fn pad(chain: &[(V, Q)]) -> Option<V> {
+    let [.., before, last] = chain else { return None };
+    let shaft = qrot(conj(before.1), unit(sub(last.0, before.0))?);
+    Some(add(last.0, scale(qrot(last.1, shaft), 0.016)))
+}
+
+/// Finds where a hand pinches and holds. `chains` are its fingers at rest in the wrist's frame.
+fn measure(right_hand: bool, chains: &[Vec<(V, Q)>; 5]) -> Option<(Holds, Fingers)> {
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let bent = |f: usize, angles: [f32; 4]| {
+        let mut c = chains[f].clone();
+        bend(right_hand, f == 0, axes, &mut c, angles, |_, _, _| {});
+        c
+    };
+    let pads = |p: &Fingers| pad(&bent(0, p[0])).zip(pad(&bent(1, p[1])));
+    // A round's thickness apart, with as little change of the pose as that takes.
+    let cost = |p: &Fingers| {
+        let gap = pads(p).map_or(1.0, |(a, b)| length(sub(a, b)));
+        let strain: f32 = (0..2).flat_map(|f| (0..4).map(move |k| (f, k))).map(|(f, k)| (p[f][k] - PINCH[f][k]).powi(2)).sum();
+        ((gap - 0.011) * 1000.0).powi(2) + strain * 0.004
+    };
+    let mut pose = PINCH;
+    let mut best = cost(&pose);
+    for step in [8.0f32, 4.0, 2.0, 1.0] {
+        for _ in 0..12 {
+            let before = best;
+            for (f, k, d) in (0..2).flat_map(|f| (0..4).flat_map(move |k| [(f, k, step), (f, k, -step)])) {
+                let mut next = pose;
+                let (lo, hi) = if f == 0 { ([10.0, -30.0, 0.0, 0.0][k], [56.0, 42.0, 30.0, 22.0][k]) } else { ([-12.0, 10.0, 10.0, 5.0][k], [12.0, 80.0, 80.0, 50.0][k]) };
+                next[f][k] = (next[f][k] + d).clamp(lo, hi);
+                let c = cost(&next);
+                if c < best {
+                    (pose, best) = (next, c);
+                }
+            }
+            if best >= before {
+                break;
+            }
+        }
+    }
+    let (a, b) = pads(&pose)?;
+    // The middle of the bent middle and ring fingers, from the knuckle to the tip.
+    let mut inside = Vec::new();
+    for f in [2, 3] {
+        let c = bent(f, FIST[f]);
+        inside.push(pad(&c)?);
+        inside.extend(c.iter().skip(usize::from(c.len() >= 4)).map(|j| j.0));
+    }
+    let n = inside.len() as f32;
+    let fist = scale(inside.iter().fold([0.0; 3], |s, v| add(s, *v)), 1.0 / n);
+    let holds = Holds { pinch: scale(add(a, b), 0.5), fist };
+    // A hand read wrongly is worse than an ordinary one.
+    let sane = |v: V| (0.03..0.22).contains(&v[0]) && v[1].abs() < 0.09 && v[2].abs() < 0.10;
+    (sane(holds.pinch) && sane(holds.fist)).then_some((holds, pose))
+}
+
 /// Reads the finger bones of the player's skeleton.
 pub(super) fn read_finger_rigs(data: usize, parents: &[i16]) -> [Option<FingerRig>; 2] {
     let read_all = || -> Option<(Vec<String>, Vec<(Q, V)>)> {
@@ -1038,6 +1129,15 @@ pub(super) fn read_finger_rigs(data: usize, parents: &[i16]) -> [Option<FingerRi
     let Some((names, rest)) = read_all() else { return [None, None] };
     let rigs = [0, 1].map(|side| finger_rig(side, &names, &parents[..names.len()], &rest));
     vr::log_msg(&format!("vr: finger rig bones={} left={} right={}", names.len(), rigs[0].is_some(), rigs[1].is_some()));
+    let hand = names.iter().position(|n| n == "skel_l_hand").map(|h| rest[h]);
+    let measured = hand.zip(rigs[0].as_ref()).and_then(|((at, q), rig)| {
+        let local = |b: usize| (qrot(conj(at), sub(rest[b].1, q)), qnorm(qmul(conj(at), rest[b].0)));
+        measure(false, &std::array::from_fn(|f| rig.chains[f].iter().map(|&b| local(b)).collect()))
+    });
+    vr::log_msg(&format!("vr: left hand measured {measured:.3?}"));
+    if measured.is_some() {
+        *MEASURED.lock().unwrap_or_else(|e| e.into_inner()) = measured;
+    }
     rigs
 }
 
@@ -1178,11 +1278,11 @@ mod tests {
         Mech { seat: [-0.01, 0.0, -0.02], up: unit([0.29, 0.0, 0.957]).unwrap(), travel: 0.10, slide: Some([0.0, 0.0, 0.03]), pistol: true, drum: None }
     }
     fn input(now: Instant) -> Input {
-        Input { now, left: Some(([0.3, 0.3, -0.5], UNTURNED)), at_belt: false, trigger: 0.0, button: false, clip: 5, total: 40, max: 17, down: [0.0, 0.0, -1.0] }
+        Input { now, left: Some(([0.3, 0.3, -0.5], UNTURNED)), at_belt: false, trigger: 0.0, button: false, clip: 5, total: 40, max: 17, down: [0.0, 0.0, -1.0], holds: USUAL_HOLDS }
     }
     /// The wrist that holds a magazine upright `below` its seat and `aside` of it.
     fn wrist_for(m: &Mech, below: f32, aside: f32) -> (V, Q) {
-        let (turn, off) = in_hand(m);
+        let (turn, off) = in_hand(m, &USUAL_HOLDS);
         let q = conj(turn);
         (sub(add(sub(m.seat, scale(m.up, below)), [0.0, aside, 0.0]), qrot(q, off)), q)
     }
@@ -1231,7 +1331,7 @@ mod tests {
             assert!(matches!(s.mag, Mag::Rail(t) if (t - 0.5).abs() < 0.02));
             near(o.mag.unwrap().1, sub(m.seat, scale(m.up, m.travel * 0.5)), 0.002);
             // The hand stays on the magazine.
-            near(o.left.unwrap().0, wrist_for(&m, m.travel * 0.5, 0.0).0, 0.002);
+            near(o.left.unwrap().0, sub(wrist_for(&m, m.travel * 0.5, 0.0).0, scale(m.up, slid(&m, 0.5))), 0.002);
             // Home: with an empty chamber it still has to be racked.
             let o = s.step(&m, &held(1080, wrist_for(&m, 0.0, 0.0)));
             assert!(o.events == [Event::Seat] && s.rack && o.slide == 1.0);
@@ -1300,7 +1400,7 @@ mod tests {
             next(&mut s, &|i| i);
         }
         assert!(s.open == 1.0 && s.mag == Mag::Out && !s.emptied);
-        let (turn, off) = in_hand(&m);
+        let (turn, off) = in_hand(&m, &USUAL_HOLDS);
         let q = qmul(Drum::turn(1.0), conj(turn));
         let hold = |n: usize, back: f32| Some((sub(sub(drum.swung(chambers[n], 1.0), [back, 0.0, 0.0]), qrot(q, off)), q));
         for n in 0..2 {
@@ -1325,6 +1425,42 @@ mod tests {
         }
         let o = next(&mut s, &|i| Input { clip: 2, ..i });
         assert!(o.slide == 0.0 && o.loaded == 2 && !o.busy);
+    }
+
+    #[test]
+    fn a_hand_is_measured_by_its_own_bones() {
+        // A left hand of ordinary size, flat: knuckles from the index to the little finger.
+        let finger = |x: f32, y: f32, l: [f32; 3]| {
+            let mut at = [x, y, 0.0];
+            let mut c = vec![([0.03, y * 0.6, 0.0], UNTURNED), (at, UNTURNED)];
+            for d in &l[..2] {
+                at[0] += d;
+                c.push((at, UNTURNED));
+            }
+            c
+        };
+        let thumb = vec![([0.025, 0.030, 0.012], UNTURNED), ([0.060, 0.052, 0.020], UNTURNED), ([0.090, 0.062, 0.024], UNTURNED)];
+        let chains = [
+            thumb,
+            finger(0.092, 0.026, [0.042, 0.025, 0.02]),
+            finger(0.094, 0.004, [0.046, 0.028, 0.02]),
+            finger(0.088, -0.016, [0.042, 0.026, 0.02]),
+            finger(0.078, -0.034, [0.033, 0.020, 0.02]),
+        ];
+        let (h, pose) = measure(false, &chains).unwrap();
+        println!("{h:.3?} {:.0?}", &pose[..2]);
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let tip = |f: usize| {
+            let mut c = chains[f].clone();
+            bend(false, f == 0, axes, &mut c, pose[f], |_, _, _| {});
+            pad(&c).unwrap()
+        };
+        // Thumb and index hold a round, on the thumb's side and in front of the palm.
+        let gap = length(sub(tip(0), tip(1)));
+        assert!((0.008..0.016).contains(&gap), "{gap}");
+        assert!(h.pinch[1] > 0.02 && h.pinch[2] > 0.02);
+        // The fist holds things between the middle fingers and the palm.
+        assert!((-0.03..0.01).contains(&h.fist[1]) && (0.02..0.05).contains(&h.fist[2]));
     }
 
     #[test]
