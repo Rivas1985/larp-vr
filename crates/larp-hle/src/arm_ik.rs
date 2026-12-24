@@ -1250,6 +1250,22 @@ mod tests {
         ]
     }
     #[test]
+    fn right_hand_takes_a_long_weapon_only_when_free() {
+        let now = Instant::now();
+        let ago = |ms| now - Duration::from_millis(ms);
+        assert!(right_hand_free(None, 7, now));
+        assert!(right_hand_free(Some((7, now)), 7, now));
+        assert!(!right_hand_free(Some((9, ago(100))), 7, now));
+        assert!(right_hand_free(Some((9, ago(400))), 7, now));
+        let mut record = [0usize; 64];
+        record[2] = 0x7_0000;
+        let at = record.as_ptr() as usize;
+        assert!(attached_to(at, 0x7_0000));
+        assert!(!attached_to(at, 0x8_0000));
+        assert!(!attached_to(at, 0));
+    }
+
+    #[test]
     fn camera_and_player_sectors_and_rotation() {
         let mut cam = identity();
         cam[3] = [-15.9, 2., 1.6, f32::from_bits(1)];
@@ -2359,6 +2375,49 @@ impl Wrist {
     }
 }
 
+/// The grip for a weapon whose own is not known yet, while its draw animation runs. The
+/// weapons measured so far all settle within about 12 degrees of it.
+const USUAL_GRIP: Q = [-0.5731, 0.1630, 0.0866, 0.7984];
+/// Within this of the animated wrist the title's animation has the prop in the hand.
+const IN_HAND: f32 = 0.18;
+/// Bounding radius from which a weapon is a long one (pistols 0.13 m, rifles 0.44 m and up).
+const LONG_WEAPON: f32 = 0.20;
+
+/// Whether the record attaches a prop to our own player. The parent's address at `+ 0x10` is
+/// from dariulone/VI-vr-port (GPL-3.0-or-later), crates/vi-vr-proxy/src/vrik_hooks.rs.
+fn attached_to(record: usize, player: usize) -> bool {
+    player >= 65536 && read::<usize>(record + 0x10) == Some(player)
+}
+
+/// The weapon last drawn from the right hand's own bones, and when.
+static RIGHT_HELD: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// Whether the right hand is free for `handle`: nothing else was in it just now.
+fn right_hand_free(held: Option<(u32, Instant)>, handle: u32, now: Instant) -> bool {
+    held.is_none_or(|(h, at)| h == handle || now.saturating_duration_since(at) > Duration::from_millis(300))
+}
+
+/// A long weapon already known in the right hand. Draw and carry animations pass these
+/// through the left one.
+fn known_long_weapon(entity: usize) -> bool {
+    let (model, size, stable) = weapon_model(entity);
+    stable && size >= LONG_WEAPON && (vr::weapon_grip(model).is_some() || vr::weapon_calib(model).iter().any(|&v| v != 0))
+}
+
+/// Logs how a weapon reaches the hand, on each change (first 200).
+fn log_weapon_route(handle: u32, bone: usize, source: &'static str, dist: Option<f32>) {
+    static LAST: Mutex<Option<(u32, usize, &'static str)>> = Mutex::new(None);
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some((handle, bone, source)) {
+        *last = Some((handle, bone, source));
+        if COUNT.fetch_add(1, Relaxed) < 200 {
+            let mm = dist.map(|d| (d * 1000.0).round());
+            vr::log_msg(&format!("vr: weapon to right hand handle={handle:08x} bone={bone} source={source} anim_dist_mm={mm:?}"));
+        }
+    }
+}
+
 /// # Safety
 /// Called on the title's attachment thread with its verified record lookup,
 /// a live entity, and a successfully populated world transform.
@@ -2426,6 +2485,22 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         {
             continue;
         }
+        // LarpCity VR: a weapon on our own player goes to the hand however far the draw
+        // animation still has it from the wrist, and a long one carried on the left hand goes
+        // to the right controller while that hand holds nothing else.
+        let ours = own >= 0 && attached_to(record, player);
+        let (mut side, mut w, mut moved) = (side, w, false);
+        if side == 0 && ours && known_long_weapon(entity) {
+            let held = *RIGHT_HELD.lock().unwrap_or_else(|e| e.into_inner());
+            let right = wrists[1].as_ref().filter(|r| {
+                r.player == player && frame.targets[1].is_some() && r.when.elapsed() < Duration::from_millis(300)
+            });
+            if let Some(right) = right.filter(|_| right_hand_free(held, handle, Instant::now())) {
+                (side, w, moved) = (1, right, true);
+            }
+        }
+        let anim_dist = if moved { None } else { w.distance_from_animation(rows) };
+        let near = anim_dist.is_some_and(|d| d < IN_HAND);
         // First-person arms can use a separate parent handle. Require the
         // exact hand subtree AND a model socket close to the animated
         // wrist, or a verified one-hop attachment back to our actor.
@@ -2434,7 +2509,11 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let slot = &mut bindings[side];
         let bound = slot.as_ref().is_some_and(|b| b.fresh(key, w.when));
         let mut source = "player";
-        if !direct {
+        if moved {
+            source = "left-hand";
+        } else if ours {
+            source = "own";
+        } else if !direct {
             if parent == u32::MAX || parent == handle || owner == u32::MAX {
                 skipped("invalid-parent", raw, false);
                 return;
@@ -2444,7 +2523,7 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 source = "child";
             } else if own >= 0 && bound {
                 source = "bound";
-            } else if own >= 0 && w.distance_from_animation(rows).is_some_and(|d| d < 0.18) {
+            } else if own >= 0 && near {
                 let mut slots = SOCKETS.lock().unwrap_or_else(|e| e.into_inner());
                 if !confirmed(&mut slots[side], (player, parent, handle, bone), w.when) {
                     skipped("confirming-socket", raw, false);
@@ -2470,11 +2549,21 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
             let (model, size, stable) = weapon_model(entity);
             let used = vr::note_weapon_in_hand(model, size, stable);
             log_weapon_model(entity, handle, model, used, stable, bone, own, source);
+            if model == used {
+                log_weapon_route(handle, bone, source, anim_dist);
+                if !moved {
+                    *RIGHT_HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((handle, Instant::now()));
+                }
+            }
             (model, used)
         });
         let part = weapon.is_some_and(|(model, used)| model != used);
-        let new = if own >= 0 && !part {
-            Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows)
+        let new = if moved {
+            // Placed whole below, by the palm and the grip.
+            Some(rows)
+        } else if own >= 0 && !part {
+            let placed = Binding::place_with_anim_body(slot, key, w.when, wrist, w.body, body, rows);
+            placed.or((side == 1 && ours).then_some(rows))
         } else {
             wrist.transform(body, rows)
         };
@@ -2499,9 +2588,12 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 // The weapon keeps one rotation in the hand, whatever animation was running
                 // when it was taken: the grip it was calibrated on, or the one learned.
                 let used = weapon.map_or(0, |(_, used)| used);
-                let live = wrist.transform(body, rows).and_then(|m| grip_of(&m, axes, wrist.rotation));
+                // Mid-draw the animation's rotation says nothing about the grip.
+                let mid_draw = moved || (ours && !near);
+                let live = (!mid_draw).then(|| wrist.transform(body, rows)).flatten();
+                let live = live.and_then(|m| grip_of(&m, axes, wrist.rotation)).or(mid_draw.then_some(USUAL_GRIP));
                 if let Some(live) = live.filter(|_| !part && used != 0) {
-                    let settled = Settle::step(&mut SETTLE.lock().unwrap_or_else(|e| e.into_inner()), used, live, w.when);
+                    let settled = !mid_draw && Settle::step(&mut SETTLE.lock().unwrap_or_else(|e| e.into_inner()), used, live, w.when);
                     if settled {
                         log_weapon_points(entity, used);
                         let was = vr::weapon_grip(used);
