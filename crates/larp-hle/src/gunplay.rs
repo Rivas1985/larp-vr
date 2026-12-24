@@ -94,6 +94,15 @@ impl Drum {
     fn swung(&self, at: V, open: f32) -> V {
         add(self.hinge, qrot(Self::turn(open), sub(at, self.hinge)))
     }
+    /// Between its chambers.
+    fn middle(&self) -> V {
+        let all = &self.chambers[..self.count.clamp(1, 8)];
+        scale(all.iter().fold([0.0; 3], |s, v| add(s, *v)), 1.0 / all.len() as f32)
+    }
+    /// Where the hand's `carry` rounds go: the next empty chamber, or all of them at once.
+    fn goal(&self, loaded: i32, carry: i32) -> V {
+        if carry > 1 { self.middle() } else { self.chambers[(loaded.max(0) as usize).min(7)] }
+    }
 }
 impl Mech {
     fn slide_travel(&self) -> f32 {
@@ -137,12 +146,14 @@ struct Reload {
     out: bool,
     open: f32,
     loaded: i32,
+    /// Rounds the hand took from the belt together.
+    carry: i32,
     emptied: bool,
     when: Option<Instant>,
 }
 impl Default for Reload {
     fn default() -> Self {
-        Self { mag: Mag::Seated, rack: false, on_slide: None, touched: false, was_trigger: false, was_button: false, out: false, open: 0.0, loaded: 0, emptied: false, when: None }
+        Self { mag: Mag::Seated, rack: false, on_slide: None, touched: false, was_trigger: false, was_button: false, out: false, open: 0.0, loaded: 0, carry: 1, emptied: false, when: None }
     }
 }
 
@@ -159,6 +170,8 @@ struct Input {
     max: i32,
     down: V,
     holds: Holds,
+    /// A revolver's rounds all together, as with a speedloader.
+    whole: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,6 +195,7 @@ struct Output {
     busy: bool,
     /// Of a revolver: rounds in the cylinder, and whether `mag` moves all of them.
     loaded: i32,
+    carry: i32,
     emptied: bool,
 }
 
@@ -356,7 +370,7 @@ impl Reload {
         let dt = self.when.map_or(0.0, |t| i.now.saturating_duration_since(t).as_secs_f32());
         self.when = Some(i.now);
         self.open = (self.open + if self.out { dt } else { -dt } / 0.15).clamp(0.0, 1.0);
-        let (turn, off) = in_hand(m, &i.holds);
+        let (turn, mut off) = in_hand(m, &i.holds);
         let swung = Drum::turn(self.open);
 
         let mut close = button && self.out;
@@ -387,11 +401,16 @@ impl Reload {
         let room = drum.count.min(i.max.max(0) as usize) as i32;
         if pressed && self.out && i.at_belt && i.left.is_some() && self.loaded < room && i.total > self.loaded {
             self.mag = Mag::Hand;
+            self.carry = if i.whole { room.min(i.total) - self.loaded } else { 1 };
             self.emptied = false;
             out.events.push(Event::Take);
         }
-        // The next empty chamber.
-        let chamber = drum.swung(drum.chambers[(self.loaded.max(0) as usize).min(7)], self.open);
+        let together = self.carry > 1;
+        if together {
+            // Held at their rims, all ahead of the fingertips.
+            off = add(off, scale(qrot(turn, m.up), 0.016));
+        }
+        let chamber = drum.swung(drum.goal(self.loaded, self.carry), self.open);
         let along_rail = |t: f32| sub(chamber, scale(m.up, (1.0 - t) * m.travel));
         let carried = i.left.map(|(p, q)| (qnorm(qmul(q, turn)), add(p, qrot(q, off))));
         if let (Mag::Hand | Mag::Rail(_), Some((q, p))) = (self.mag, carried) {
@@ -402,7 +421,7 @@ impl Reload {
             let fits = if railed {
                 aside < 0.08 && along > -m.travel - 0.05
             } else {
-                aside < 0.035 && (-m.travel - 0.03..0.02).contains(&along) && dot(qrot(q, m.up), m.up) > 0.70
+                aside < if together { 0.045 } else { 0.035 } && (-m.travel - 0.03..0.02).contains(&along) && dot(qrot(q, m.up), m.up) > 0.70
             };
             if !squeeze || close {
                 self.mag = match self.mag {
@@ -416,7 +435,7 @@ impl Reload {
                 let t = (1.0 + along / m.travel).clamp(0.0, 1.0);
                 self.mag = Mag::Rail(t);
                 if t >= 0.92 {
-                    self.loaded += 1;
+                    self.loaded += self.carry;
                     self.mag = Mag::Out;
                     out.events.push(Event::Seat);
                 }
@@ -446,6 +465,7 @@ impl Reload {
         };
         out.slide = self.open;
         out.loaded = if self.touched { self.loaded } else { -1 };
+        out.carry = self.carry;
         out.emptied = self.emptied;
         out.busy = matches!(self.mag, Mag::Hand | Mag::Rail(_)) || self.on_slide.is_some();
         out
@@ -606,6 +626,7 @@ struct Shown {
     until: Instant,
     /// Of a revolver, as in [`Output`]; below 0 its rounds are the title's.
     loaded: i32,
+    carry: i32,
     emptied: bool,
 }
 
@@ -899,7 +920,7 @@ pub(super) fn show(skeleton: usize, route: usize) {
     if skeleton == 0 || skeleton != SHOWN_ON.load(Acquire) {
         return;
     }
-    let Some(Shown { skeleton: at, mag, slide, until, loaded, emptied }) = *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let Some(Shown { skeleton: at, mag, slide, until, loaded, carry, emptied }) = *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) else { return };
     if at != skeleton {
         return;
     }
@@ -927,10 +948,9 @@ pub(super) fn show(skeleton: usize, route: usize) {
     if let Some(drum) = m.drum.filter(|_| loaded >= 0) {
         let swung = Drum::turn(slide);
         for (n, round) in parts.rounds.iter().enumerate() {
-            let own = drum.chambers[n.min(7)];
             let (turn, from, place, size) = match mag {
                 Some((q, p, k)) if emptied => (q, m.seat, p, k),
-                Some((q, p, k)) if n as i32 == loaded => (q, own, p, k),
+                Some((q, p, k)) if (loaded..loaded + carry).contains(&(n as i32)) => (q, drum.goal(loaded, carry), p, k),
                 _ => (swung, drum.hinge, drum.hinge, if (n as i32) < loaded { 1.0 } else { 0.0 }),
             };
             round.iter().for_each(|b| put(b, turn, from, place, size));
@@ -1052,6 +1072,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
         max: ammo.max,
         down: inward(down),
         holds: MEASURED.lock().unwrap_or_else(|e| e.into_inner()).map_or(USUAL_HOLDS, |(h, _)| h),
+        whole: vr::revolver_reload() != 0,
     };
     let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let i = states.iter().position(|(m, _)| *m == model).unwrap_or_else(|| {
@@ -1075,7 +1096,7 @@ pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Op
         Some(s) if s.skeleton == skeleton && s.slide <= out.slide => s.until,
         _ => Instant::now() + Duration::from_millis(250),
     };
-    *shown = Some(Shown { skeleton, mag: out.mag, slide: out.slide, until, loaded: if mech.drum.is_some() { out.loaded } else { -1 }, emptied: out.emptied });
+    *shown = Some(Shown { skeleton, mag: out.mag, slide: out.slide, until, loaded: if mech.drum.is_some() { out.loaded } else { -1 }, carry: out.carry, emptied: out.emptied });
     SHOWN_ON.store(skeleton, Release);
     drop(shown);
     if let Some((p, q)) = out.left {
@@ -1394,7 +1415,7 @@ mod tests {
         Mech { seat: [-0.01, 0.0, -0.02], up: unit([0.29, 0.0, 0.957]).unwrap(), travel: 0.10, slide: Some([0.0, 0.0, 0.03]), pistol: true, drum: None }
     }
     fn input(now: Instant) -> Input {
-        Input { now, left: Some(([0.3, 0.3, -0.5], UNTURNED)), at_belt: false, trigger: 0.0, button: false, clip: 5, total: 40, max: 17, down: [0.0, 0.0, -1.0], holds: USUAL_HOLDS }
+        Input { now, left: Some(([0.3, 0.3, -0.5], UNTURNED)), at_belt: false, trigger: 0.0, button: false, clip: 5, total: 40, max: 17, down: [0.0, 0.0, -1.0], holds: USUAL_HOLDS, whole: false }
     }
     /// The wrist that holds a magazine upright `below` its seat and `aside` of it.
     fn wrist_for(m: &Mech, below: f32, aside: f32) -> (V, Q) {
@@ -1541,6 +1562,45 @@ mod tests {
         }
         let o = next(&mut s, &|i| Input { clip: 2, ..i });
         assert!(o.slide == 0.0 && o.loaded == 2 && !o.busy);
+    }
+
+    #[test]
+    fn a_revolver_takes_all_its_rounds_together() {
+        let seat = [0.05, 0.0, 0.02];
+        let chambers = std::array::from_fn(|n| {
+            let a = (n as f32 * 60.0).to_radians();
+            [0.02, 0.013 * a.sin(), 0.02 + 0.013 * a.cos()]
+        });
+        let drum = Drum { hinge: [0.02, 0.0, -0.01], chambers, count: 6 };
+        near(drum.middle(), [0.02, 0.0, 0.02], 1e-5);
+        let m = Mech { seat, up: [1.0, 0.0, 0.0], travel: 0.04, slide: Some(seat), pistol: true, drum: Some(drum) };
+        let (turn, off) = in_hand(&m, &USUAL_HOLDS);
+        let off = add(off, scale(qrot(turn, m.up), 0.016));
+        let q = qmul(Drum::turn(1.0), conj(turn));
+        // A full load, then the last four there are.
+        for (total, some) in [(40, 6), (4, 4)] {
+            let mut s = Reload::default();
+            let t0 = Instant::now();
+            let mut ms = 0;
+            let mut next = |s: &mut Reload, i: &dyn Fn(Input) -> Input| {
+                ms += 20;
+                s.step(&m, &i(Input { clip: 0, max: 6, total, whole: true, ..input(t0 + Duration::from_millis(ms)) }))
+            };
+            next(&mut s, &|i| Input { button: true, ..i });
+            for _ in 0..40 {
+                next(&mut s, &|i| i);
+            }
+            let hold = |back: f32| Some((sub(sub(drum.swung(drum.middle(), 1.0), [back, 0.0, 0.0]), qrot(q, off)), q));
+            let o = next(&mut s, &|i| Input { trigger: 1.0, at_belt: true, ..i });
+            assert!(o.events == [Event::Take] && o.carry == some);
+            assert_eq!(next(&mut s, &|i| Input { trigger: 1.0, left: hold(0.045), ..i }).events, [Event::Enter]);
+            assert_eq!(next(&mut s, &|i| Input { trigger: 1.0, left: hold(0.0), ..i }).events, [Event::Seat]);
+            assert_eq!(s.loaded, some);
+            next(&mut s, &|i| i);
+            assert!(next(&mut s, &|i| Input { trigger: 1.0, at_belt: true, ..i }).events.is_empty());
+            next(&mut s, &|i| i);
+            assert_eq!(next(&mut s, &|i| Input { button: true, ..i }).events, [Event::Rack, Event::Fill]);
+        }
     }
 
     #[test]

@@ -209,6 +209,7 @@ enum VrRow {
     VirtualStock,
     TwoHandGrab,
     ManualReload,
+    RevolverReload,
     WeaponFingers,
     BarrelShots,
     AimDot,
@@ -263,6 +264,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::WeaponCalibration,
     VrRow::TwoHandGrab,
     VrRow::ManualReload,
+    VrRow::RevolverReload,
     VrRow::WeaponFingers,
     VrRow::BarrelShots,
     VrRow::AimDot,
@@ -627,6 +629,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::Recenter => vec!["Recenter Now".into()],
         VrRow::WeaponCalibration => vec!["Open >".into()],
         VrRow::ManualReload | VrRow::WeaponFingers | VrRow::BarrelShots | VrRow::AimDot => vec!["Off".into(), "On".into()],
+        VrRow::RevolverReload => vec!["Round by Round".into(), "All Together".into()],
         VrRow::BodyModel => vec!["Old Arms".into(), "New Arms".into(), "New Arms + Body".into()],
         VrRow::TwoHandGrab => vec!["Left Trigger".into(), "Automatic".into()],
         VrRow::VirtualStock => vec!["Off".into(), "Low".into(), "Medium".into(), "High".into()],
@@ -728,6 +731,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::BarrelShots => vr::barrel_shots() as usize,
         VrRow::AimDot => vr::aim_dot() as usize,
         VrRow::BodyModel => vr::body_ik() as usize,
+        VrRow::RevolverReload => vr::revolver_reload() as usize,
         VrRow::WeaponCalibration | VrRow::WeaponReset | VrRow::WeaponSave => 0,
         VrRow::WeaponForward | VrRow::WeaponUp | VrRow::WeaponRight | VrRow::WeaponPitch | VrRow::WeaponYaw | VrRow::WeaponRoll
         | VrRow::SupportForward | VrRow::SupportUp | VrRow::SupportRight | VrRow::SupportPitch | VrRow::SupportYaw | VrRow::SupportRoll => {
@@ -1013,6 +1017,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::BarrelShots => vr::set_barrel_shots(idx as u32),
         VrRow::AimDot => vr::set_aim_dot(idx as u32),
         VrRow::BodyModel => vr::set_body_ik(idx as u32),
+        VrRow::RevolverReload => vr::set_revolver_reload(idx as u32),
         VrRow::WeaponReset => {
             let id = vr::current_weapon();
             vr::reset_weapon_calib(id);
@@ -1088,10 +1093,11 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::HybridDebug => ("Kestrel debug view", "Diagnosis of halos in Kestrel Hybrid. No reconstruction: both eyes show the newest real view (flat, no 3D); a halo that stays comes from the upscaler or the game, not Kestrel. Color paths: red/blue = fringe/hole stretched from the side, magenta/cyan = fringe/hole from this eye's own last frame, green = far smooth shift, yellow = close-range own-eye bypass; untinted = direct projection."),
         VrRow::WeaponCalibration => ("Weapon Calibration", "Adjust how each weapon sits in your right hand. Hold the weapon, then open this menu. Every weapon model keeps its own values."),
         VrRow::VirtualStock => ("Virtual Stock", "Steadies the aim while you hold a weapon with both hands. Higher is steadier; fast turns stay direct."),
-        VrRow::ManualReload => ("Manual Reload", "The right stick's click drops the magazine or opens the cylinder. Take a new load at your belt with the left trigger and push it in. With an empty chamber draw the slide, or click again; a revolver takes one round at a time, and a click closes its cylinder."),
+        VrRow::ManualReload => ("Manual Reload", "The right stick's click drops the magazine or opens the cylinder. Take a new load at your belt with the left trigger and push it in. With an empty chamber draw the slide, or click again; a click closes a revolver's cylinder."),
         VrRow::WeaponFingers => ("Weapon Hand Poses", "Fingers close around each weapon, its foregrip, magazine and slide."),
         VrRow::BarrelShots => ("Shots From Barrel", "Bullets leave the muzzle along the barrel, so you can aim with the weapon's own sights. Off: the title aims from its camera."),
         VrRow::AimDot => ("Aim Dot", "The red dot where the weapon points. Turn it off to aim with the sights alone."),
+        VrRow::RevolverReload => ("Revolver Reload", "Round by round, each into its own chamber, or all of them in one go as with a speedloader."),
         VrRow::BodyModel => ("Body Model", "Shoulders, elbows and forearms that hang on your chest, and a torso that leans and squats under the headset with the feet on the ground."),
         VrRow::TwoHandGrab => ("Two-Hand Grip", "Left Trigger: bring the left hand to the weapon and hold its trigger; the hand locks to the weapon until you let go. Automatic: being near is enough."),
         VrRow::WeaponForward => ("Forward / Back", "Moves the weapon along your forearm (+ = away from the wrist). It moves live while you choose."),
