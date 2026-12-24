@@ -14,9 +14,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 rfd = { version = "0.15", default-features = false }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slint = { version = "1.14", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg"] }
+tempfile = "3"
 ureq = { version = "3", features = ["json"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 

@@ -1,3 +1,15 @@
+## Local preview based on v0.9.33
+
+Thanks to [Rivas1985](https://github.com/Rivas1985/larp-vr/tree/larpcity-vr-0.9.340) for the LarpCity VR 0.9.340 beta integration and [dariulone](https://git.gtahub.st/dariulone/VI-vr-port) for the weapon handling reference.
+
+- In **F10 > VR**, try two-handed grips by holding the left trigger near the front of a weapon. Virtual stock, manual reload, shotgun pumping, recoil, barrel-directed shots and the new body model are optional. With manual reload enabled, click the right stick to start and use the left trigger at your belt to grab ammunition.
+- Weapon Sync and finger poses start on. There are 53 weapon poses and nine starter calibrations. Use **F10 > VR > Weapon Calibration** with the weapon in hand and save to share adjustments across both renderers. Check sight alignment at different distances.
+- Both renderers include the distant window fix and the safer RTX 50 ray tracing default.
+- Selected [VODKA v0.9.2](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.2) changes improve GPU readback synchronization, retry delays under memory pressure, pipeline cache reuse and diagnostics. Hitch logs separate frame generation from OpenXR submission and frame end.
+- Choose the DLSS Ray Reconstruction preset independently of Super Resolution. The launcher remembers custom graphics settings when entering the PS5 Pro preset and checks downloaded update sizes and SHA-256 digests before extraction.
+
+### Previous release
+
 ## LARP VR v0.9.33
 
 Thanks to **Tigermaster (@tig3rmast3r)** for the headset roll and OSR improvements in [#38](https://github.com/egaliTechnology/larp-vr/pull/38) and [#39](https://github.com/egaliTechnology/larp-vr/pull/39).

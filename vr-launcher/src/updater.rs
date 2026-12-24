@@ -1,8 +1,9 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use ring::digest;
 use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str =
@@ -18,6 +19,7 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub download_url: String,
     pub size_bytes: u64,
+    sha256: [u8; 32],
 }
 
 #[derive(Deserialize)]
@@ -33,6 +35,7 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    digest: Option<String>,
 }
 
 pub fn normalize_tag(tag: &str) -> String {
@@ -46,7 +49,11 @@ pub fn is_update_available(installed: &str, latest: &str) -> bool {
     if installed.trim().is_empty() || installed.contains("untracked") {
         return true;
     }
-    normalize_tag(installed) != normalize_tag(latest)
+    // Local builds can carry SemVer build metadata. The same upstream
+    // release must not be offered as an upgrade over a local preview.
+    let installed = normalize_tag(installed);
+    let latest = normalize_tag(latest);
+    installed.split('+').next() != latest.split('+').next()
 }
 
 pub fn fetch_latest_release() -> Result<ReleaseInfo> {
@@ -61,6 +68,10 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo> {
         .read_json()
         .context("Failed to parse GitHub release JSON")?;
 
+    standalone_release(gh)
+}
+
+fn standalone_release(gh: GhRelease) -> Result<ReleaseInfo> {
     let asset = gh
         .assets
         .iter()
@@ -68,6 +79,16 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo> {
         .or_else(|| gh.assets.iter().find(|a| a.name.ends_with(".zip")))
         .context("No standalone .zip asset found on latest GitHub release")?;
 
+    // Only the selected LARP-VR ZIP requires a digest. Other assets and
+    // third-party mod releases may have a missing or null digest.
+    let hex = asset.digest.as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("GitHub did not supply a valid SHA-256 for the update ZIP. Check Updates again later.")?;
+    let mut sha256 = [0; 32];
+    for (i, byte) in sha256.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)?;
+    }
     Ok(ReleaseInfo {
         tag: gh.tag_name.clone(),
         title: gh.name.unwrap_or_else(|| gh.tag_name.clone()),
@@ -75,6 +96,7 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo> {
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size_bytes: asset.size,
+        sha256,
     })
 }
 
@@ -139,6 +161,49 @@ fn apply_self_update(current_exe: &Path, staged_new: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Hash the download as it arrives. Keep one file handle through extraction
+/// so a second updater cannot replace a verified file between close and open.
+fn verified_download(
+    release: &ReleaseInfo,
+    mut reader: impl Read,
+    install_dir: &Path,
+    mut on_progress: impl FnMut(f32, String),
+) -> Result<File> {
+    let mut file = tempfile::tempfile_in(install_dir).context("Failed to create temporary download file")?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let total = release.size_bytes;
+    let mut downloaded = 0u64;
+    loop {
+        let n = reader.read(&mut buf).context("Download interrupted")?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        if downloaded > total {
+            bail!("Update exceeds GitHub's reported size. Run Check Updates again.");
+        }
+        file.write_all(&buf[..n]).context("Disk write failed")?;
+        hash.update(&buf[..n]);
+        let frac = downloaded as f32 / total as f32;
+        let mb = downloaded as f64 / (1024.0 * 1024.0);
+        let tot_mb = total as f64 / (1024.0 * 1024.0);
+        on_progress(
+            0.05 + frac * 0.70,
+            format!("Downloading {} ({mb:.1} / {tot_mb:.1} MB)...", release.tag),
+        );
+    }
+    if downloaded != total || total == 0 {
+        bail!("Update download incomplete. Run Check Updates again.");
+    }
+    if hash.finish().as_ref() != release.sha256 {
+        bail!("Update failed SHA-256 verification. No files were installed. Run Check Updates again.");
+    }
+    file.flush()?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Downloads the standalone release zip and extracts it into `install_dir`,
 /// preserving `game_path.txt`, `PDAFWPlugin.dll`, `xinput1_4.dll`, and `%LOCALAPPDATA%\larp\cache`.
 /// If the release contains a newer launcher executable, it is swapped in via rename-in-place
@@ -154,7 +219,6 @@ where
     fs::create_dir_all(install_dir)
         .with_context(|| format!("create install dir {}", install_dir.display()))?;
 
-    let tmp_zip = install_dir.join(".larp-vr-update.tmp.zip");
     on_progress(0.02, format!("Downloading {}...", release.asset_name));
 
     let resp = ureq::get(&release.download_url)
@@ -162,40 +226,10 @@ where
         .call()
         .context("Failed to download release archive")?;
 
-    let total = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(release.size_bytes)
-        .max(1);
-
-    let mut reader = resp.into_body().into_reader();
-    let mut out = File::create(&tmp_zip).context("Failed to create temporary download file")?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut downloaded: u64 = 0;
-
-    loop {
-        let n = reader.read(&mut buf).context("Download interrupted")?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n]).context("Disk write failed")?;
-        downloaded += n as u64;
-        let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
-        let mb = downloaded as f64 / (1024.0 * 1024.0);
-        let tot_mb = total as f64 / (1024.0 * 1024.0);
-        on_progress(
-            0.05 + frac * 0.70,
-            format!("Downloading {} ({mb:.1} / {tot_mb:.1} MB)...", release.tag),
-        );
-    }
-    out.flush()?;
-    drop(out);
+    let file = verified_download(release, resp.into_body().into_reader(), install_dir, &mut on_progress)?;
 
     on_progress(0.76, format!("Extracting {}...", release.tag));
 
-    let file = File::open(&tmp_zip).context("Open downloaded zip")?;
     let mut archive = zip::ZipArchive::new(file).context("Invalid zip archive")?;
     let total_entries = archive.len().max(1);
 
@@ -256,7 +290,7 @@ where
         }
     }
 
-    let _ = fs::remove_file(&tmp_zip);
+    drop(archive);
     if !install_dir.join("larp.exe").is_file() {
         if let Some(staged) = staged_launcher.as_ref() {
             let _ = fs::remove_file(staged);
@@ -450,4 +484,56 @@ pub fn remove_kerosene(install_dir: &Path) -> Result<()> {
         let _ = fs::remove_dir(&mods);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn fixture(hash: Option<&str>) -> GhRelease {
+        serde_json::from_value(serde_json::json!({
+            "tag_name": "v0.9.33",
+            "assets": [
+                {"name":"unrelated.zip", "browser_download_url":"https://example.com/ignored", "size":3},
+                {"name":"larp-vr-v0.9.33-standalone-win64.zip",
+                 "browser_download_url":"https://example.com/release", "size":3, "digest":hash}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn local_build_metadata_does_not_trigger_an_upgrade() {
+        assert!(!is_update_available("v0.9.33+rivas", "0.9.33"));
+        assert!(is_update_available("v0.9.33+rivas", "v0.9.34"));
+        assert!(is_update_available("v0.9.33-beta", "v0.9.33"));
+    }
+
+    #[test]
+    fn require_valid_digest_for_selected_zip() {
+        for hash in [None, Some("sha256:ab"), Some("md5:abc"), Some(&SHA[7..])] {
+            assert!(standalone_release(fixture(hash)).is_err());
+        }
+        let invalid = SHA.replacen("ba", "é", 1);
+        assert!(standalone_release(fixture(Some(&invalid))).is_err());
+        let release = standalone_release(fixture(Some(SHA))).unwrap();
+        assert_eq!(release.download_url, "https://example.com/release");
+    }
+
+    #[test]
+    fn verify_before_rewinding_and_clean_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = standalone_release(fixture(Some(SHA))).unwrap();
+        let mut file = verified_download(&release, &b"abc"[..], dir.path(), |_, _| {}).unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"abc");
+        drop(file);
+        for input in [b"ab".as_slice(), b"abd", b"abcd"] {
+            assert!(verified_download(&release, input, dir.path(), |_, _| {}).is_err());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

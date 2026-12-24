@@ -49,6 +49,7 @@
 //! as it is; the title presents HDR10.
 
 mod runtime;
+pub(crate) use runtime::driver_version;
 mod timing;
 
 use crate::resource::HostTexture;
@@ -401,7 +402,7 @@ pub fn status() -> String {
         return String::new();
     }
     match PAUSE.load(Relaxed) {
-        MEMORY => return "Paused for GPU memory. Waiting for 300 stable frames.".into(),
+        MEMORY => return "Paused for GPU memory. Waiting for stable frames.".into(),
         DIRECT => return "Paused: openNR conflicts with DLSS FG and MFG Unlocker.".into(),
         _ => {}
     }
@@ -903,6 +904,7 @@ fn pause(reason: u32) {
 #[derive(Default)]
 struct Recovery {
     good: u16,
+    required: u16,
     last: Option<u64>,
 }
 
@@ -914,7 +916,7 @@ impl Recovery {
             self.good += 1;
         }
         self.last = Some(frame);
-        self.good >= 300
+        self.good >= self.required
     }
 }
 
@@ -925,14 +927,26 @@ fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
 struct Presenter {
     state: Option<State>,
     recovery: Option<Recovery>,
+    last_resume: Option<(u64, u16)>,
 }
 
 static STATE: Mutex<Presenter> = Mutex::new(Presenter {
     state: None,
     recovery: None,
+    last_resume: None,
 });
 
 impl Presenter {
+    fn begin_recovery(&mut self, frame: u64) -> &mut Recovery {
+        // Sustained pressure can take over 300 frames to register. Back off
+        // once per relapse, even if the presenter keeps reporting pressure.
+        let required = match self.last_resume {
+            Some((last, prior)) if frame.saturating_sub(last) < 600 => (prior * 2).min(9600),
+            _ => 300,
+        };
+        self.recovery.get_or_insert_with(|| Recovery { required, ..Default::default() })
+    }
+
     fn memory_blocked(
         &mut self,
         frame: u64,
@@ -943,13 +957,14 @@ impl Presenter {
     ) -> bool {
         let bad = pressured(level, memory);
         if bad {
-            self.recovery.get_or_insert_default();
+            self.begin_recovery(frame);
         }
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
         let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
         if recovery.observe(frame, good) {
+            self.last_resume = Some((frame, recovery.required));
             self.recovery = None;
             return false;
         }
@@ -1352,10 +1367,7 @@ pub(crate) fn present(
     let blocked = PAUSE.load(Relaxed);
     if blocked != 0 {
         if blocked == MEMORY {
-            presenter
-                .recovery
-                .get_or_insert_default()
-                .observe(frame, false);
+            presenter.begin_recovery(frame).observe(frame, false);
         }
         presenter.stop();
         return None;
@@ -1880,10 +1892,28 @@ mod tests {
     }
 
     #[test]
+    fn recovery_backs_off_only_on_early_relapse_and_resets_after_stability() {
+        let mut p = Presenter { state: None, recovery: None, last_resume: None };
+        let size = [128, 128];
+        let fit = figures(128 * 128 * 12 + 1, 1);
+        let mut frame = 0;
+        for required in [300, 600, 1200, 2400, 4800, 9600, 9600] {
+            assert!(p.memory_blocked(frame, 3, fit, size, size));
+            for i in 1..=required {
+                frame += 1;
+                assert_eq!(p.memory_blocked(frame, 2, fit, size, size), i < required);
+            }
+            frame += 307;
+        }
+        assert_eq!(p.begin_recovery(frame + 600).required, 300);
+    }
+
+    #[test]
     fn recovery_requires_distinct_good_frames_and_room_for_the_current_size() {
         let mut p = Presenter {
             state: None,
             recovery: None,
+            last_resume: None,
         };
         let size = [128, 128];
         let need = 128 * 128 * 12;

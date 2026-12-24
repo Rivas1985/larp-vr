@@ -3617,7 +3617,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     prepared = ahead::record(&device, &vr_queue, list, &mut post, &eyes, baseline);
                     list.Close()?;
                     let cmd = list.cast()?;
-                    vr_queue.ExecuteCommandLists(&[Some(cmd)]);
+                    crate::host::time_hitch(crate::host::HITCH_XR_SUBMIT, || vr_queue.ExecuteCommandLists(&[Some(cmd)]));
                     fence_val += 1;
                     vr_queue.Signal(&fence, fence_val)?;
                 }
@@ -5295,7 +5295,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                             if copy_val > copy_done {
                                 vr_queue.Wait(&mailbox.copy_fence,copy_val).map_err(|e|format!("AFW input wait: {e}"))?;
                             }
-                            vr_queue.ExecuteCommandLists(&[Some(cmd)]);
+                            crate::host::time_hitch(crate::host::HITCH_XR_SUBMIT, || vr_queue.ExecuteCommandLists(&[Some(cmd)]));
                         }
                         other
                     } else {
@@ -5309,7 +5309,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                                     let result = fg.interpolate(&device, &vr_queue, fresh, 1-asw_stale,
                                         c.afw_baseline, [left, right.unwrap()]);
                                     if let Some(cmd) = restore_afw {
-                                        unsafe { vr_queue.ExecuteCommandLists(&[Some(cmd)]); }
+                                        unsafe { crate::host::time_hitch(crate::host::HITCH_XR_SUBMIT, || vr_queue.ExecuteCommandLists(&[Some(cmd)])); }
                                     }
                                     result.map(|(pair,t)| {
                                             midpoint_t = t;
@@ -5444,7 +5444,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         let _ = vr_queue.Wait(&mailbox.copy_fence, copy_val);
                     }
                     if let Ok(cmd_list) = list.cast() {
-                        vr_queue.ExecuteCommandLists(&[Some(cmd_list)]);
+                        crate::host::time_hitch(crate::host::HITCH_XR_SUBMIT, || vr_queue.ExecuteCommandLists(&[Some(cmd_list)]));
                         // CS_Warp also bakes this angle into cached eye pairs.
                         if head_on && frame.orientation_valid && !use_aer {
                             displayed_roll = Some(eff_roll);
@@ -5619,7 +5619,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             render_poses[0].orientation = poses[0];
             render_poses[1].orientation = poses[1];
         }
-        if let Err(e) = xr.end_frame(&frame, render_poses, submit_fovs) {
+        if let Err(e) = crate::host::time_hitch(crate::host::HITCH_XR_END, || xr.end_frame(&frame, render_poses, submit_fovs)) {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {

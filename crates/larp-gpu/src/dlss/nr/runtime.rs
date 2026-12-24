@@ -328,7 +328,7 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
 // NvAPI_SYS_GetDriverAndBranchVersion (nvapi_interface.h). The minimum
 // follows the Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
 // direct mode on drivers without Feature 18 support can hang the GPU.
-fn driver_version() -> Option<u32> {
+pub(crate) fn driver_version() -> Option<u32> {
     let query = crate::reflex::interface().ok()?;
     // SAFETY: NvAPI's initialized query interface, no reference taken.
     let ptr = unsafe { query(0x2926_AAAD) };

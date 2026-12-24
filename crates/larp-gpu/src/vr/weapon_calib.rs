@@ -172,7 +172,8 @@ fn format(map: &HashMap<u32, Calib>, grips: &HashMap<u32, Grip>) -> String {
 fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
     f(table.get_or_insert_with(|| {
-        let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let text = path().and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| include_str!("weapon_defaults.ini").to_owned());
         let (mut saved, grips) = (parse(&text), parse_grips(&text));
         drop_old_support(&text, &mut saved);
         super::log_msg(&format!("vr: weapon calibration loaded for {} models, {} with their grip", saved.len(), grips.len()));
@@ -303,6 +304,13 @@ pub fn save_weapon_calib() -> Result<(usize, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starter_profiles_cover_nine_distinct_models() {
+        let defaults = include_str!("weapon_defaults.ini");
+        assert!(support_from_model(defaults));
+        assert_eq!(parse(defaults).len(), 9);
+    }
 
     #[test]
     fn parses_clamps_and_round_trips() {

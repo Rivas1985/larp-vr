@@ -1422,6 +1422,10 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1429,7 +1433,7 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
 }
 
 fn card_copy_barriers_before(
@@ -1552,6 +1556,38 @@ pub(crate) fn card_copy_after(
     record_buffers(list, &barriers[..count]);
 }
 
+fn copy_buffer_barrier(phase: Wait, resource: *mut core::ffi::c_void, access: u32) -> Buffer {
+    let mut b = Buffer {
+        sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, access],
+        resource, offset: 0, size: u64::MAX,
+    };
+    if phase == Wait::CopyAfter {
+        b.sync.reverse();
+        b.access.reverse();
+    }
+    b
+}
+
+/// Records `copies`, which read each buffer of `sources` on `list` (any list
+/// of a submission's end), behind everything that may have written them, and
+/// lets later work follow the reads. A legacy UAV barrier orders no copy
+/// behind a shader's write: the copy could read what the buffer held before.
+pub(crate) fn around_buffer_reads<'a>(
+    list: &ID3D12GraphicsCommandList,
+    sources: impl Iterator<Item = &'a ID3D12Resource> + Clone,
+    copies: impl FnOnce(),
+) {
+    let list7: ID3D12GraphicsCommandList7 = list
+        .cast()
+        .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
+    let barriers = |phase| -> Vec<Buffer> {
+        sources.clone().map(|source| copy_buffer_barrier(phase, source.as_raw(), ACCESS_COPY_SOURCE)).collect()
+    };
+    record_buffers_on(&list7, &barriers(Wait::CopyBefore));
+    copies();
+    record_buffers_on(&list7, &barriers(Wait::CopyAfter));
+}
+
 /// Only the copy side is known. Keep ALL/COMMON on the other side so
 /// earlier uploads and clears, and later indirect reads, stay ordered on
 /// both queue types. A self copy still uses the original three global waits.
@@ -1563,17 +1599,7 @@ fn copy_scope(
     if dst == Some(src) || !matches!(phase, Wait::CopyBefore | Wait::CopyAfter) {
         return None;
     }
-    let barrier = |resource, access| {
-        let mut b = Buffer {
-            sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, access],
-            resource, offset: 0, size: u64::MAX,
-        };
-        if phase == Wait::CopyAfter {
-            b.sync.reverse();
-            b.access.reverse();
-        }
-        b
-    };
+    let barrier = |resource, access| copy_buffer_barrier(phase, resource, access);
     let read = barrier(src, ACCESS_COPY_SOURCE);
     Some(match dst {
         Some(dst) => ([read, barrier(dst, ACCESS_COPY_DEST)], 2),
@@ -3454,6 +3480,9 @@ mod copy_source_layout_tests {
             assert_eq!(compute_global_side(SYNC_COPY, access), (SYNC_COPY, access));
         }
         let (read, n) = copy_scope(Wait::CopyBefore, src, None).unwrap();
+        let (after_read, m) = copy_scope(Wait::CopyAfter, src, None).unwrap();
+        assert_eq!((m, after_read[0].resource, after_read[0].access), (1, src, [ACCESS_COPY_SOURCE, ACCESS_COMMON]));
+        assert_eq!(after_read[0].sync, [SYNC_COPY, SYNC_ALL]);
         assert_eq!((n, read[0].resource, read[0].access), (1, src, [ACCESS_COMMON, ACCESS_COPY_SOURCE]));
         for wait in [Wait::CopyBefore, Wait::CopyBetween, Wait::CopyAfter] {
             assert!(copy_scope(wait, src, Some(src)).is_none());

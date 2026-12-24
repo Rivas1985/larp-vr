@@ -195,6 +195,7 @@ export component MainWindow inherits Window {
     in-out property <int> upscaler-mode: 4;
     in-out property <int> upscaler-sharpening: 0;
     in-out property <int> dlss-preset: 0;
+    in-out property <int> rr-preset: 0;
     in-out property <int> texture-detail: 0;
     in-out property <int> texture-distance: 0;
     in-out property <int> object-detail-distance: 0;
@@ -964,12 +965,22 @@ export component MainWindow inherits Window {
                         }
 
                         SettingRow {
-                            title: "DLSS Preset (LARP_DLSS_PRESET)";
+                            title: "DLSS Super Resolution Preset";
                             subtitle: "Selects DLSS upscaler model preset (M = default, K, or L).";
                             ComboBox {
                                 width: 250px;
                                 model: ["Preset M (Default)", "Preset K", "Preset L"];
                                 current-index <=> root.dlss-preset;
+                            }
+                        }
+
+                        SettingRow {
+                            title: "DLSS Ray Reconstruction Preset";
+                            subtitle: "Only applies when Ray Reconstruction is active. Auto tries F first, then E.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Auto", "Preset E", "Preset F"];
+                                current-index <=> root.rr-preset;
                             }
                         }
 
@@ -1065,7 +1076,7 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Console Profile";
-                            subtitle: "PS5 Pro (VR-Tuned) runs Series X with higher textures, water, hair & shadows (no heavy RR/ultra BVH/RT shadows).";
+                            subtitle: "PS5 Pro boosts Series X textures, water, hair and shadows. Switching back restores saved settings.";
                             ComboBox {
                                 width: 250px;
                                 model: ["Xbox Series X", "Xbox Series S", "PS5 Pro (VR-Tuned)"];

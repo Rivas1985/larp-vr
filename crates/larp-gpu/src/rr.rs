@@ -108,22 +108,32 @@ pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => 6,
-        }
+        preset_for(&raw, crate::vendor::policy().check_rr_driver(), crate::dlss::nr::driver_version)
     })
+}
+
+fn preset_for(raw: &str, check_driver: bool, driver: impl FnOnce() -> Option<u32>) -> u32 {
+    let preset = match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => 0,
+        "a" => 1,
+        "b" => 2,
+        "c" => 3,
+        "d" => 4,
+        "e" | "5" => 5,
+        "f" | "6" | "auto" | "" => 6,
+        "g" => 7,
+        "j" => 10,
+        "k" => 11,
+        "l" => 12,
+        "m" => 13,
+        _ => 6,
+    };
+    // RR F requires R580. Preserve F on Wine and when NVAPI has no version.
+    if preset == 6 && check_driver && matches!(driver(), Some(1..=57999)) {
+        tracing::info!("DLSS RR: using preset E on a pre-R580 driver");
+        return 5;
+    }
+    preset
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,8 +706,15 @@ mod tests {
     }
 
     #[test]
-    fn default_rr_preset_is_f() {
-        assert_eq!(preset(), 6);
+    fn rr_preset_checks_driver_only_for_native_f() {
+        for raw in ["", "auto", "F", "6"] {
+            assert_eq!(preset_for(raw, true, || Some(57999)), 5);
+            assert_eq!(preset_for(raw, true, || Some(58000)), 6);
+            assert_eq!(preset_for(raw, true, || None), 6);
+            assert_eq!(preset_for(raw, false, || panic!()), 6);
+        }
+        assert_eq!(preset_for("E", true, || panic!()), 5);
+        assert_eq!(preset_for("default", true, || panic!()), 0);
     }
 
     #[test]

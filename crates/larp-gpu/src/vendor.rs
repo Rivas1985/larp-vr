@@ -190,6 +190,11 @@ pub(crate) struct HostPolicy {
 }
 
 impl HostPolicy {
+    /// A translated driver version may not reflect the native RR runtime.
+    pub(crate) fn check_rr_driver(&self) -> bool {
+        !self.translator.wine
+    }
+
     fn detect(
         vendor: Vendor,
         device_id: u32,

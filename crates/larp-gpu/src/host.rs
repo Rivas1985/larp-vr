@@ -2037,7 +2037,14 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_FG_LOCK: usize = 10;
+pub(crate) const HITCH_FG_SUBMIT: usize = 11;
+pub(crate) const HITCH_FG_PRESENT: usize = 12;
+pub(crate) const HITCH_XR_SUBMIT: usize = 13;
+pub(crate) const HITCH_XR_END: usize = 14;
+const HITCH_SLOTS: usize = HITCH_XR_END + 1;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -2072,6 +2079,17 @@ pub(crate) fn note_feature(event: u32) {
     }
 }
 
+#[inline]
+pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
+    if hitch_threshold_us() == 0 {
+        return work();
+    }
+    let start = std::time::Instant::now();
+    let result = work();
+    note_hitch_us(slot, start.elapsed().as_micros() as u64);
+    result
+}
+
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
     *THRESH.get_or_init(|| {
@@ -2099,6 +2117,8 @@ pub(crate) fn frame_thread() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let host = host();
+    // Keep the CPU-side evidence even if the driver hangs during the query.
+    tracing::error!("GPU failure before device query: {what}, {}", removal_context());
     // SAFETY: a plain query.
     let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
     finish_failure(host, failure_details(what.to_string(), reason, String::new))
@@ -14218,7 +14238,7 @@ impl HostList {
         // SAFETY: this recording was never handed to the closer.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid{}", last_notes(&[self])
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -17464,6 +17484,11 @@ impl Meter {
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
+                    fg_lock_ms = format_args!("{:.1}", h_us[HITCH_FG_LOCK] as f64 / 1e3),
+                    fg_submit_ms = format_args!("{:.1}", h_us[HITCH_FG_SUBMIT] as f64 / 1e3),
+                    fg_present_ms = format_args!("{:.1}", h_us[HITCH_FG_PRESENT] as f64 / 1e3),
+                    xr_submit_ms = format_args!("{:.1}", h_us[HITCH_XR_SUBMIT] as f64 / 1e3),
+                    xr_end_ms = format_args!("{:.1}", h_us[HITCH_XR_END] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
                     copies_ms = format_args!("{:.1}", copies[0] as f64 / 1e3),
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),

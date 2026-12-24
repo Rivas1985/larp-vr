@@ -96,6 +96,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_defer_lists(cfg.defer_lists);
     ui.set_mip_bias(cfg.mip_bias);
     ui.set_dlss_preset(cfg.dlss_preset);
+    ui.set_rr_preset(cfg.rr_preset);
     ui.set_ram_trim(cfg.ram_trim);
 }
 
@@ -191,6 +192,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.defer_lists = ui.get_defer_lists();
     cfg.mip_bias = ui.get_mip_bias();
     cfg.dlss_preset = ui.get_dlss_preset();
+    cfg.rr_preset = ui.get_rr_preset();
     cfg.ram_trim = ui.get_ram_trim();
 }
 
@@ -251,6 +253,7 @@ fn trigger_update_check(
                     *latest_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
                 }
                 Err(e) => {
+                    *latest_store.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     ui.set_latest_version("Offline".into());
                     ui.set_release_notes(format!("Could not check GitHub releases:\n{e:#}").into());
                     ui.set_update_available(false);

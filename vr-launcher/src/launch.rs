@@ -4,6 +4,20 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{ALTERNATE_AER_INDEX, GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
+fn set_dlss_presets(cmd: &mut Command, cfg: &LauncherConfig) {
+    let dlss_preset = match cfg.dlss_preset {
+        1 => "K",
+        2 => "L",
+        _ => "M",
+    };
+    cmd.env("LARP_DLSS_PRESET", dlss_preset);
+    cmd.env("LARP_RR_PRESET", match cfg.rr_preset {
+        1 => "e",
+        2 => "f",
+        _ => "auto",
+    });
+}
+
 fn set_center_scale(cmd: &mut Command, cfg: &LauncherConfig, nonlinear: bool) {
     if nonlinear {
         cmd.env("LARP_MR_SUPERSAMPLE", cfg.nonlinear_center_pct().to_string());
@@ -181,12 +195,7 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
 
     cmd.env("LARP_ANISOTROPY", "16");
 
-    let dlss_preset = match cfg.dlss_preset {
-        1 => "K",
-        2 => "L",
-        _ => "M",
-    };
-    cmd.env("LARP_DLSS_PRESET", dlss_preset);
+    set_dlss_presets(&mut cmd, cfg);
 
     // Enable mimalloc 2 MB Large OS Pages on systems with > 16 GiB RAM (safe fallback if
     // SeLockMemoryPrivilege is not granted; adapted from larp-more-better v0.8.0).
@@ -267,6 +276,22 @@ fn system_ram_gb() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{ALTERNATE_AER_INDEX, deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+
+    #[test]
+    fn rr_preset_does_not_override_super_resolution() {
+        let mut cfg = LauncherConfig::default();
+        for (sr, model) in [(0, "M"), (1, "K"), (2, "L")] {
+            cfg.dlss_preset = sr;
+            for (rr, preset) in [(0, "auto"), (1, "e"), (2, "f"), (-1, "auto")] {
+                cfg.rr_preset = rr;
+                let mut cmd = Command::new("larp.exe");
+                super::set_dlss_presets(&mut cmd, &cfg);
+                let vars = cmd.get_envs().collect::<Vec<_>>();
+                assert!(vars.contains(&("LARP_DLSS_PRESET".as_ref(), Some(model.as_ref()))));
+                assert!(vars.contains(&("LARP_RR_PRESET".as_ref(), Some(preset.as_ref()))));
+            }
+        }
+    }
 
     #[test]
     fn center_scale_is_only_passed_to_nonlinear() {

@@ -189,6 +189,7 @@ pub struct LauncherConfig {
     pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
     pub mip_bias: i32,     // 0=auto-soft, 1=auto, 2=-1.0, 3=-1.5, 4=-2.0, 5=off
     pub dlss_preset: i32,  // 0=M (default), 1=K, 2=L
+    pub rr_preset: i32,    // 0=Auto, 1=E, 2=F
     pub ram_trim: i32,     // 0=auto, 1=always, 2=off
     pub level_recenter: bool,
     pub pitched_yaw: bool,
@@ -256,6 +257,7 @@ impl Default for LauncherConfig {
             defer_lists: 0,
             mip_bias: 0,
             dlss_preset: 0,
+            rr_preset: 0,
             ram_trim: 0,
             level_recenter: false,
             pitched_yaw: false,
@@ -809,6 +811,7 @@ impl LauncherConfig {
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.dlss_preset = get_i32(&env, "dlss_preset", 0).clamp(0, 2);
+        cfg.rr_preset = get_i32(&env, "rr_preset", 0).clamp(0, 2);
         cfg.ram_trim = get_i32(&env, "ram_trim", 0).clamp(0, 2);
         cfg.level_recenter = get_i32(&env, "level_recenter", 0) == 1;
         cfg.pitched_yaw = get_i32(&env, "pitched_yaw", 0) == 1;
@@ -860,6 +863,27 @@ impl LauncherConfig {
             .get("console_profile")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
+
+        let prev_legacy = prev_env
+            .get("graphics_preset")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let was_ps5_pro = prev_profile == 2 || prev_legacy == 1;
+
+        // Keep a per-game-profile snapshot before marking the PS5 preset active.
+        // Repeated launches must never replace the snapshot with the preset itself.
+        let settings = find_settings_ini();
+        let snapshot = settings.with_file_name("larp-vr-before-ps5.ini");
+        let saved = parse_ini_map(&snapshot);
+        let active = saved.get("active").is_some_and(|v| v == "1");
+        if self.console_profile == 2 && !was_ps5_pro && !active {
+            let current = parse_ini_map(&settings);
+            let mut values = vec![("active", "1".to_owned())];
+            for &(key, _) in PS5_PRO_VR_PRESET {
+                values.push((key, current.get(key).cloned().unwrap_or_else(|| "default".into())));
+            }
+            update_ini_preserving(&snapshot, None, &values)?;
+        }
 
         let mut vr_updates = vec![
                 ("display_mode", self.display_mode.clamp(0, 4).to_string()),
@@ -981,12 +1005,6 @@ impl LauncherConfig {
             .unwrap_or("default")
             .to_string();
 
-        let prev_legacy = prev_env
-            .get("graphics_preset")
-            .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(0);
-        let was_ps5_pro = prev_profile == 2 || prev_legacy == 1;
-
         let mut pic_updates: Vec<(&str, String)> = vec![
             ("resolution", res),
             ("upscaler", upscaler),
@@ -1004,15 +1022,21 @@ impl LauncherConfig {
             for &(k, v) in PS5_PRO_VR_PRESET {
                 pic_updates.push((k, v.to_string()));
             }
-        } else if was_ps5_pro {
-            // Switching away from PS5 Pro (VR-Tuned) restores its keys cleanly
-            // without touching manual edits when staying on Series X or S.
-            for &(k, _) in PS5_PRO_VR_PRESET {
-                pic_updates.push((k, "default".to_string()));
+        } else if was_ps5_pro || active {
+            let current = parse_ini_map(&settings);
+            for &(key, preset) in PS5_PRO_VR_PRESET {
+                // Keep later manual edits. Older installs have no snapshot.
+                if current.get(key).is_some_and(|v| v.eq_ignore_ascii_case(preset)) {
+                    let prior = saved.get(key).filter(|_| active).map(String::as_str);
+                    pic_updates.push((key, prior.unwrap_or("default").to_owned()));
+                }
             }
         }
 
-        update_ini_preserving(&find_settings_ini(), Some("picture"), &pic_updates)?;
+        update_ini_preserving(&settings, Some("picture"), &pic_updates)?;
+        if self.console_profile != 2 && active {
+            update_ini_preserving(&snapshot, None, &[("active", "0".into())])?;
+        }
 
         update_ini_preserving(
             &env_path,
@@ -1041,6 +1065,7 @@ impl LauncherConfig {
                 ("defer_lists", self.defer_lists.to_string()),
                 ("mip_bias", self.mip_bias.to_string()),
                 ("dlss_preset", self.dlss_preset.to_string()),
+                ("rr_preset", self.rr_preset.to_string()),
                 ("ram_trim", self.ram_trim.to_string()),
                 ("level_recenter", i32::from(self.level_recenter).to_string()),
                 ("pitched_yaw", i32::from(self.pitched_yaw).to_string()),
@@ -1109,6 +1134,40 @@ mod tests {
         assert_eq!(local_app_data_larp(), root.join("larp"));
         assert!(find_settings_ini().starts_with(root.join("larp").join("data")));
         Some((root, local_app_data_larp().join("vr_settings.ini")))
+    }
+
+    #[test]
+    fn ps5_profile_restores_custom_values_and_keeps_independent_dlss_models() {
+        let Some((root, _)) = isolated_preferences("ps5") else { return };
+        let path = find_settings_ini();
+        let mut cfg = LauncherConfig::load();
+        cfg.install_dir = root;
+        cfg.game_dir.clear();
+        assert_eq!(cfg.rr_preset, 0);
+        for (mode, rr, texture) in [(5, 1, "low"), (8, 2, "medium"), (ALTERNATE_AER_INDEX, 0, "ultra")] {
+            update_ini_preserving(&path, Some("picture"), &[
+                ("texture_quality", texture.into()), ("unrelated", "keep".into())
+            ]).unwrap();
+            cfg.console_profile = 2;
+            cfg.stereo_mode = mode;
+            cfg.rr_preset = rr;
+            cfg.dlss_preset = 1;
+            cfg.save_for_mode(true).unwrap();
+            let mut loaded = LauncherConfig::load();
+            loaded.install_dir = cfg.install_dir.clone();
+            loaded.game_dir.clear();
+            assert_eq!((loaded.dlss_preset, loaded.rr_preset), (1, rr));
+            loaded.save_for_mode(true).unwrap();
+            assert_eq!(parse_ini_map(&path)["texture_quality"], "high");
+            update_ini_preserving(&path, Some("picture"), &[("water_quality", "low".into())]).unwrap();
+            loaded.console_profile = 1;
+            loaded.save_for_mode(true).unwrap();
+            let pic = parse_ini_map(&path);
+            assert_eq!(pic["texture_quality"], texture);
+            assert_eq!(pic["water_quality"], "low");
+            assert_eq!(pic["motion_blur"], "default");
+            assert_eq!(pic["unrelated"], "keep");
+        }
     }
 
     #[test]

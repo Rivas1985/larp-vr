@@ -2308,10 +2308,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
  "ureq",
  "winresource",
  "zip",

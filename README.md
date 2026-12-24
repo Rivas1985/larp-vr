@@ -10,7 +10,9 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 
 
-## LarpCity VR 0.9.340 (beta, on larp-vr v0.9.33)
+## Experimental VR controls
+
+These controls come from [Rivas1985's LarpCity VR 0.9.340 beta](https://github.com/Rivas1985/larp-vr/tree/larpcity-vr-0.9.340). Both renderers include the same controls. Enable 6DoF motion controls before trying them.
 
 ### Weapons in your hands
 - **Two-hand grip.** Hold the left trigger near the fore-end: the left hand takes the weapon's own support point and steers the barrel. Virtual Stock steadies the aim.
@@ -33,10 +35,10 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 - **Knives and clubs:** hold the right trigger and swing. The game has no command to throw knives.
 - **Both triggers with empty hands** make fists and no longer draw a weapon.
 
-All options are in **F10 > VR**. To go back to the old behaviour, turn off *Manual Reload*, *Shots From Barrel* and *Weapon Recoil*, and set *Body Model* to *Old Arms*.
+In **F10 > VR**, *Manual Reload*, *Shotgun Pump*, *Shots From Barrel* and *Weapon Recoil* start off. *Body Model* starts on *Old Arms*. Weapon Sync, Aim Dot and Weapon Fingers start on.
 
 ### Known limits
-- **Only a few weapons are calibrated so far** (9, among them the Duke 556, Kozlov KZ-59, Girardi ES9, Scorpio Akulus, Fortune & Son Gorse 425 and Shrewsbury Drifter). The others may sit a little off, with a finger through the weapon. **You can adjust any weapon yourself in the mod's menu:** hold it, open **F10 > VR > Weapon Calibration**, move it until it fits your hand and choose Save. **More weapons will come calibrated in a future update.**
+- **Only a few weapons are calibrated so far** (9, among them the Duke 556, Kozlov KZ-59, Girardi ES9, Scorpio Akulus, Fortune & Son Gorse 425 and Shrewsbury Drifter). The others may sit a little off, with a finger through the weapon. **You can adjust any weapon yourself in the mod's menu:** hold it, open **F10 > VR > Weapon Calibration**, move it until it fits your hand and choose Save.
 - The aim dot is exact at about 15 m and drifts a little at other distances.
 - The **nonlinear** renderer has the same changes but has been tested less.
 - Magazine and shell positions of some weapons were not checked in the headset.
