@@ -134,6 +134,22 @@ fn parse(text: &str) -> HashMap<u32, Calib> {
     map
 }
 
+/// Marks a file whose support hand values start from the weapon's own support point. Older
+/// ones started from the line between the controllers and would put the hand elsewhere.
+const SUPPORT_KEY: &str = "support_from_model";
+
+fn support_from_model(text: &str) -> bool {
+    text.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == SUPPORT_KEY && v.trim() == "1"))
+}
+
+/// Drops the support hand values of an older file.
+fn drop_old_support(text: &str, map: &mut HashMap<u32, Calib>) {
+    if !support_from_model(text) {
+        map.values_mut().for_each(|c| c[WEAPON_FIELDS..].fill(0));
+        map.retain(|_, c| *c != DEFAULT);
+    }
+}
+
 fn format(map: &HashMap<u32, Calib>, grips: &HashMap<u32, Grip>) -> String {
     let mut keys: Vec<_> = map.keys().copied().collect();
     keys.sort_unstable();
@@ -143,6 +159,7 @@ fn format(map: &HashMap<u32, Calib>, grips: &HashMap<u32, Grip>) -> String {
          # model = weapon: forward up right (mm) pitch yaw roll (deg), support hand: the same six\n\
          # After @: the grip these values were set on. Leave it as it is.\n",
     );
+    text.push_str(&format!("{SUPPORT_KEY} = 1\n"));
     for k in keys {
         let v = map[&k];
         let v: Vec<String> = v.iter().map(i16::to_string).collect();
@@ -156,7 +173,8 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
     f(table.get_or_insert_with(|| {
         let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let (saved, grips) = (parse(&text), parse_grips(&text));
+        let (mut saved, grips) = (parse(&text), parse_grips(&text));
+        drop_old_support(&text, &mut saved);
         super::log_msg(&format!("vr: weapon calibration loaded for {} models, {} with their grip", saved.len(), grips.len()));
         Table {
             live: saved.clone(),
@@ -269,6 +287,10 @@ pub fn save_weapon_calib() -> Result<(usize, usize), String> {
     with_table(|t| {
         let mut keep = t.live.clone();
         keep.retain(|id, _| !t.session.contains(id));
+        // An older file keeps a copy: the versions before this one read its support values.
+        if std::fs::read_to_string(&path).is_ok_and(|old| !old.is_empty() && !support_from_model(&old)) {
+            let _ = std::fs::copy(&path, path.with_file_name("weapon_calibration.old.ini"));
+        }
         let tmp = path.with_extension("ini.tmp");
         std::fs::write(&tmp, format(&keep, &t.grips)).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())?;
         let counts = (keep.len(), t.live.len() - keep.len());
@@ -297,6 +319,19 @@ mod tests {
         let text = format(&m, &grips);
         assert_eq!((parse(&text), parse_grips(&text)), (m, grips));
         assert!(parse_grips("1b06d571 = 1 2 3 4 5 6 @ 9 9 9 9\n0a0b0c0d = 1 2 3 4 5 6 @ 1 0\n").is_empty());
+    }
+
+    #[test]
+    fn older_support_values_are_dropped_and_new_ones_kept() {
+        let old = "1b06d571 = 12 -8 0 -4 2 0 0 -59 -86 0 0 0\n20002 = 0 0 0 -11 0 0 5 0 0 0 0 0\n";
+        let mut m = parse(old);
+        drop_old_support(old, &mut m);
+        assert_eq!(m, HashMap::from([(0x1b06d571, [12, -8, 0, -4, 2, 0, 0, 0, 0, 0, 0, 0])]));
+        let new = HashMap::from([(0x1b06d571, [1; FIELDS])]);
+        let text = format(&new, &HashMap::new());
+        let mut m = parse(&text);
+        drop_old_support(&text, &mut m);
+        assert_eq!(m, new);
     }
 
     #[test]

@@ -477,11 +477,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                         lm.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
                     }
                 };
-                if larp_gpu::vr::unarmed_fist_mode() || recently_swung {
+                // LarpCity VR: only with fists made, and never against crouching.
+                let fists = larp_gpu::vr::unarmed_fist_levels().iter().all(|&l| l > 0.3);
+                if fists || recently_swung {
                     // Keep the camera tightly tethered to the player's eye socket during boxing/melee
                     // lunges and never allow leaning backward into the neck/head mesh.
                     dx = dx.clamp(-0.08, 0.08);
-                    dy = dy.clamp(-0.15, 0.06);
+                    dy = dy.min(0.06);
                     dz = dz.clamp(-0.08, 0.02);
                 }
             }
@@ -518,7 +520,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
         // Use the center camera, before any per-eye shift.
         if !larp_gpu::vr::synced_freeze_active() {
-            crate::arm_ik::camera(*f);
+            crate::arm_ik::camera(*f, total_delta);
         }
 
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
