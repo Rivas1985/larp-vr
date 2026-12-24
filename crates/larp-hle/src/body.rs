@@ -133,6 +133,10 @@ fn find(names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Option<Map> {
 }
 
 impl Map {
+    /// Whose shoulder it is: 0 the left, 1 the right.
+    pub(super) fn side_of(&self, shoulder: usize) -> Option<usize> {
+        self.arms.iter().position(|a| a[1] == shoulder)
+    }
     /// Skin and clothes of the torso and legs, which a hand passing by never carries.
     pub(super) fn is_torso(&self, bone: usize) -> bool {
         matches!(self.parts.get(bone), Some(Part::Pelvis | Part::Spine(_) | Part::Neck | Part::Thigh(_) | Part::Calf(_) | Part::Foot(_)))
@@ -569,11 +573,6 @@ fn torso(map: &Map, live: &impl Fn(usize) -> Option<(Q, V)>, p: &Posture, state:
 
 /// Poses the body around the tracked hands. `live` gives a bone of the title's animation.
 pub(super) fn pose(map: &Map, live: impl Fn(usize) -> Option<(Q, V)>, targets: [Option<Target>; 2], p: Option<&Posture>, when: Instant, state: &mut State) -> Option<Posed> {
-    // The sides are told apart by where the shoulders are.
-    let [l, r] = [0, 1].map(|s| live(map.arms[s][1]).map(|b| b.1[0]));
-    if l? >= r? {
-        return None;
-    }
     let dt = state.tick(when);
     if let Some(p) = p {
         state.follow(p, dt);

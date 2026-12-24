@@ -126,7 +126,10 @@ fn capture(base: usize, cam: Matrix, moved: V) -> Option<Frame> {
     let head = axes.map(|axes| axes.map(|a| dot(a, sub(world(cam[3]), world(body[3])))));
     let down = axes.map_or([0.0, 0.0, -1.0], |axes| axes.map(|a| -a[2]));
     let busy = gunplay::step(player, &mut targets, carried.as_ref(), head, down);
-    let supported = apply_two_hand(&mut targets, carried.filter(|c| !busy && gunplay::is_gun(c.handle)).map(|c| c.hold), stance);
+    let supported = apply_two_hand(&mut targets, carried.filter(|c| !busy && gunplay::is_gun(c.handle)).map(|c| {
+        let back = scale(qrot(c.hold.turn, [1.0, 0.0, 0.0]), gunplay::pumped());
+        Hold { support: sub(c.hold.support, back), ..c.hold }
+    }), stance);
     gunplay::hold_pose(carried.as_ref(), supported, vr::controller_state().right_trigger);
     vr::set_melee_in_hand(carried.is_some_and(|c| gunplay::is_melee(c.handle)));
     if let Some(c) = &carried {
@@ -893,7 +896,13 @@ fn plan_with_fists(
             return None;
         }
         let old = joints.map(position);
-        let side = usize::from(old[0][0] > 0.);
+        // LarpCity VR: by name; or against the other shoulder, for with the torso turned both
+        // can be on one side of the body's middle.
+        let side = posed.and_then(|(m, _)| m.side_of(s)).unwrap_or_else(|| {
+            let across = |arm: &Arm| index(arm.joints[0]).map(|i| poses[i][4]);
+            let other = rig.iter().find(|a| a.joints[0] != s).and_then(across);
+            usize::from(old[0][0] > other.unwrap_or(0.0))
+        });
         if sides[side] {
             return None;
         }
@@ -913,6 +922,7 @@ fn plan_with_fists(
             chain: old,
             from: old[2],
             to: new[2],
+            goal: goal.wrist,
             rotation: goal.rotation,
             delta: turns[2],
             bones: [0; 64],
@@ -1302,12 +1312,22 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
             vr::unarmed_fist_levels(),
             map.zip(posed.as_ref()),
             &mut wrists,
-        )?;
+        )
+        .or_else(|| {
+            static UNPOSED: AtomicUsize = AtomicUsize::new(0);
+            let n = UNPOSED.fetch_add(1, Relaxed);
+            if n < 10 || n % 300 == 0 {
+                let shoulders = cache.rig.each_ref().map(|a| live(a.joints[0]).map(|b| b.1));
+                vr::log_msg(&format!("vr: arms left to the title ({n}) body={} shoulders={shoulders:.2?}", posed.is_some()));
+            }
+            None
+        })?;
         // The rig's arms come in the order found; the fingers are left, right.
         let mut hands = [usize::MAX; 2];
         for arm in &cache.rig {
             let shoulder = usize::try_from(indices[arm.joints[0]]).ok().and_then(|i| poses.get(i));
-            hands[usize::from(shoulder.is_some_and(|b| b[4] > 0.0))] = arm.joints[2];
+            let side = cache.body.as_ref().and_then(|m| m.side_of(arm.joints[0]));
+            hands[side.unwrap_or(usize::from(shoulder.is_some_and(|b| b[4] > 0.0)))] = arm.joints[2];
         }
         let index = |i: usize| indices.get(i).and_then(|&v| usize::try_from(v).ok());
         gunplay::pose_fingers(&cache.fingers, hands, index, &mut changes);
@@ -1416,6 +1436,7 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
     let guard = unsafe { apply(s, frame, main && (!known || DATA.load(Acquire) != data)) }?;
     let count = COUNT.fetch_add(1, Relaxed);
     if count % 600 == 0 {
+        vr::log_msg(&format!("vr: arm posed {} ms after its camera", frame.when.elapsed().as_millis()));
         vr::log_msg(&format!(
             "vr: skeletal IK active palettes={} left={} right={} changed_bones={}",
             count + 1,
@@ -1776,6 +1797,7 @@ mod tests {
         let key = (1, 2, 3, 4, 5);
         let start = Instant::now();
         let mut w = Wrist {
+            goal: [0.; 3],
             chain: [[0.; 3]; 3],
             from: [0.2, 0.4, 1.2],
             to: [0.1, 0.5, 1.3],
@@ -1817,6 +1839,7 @@ mod tests {
     #[test]
     fn attachment_preserves_sector_and_offsets_on_a_rotated_actor() {
         let w = Wrist {
+            goal: [0.; 3],
             chain: [[0.; 3]; 3],
             from: [0., 0., 1.],
             to: [0.1, 0., 1.2],
@@ -2166,6 +2189,8 @@ struct Wrist {
     chain: [V; 3],
     from: V,
     to: V,
+    /// Where the controller had it; `to` differs only out of the arm's reach.
+    goal: V,
     rotation: Q,
     delta: Q,
     bones: [u64; 64],
@@ -2676,10 +2701,22 @@ impl Wrist {
             // Far from any prop, so nothing is measured or learned against it.
             from: [0.0, 0.0, -100.0],
             to: goal.wrist,
+            goal: goal.wrist,
             rotation: goal.rotation,
             delta: [0.0, 0.0, 0.0, 1.0],
             bones,
             worn: [0; 64],
+        }
+    }
+
+    /// The same hand where a newer camera has the controller.
+    fn moved_to(&self, t: Target) -> Self {
+        Self {
+            to: add(t.wrist, sub(self.to, self.goal)),
+            goal: t.wrist,
+            rotation: t.rotation,
+            delta: qnorm(qmul(qmul(t.rotation, conj(self.rotation)), self.delta)),
+            ..self.clone()
         }
     }
 
@@ -2834,6 +2871,23 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         let n = STOOD_IN.fetch_add(1, Relaxed);
         if n < 20 || n % 1000 == 0 {
             vr::log_msg(&format!("vr: weapon follows the controller without the arm's pose ({n}) handle={handle:08x} bone={bone}"));
+        }
+    }
+    // LarpCity VR: the title asks for the weapon's place after the new camera but before the
+    // arm is posed for it. With the pose of the camera before, the weapon would bob in the still
+    // hand by as much as the view moved since.
+    if vr::weapon_sync() != 0 {
+        for (side, w) in wrists.iter_mut().enumerate() {
+            let (Some(w), Some(t)) = (w, frame.targets[side]) else { continue };
+            if w.player == player && frame.when > w.when && w.when.elapsed() < Duration::from_millis(300) {
+                static LATE: AtomicUsize = AtomicUsize::new(0);
+                let n = LATE.fetch_add(1, Relaxed);
+                if n < 5 || n % 3000 == 0 {
+                    let mm = length(sub(t.wrist, w.motion.goal)) * 1000.0;
+                    vr::log_msg(&format!("vr: weapon asked before the arm's pose ({n}) side={side} pose_ms={} camera_ms={} apart_mm={mm:.1}", w.when.elapsed().as_millis(), frame.when.elapsed().as_millis()));
+                }
+                w.motion = w.motion.moved_to(t);
+            }
         }
     }
     for (side, wrist) in wrists.iter().enumerate() {
