@@ -1,0 +1,950 @@
+//! Weapon hands and the manual reload (LarpCity VR).
+//!
+//! From dariulone/VI-vr-port (GPL-3.0-or-later): the finger angles per weapon
+//! (`weapon_poses.txt`) and how they are put on a hand (crates/vr-runtime/src/vrik.rs), the
+//! title's ammunition and sound entry points (vi-vr-proxy/src/reload_hooks.rs), the weapon slot
+//! table, and how a magazine lies in the hand (vi-vr-proxy/src/vrik_hooks.rs).
+//!
+//! The reload itself is written for this project: a magazine slides on a straight rail between
+//! the mouth of its well and its seat. It uses nothing of that port's `reload_physics.rs`,
+//! which its author took from another game.
+use super::*;
+use larp_gpu::vr::VrControllerState;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Four angles for each finger, thumb first, in degrees.
+pub type Fingers = [[f32; 4]; 5];
+
+pub struct Spec {
+    pub name: &'static str,
+    /// A magazine that is pushed in from below, straight or rocking.
+    box_magazine: bool,
+    pistol: bool,
+    grip: Fingers,
+    support: Fingers,
+    magazine: Fingers,
+    rack: Fingers,
+}
+
+fn parse_specs(text: &'static str) -> HashMap<u32, Spec> {
+    let fingers = |s: &str| -> Option<Fingers> {
+        let v: Vec<f32> = s.split_whitespace().map_while(|v| v.parse().ok()).collect();
+        (v.len() == 20).then(|| std::array::from_fn(|f| std::array::from_fn(|k| v[f * 4 + k])))
+    };
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|line| {
+            let c: Vec<&str> = line.split('|').collect();
+            let [hash, name, kind, load, _ahead, grip, support, magazine, rack] = c[..] else { return None };
+            Some((
+                u32::from_str_radix(hash, 16).ok()?,
+                Spec {
+                    name,
+                    box_magazine: matches!(load, "Linear" | "Hinge"),
+                    pistol: kind == "Handgun",
+                    grip: fingers(grip)?,
+                    support: fingers(support)?,
+                    magazine: fingers(magazine)?,
+                    rack: fingers(rack)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn spec(hash: u32) -> Option<&'static Spec> {
+    static SPECS: OnceLock<HashMap<u32, Spec>> = OnceLock::new();
+    SPECS.get_or_init(|| parse_specs(include_str!("weapon_poses.txt"))).get(&hash)
+}
+
+// ---- The reload, in the weapon's frame (+X muzzle, +Y left, +Z up) ----
+
+/// Where a weapon's moving parts rest.
+#[derive(Clone, Copy, Debug)]
+pub struct Mech {
+    seat: V,
+    /// From the well's mouth to the seat.
+    up: V,
+    travel: f32,
+    slide: Option<V>,
+    pistol: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mag {
+    Seated,
+    /// Let go of: when, and its pose then.
+    Falling(Instant, Q, V),
+    Out,
+    Hand,
+    /// In the well: 0 at the mouth, 1 seated.
+    Rail(f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reload {
+    mag: Mag,
+    /// Loaded, but no round in the chamber yet.
+    rack: bool,
+    on_slide: bool,
+    /// The weapon's bones were moved: from now on their rest is written too.
+    touched: bool,
+    was_trigger: bool,
+    was_button: bool,
+}
+impl Default for Reload {
+    fn default() -> Self {
+        Self { mag: Mag::Seated, rack: false, on_slide: false, touched: false, was_trigger: false, was_button: false }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Input {
+    now: Instant,
+    /// The left wrist in the weapon's frame.
+    left: Option<(V, Q)>,
+    at_belt: bool,
+    trigger: f32,
+    button: bool,
+    clip: i32,
+    total: i32,
+    max: i32,
+    down: V,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    Eject,
+    Take,
+    Enter,
+    Seat,
+    Rack,
+    Fill,
+}
+
+#[derive(Debug, Default)]
+struct Output {
+    events: Vec<Event>,
+    /// Turn, place and scale of the magazine.
+    mag: Option<(Q, V, f32)>,
+    slide: f32,
+    /// The left wrist, held to a magazine in the well.
+    left: Option<(V, Q)>,
+    busy: bool,
+}
+
+const UNTURNED: Q = [0.0, 0.0, 0.0, 1.0];
+
+/// The turn whose first axis is `x` and whose second lies toward `y`.
+fn frame(x: V, y: V) -> Q {
+    let x = unit(x).unwrap_or([1.0, 0.0, 0.0]);
+    let z = unit(cross(x, y)).unwrap_or([0.0, 0.0, 1.0]);
+    qfrom_columns(x, cross(z, x), z)
+}
+
+/// How a magazine lies in the left hand (+X fingers, +Y thumb, +Z out of the palm): its turn
+/// and the place of its seat point.
+fn in_hand(m: &Mech) -> (Q, V) {
+    let (up, left, base, along) = if m.pistol {
+        // Standing on the palm.
+        ([0.263, 0.0, 0.965], [0.0, 1.0, 0.0], [0.060, 0.002, 0.018], m.travel + 0.005)
+    } else {
+        // Held round its body.
+        ([0.288, 0.958, 0.0], [0.0, 0.0, -1.0], [0.056, 0.0, 0.020], m.travel * 0.5)
+    };
+    let up = unit(up).unwrap_or(up);
+    (qmul(frame(up, left), conj(frame(m.up, [0.0, 1.0, 0.0]))), add(base, scale(up, along)))
+}
+
+impl Reload {
+    fn step(&mut self, m: &Mech, i: &Input) -> Output {
+        let mut out = Output::default();
+        let squeeze = i.trigger >= if self.was_trigger { 0.25 } else { 0.5 };
+        let (pressed, button) = (squeeze && !self.was_trigger, i.button && !self.was_button);
+        (self.was_trigger, self.was_button) = (squeeze, i.button);
+        let (turn, off) = in_hand(m);
+        let carried = i.left.map(|(p, q)| (qnorm(qmul(q, turn)), add(p, qrot(q, off))));
+
+        if button {
+            if self.rack {
+                self.rack = false;
+                out.events.extend([Event::Rack, Event::Fill]);
+            } else if self.mag == Mag::Seated && i.max > 0 {
+                self.mag = Mag::Falling(i.now, UNTURNED, sub(m.seat, scale(m.up, m.travel)));
+                self.touched = true;
+                out.events.push(Event::Eject);
+            }
+        }
+        match self.mag {
+            Mag::Falling(..) | Mag::Out if pressed && i.at_belt && i.left.is_some() && i.total > i.clip.max(0) => {
+                self.mag = Mag::Hand;
+                out.events.push(Event::Take);
+            }
+            Mag::Falling(at, ..) if i.now.saturating_duration_since(at) > Duration::from_millis(700) => self.mag = Mag::Out,
+            _ => {}
+        }
+        if let (Mag::Hand | Mag::Rail(_), Some((q, p))) = (self.mag, carried) {
+            let d = sub(p, m.seat);
+            let along = dot(d, m.up);
+            let aside = length(sub(d, scale(m.up, along)));
+            let upright = dot(qrot(q, m.up), m.up);
+            let ahead = qrot(q, [1.0, 0.0, 0.0])[0];
+            let railed = matches!(self.mag, Mag::Rail(_));
+            let fits = if railed {
+                aside < 0.10 && along > -m.travel - 0.07
+            } else {
+                aside < 0.04 && (-m.travel - 0.035..0.02).contains(&along) && upright > 0.77 && ahead > 0.3
+            };
+            if !squeeze {
+                self.mag = match self.mag {
+                    Mag::Rail(t) => Mag::Falling(i.now, UNTURNED, sub(m.seat, scale(m.up, (1.0 - t) * m.travel))),
+                    _ => Mag::Falling(i.now, q, p),
+                };
+            } else if fits {
+                if !railed {
+                    out.events.push(Event::Enter);
+                }
+                let t = (1.0 + along / m.travel).clamp(0.0, 1.0);
+                self.mag = Mag::Rail(t);
+                if t >= 0.92 {
+                    self.mag = Mag::Seated;
+                    out.events.push(Event::Seat);
+                    if i.clip > 0 || m.slide.is_none() {
+                        out.events.push(Event::Fill);
+                    } else {
+                        self.rack = true;
+                    }
+                }
+            } else {
+                self.mag = Mag::Hand;
+            }
+        } else if matches!(self.mag, Mag::Hand | Mag::Rail(_)) {
+            self.mag = Mag::Out;
+        }
+        // The slide waits at the back with an empty chamber: draw it and let go.
+        let near_slide = m.slide.zip(i.left).is_some_and(|(s, (p, q))| {
+            let palm = add(p, qrot(q, LEFT_PALM));
+            off_segment(palm, add(s, [-0.10, 0.0, 0.01]), add(s, [0.05, 0.0, 0.01])) < 0.10
+        });
+        if self.rack && pressed && near_slide {
+            self.on_slide = true;
+        } else if self.on_slide && !squeeze {
+            self.on_slide = false;
+            if self.rack {
+                self.rack = false;
+                out.events.extend([Event::Rack, Event::Fill]);
+            }
+        }
+        self.on_slide &= self.rack || squeeze;
+
+        let empty = self.rack || i.clip == 0;
+        out.slide = if m.slide.is_some() && empty { 1.0 } else { 0.0 };
+        out.mag = match self.mag {
+            Mag::Seated => self.touched.then_some((UNTURNED, m.seat, 1.0)),
+            Mag::Out => Some((UNTURNED, m.seat, 0.0)),
+            Mag::Falling(at, q, p) => {
+                let t = i.now.saturating_duration_since(at).as_secs_f32();
+                Some((qmul(turn_about([0.0, 1.0, 0.0], t * 200.0), q), add(p, scale(i.down, 4.905 * t * t)), 1.0))
+            }
+            Mag::Hand => carried.map(|(q, p)| (q, p, 1.0)),
+            Mag::Rail(t) => {
+                let p = sub(m.seat, scale(m.up, (1.0 - t) * m.travel));
+                let hand = conj(turn);
+                out.left = Some((sub(p, qrot(hand, off)), hand));
+                Some((UNTURNED, p, 1.0))
+            }
+        };
+        out.busy = matches!(self.mag, Mag::Hand | Mag::Rail(_)) || self.on_slide;
+        out
+    }
+}
+
+// ---- The title ----
+
+const GET_WEAPON: usize = 0x0523_F870;
+const SET_CLIP: usize = 0x00DF_A360;
+const PLAY_SOUND: usize = 0x004A_75B0;
+const GET_WEAPON_SLOTS: usize = 0x050E_1520;
+const OBJECT_POOL: usize = 0x0ABB_E2E8;
+
+fn heap(p: usize) -> bool {
+    p >= 0x1_0000_0000 && p >> 47 == 0 && p % 8 == 0
+}
+
+/// The title's name hash of the weapon object in hand, from the player's weapon slots.
+fn weapon_hash(player: usize, entity: usize) -> Option<u32> {
+    let base = BASE.load(Acquire);
+    let handle = read::<u32>(player + 0x9c)?;
+    if base == 0 || handle & 0x003E_0000 != 0x0006_0000 {
+        return None;
+    }
+    // SAFETY: the title's own table lookup by handle, at its address in the one supported
+    // build (`BASE` is set for that build only).
+    let slots = unsafe { std::mem::transmute::<usize, extern "system" fn(u32) -> usize>(base + GET_WEAPON_SLOTS) }(handle);
+    let pool = read::<usize>(base + OBJECT_POOL).filter(|&p| heap(p))?;
+    let (storage, size) = (read::<usize>(pool)?, read::<u32>(pool + 8)? as usize);
+    if !heap(slots) || size < 0x80 {
+        return None;
+    }
+    (0..32).find_map(|s| {
+        let item = read::<usize>(slots + 136 + s * 40).filter(|&p| heap(p))?;
+        let object = (read::<u32>(item + 24)? & 0x1_FFFF) as usize;
+        let hash = read::<u32>(item + 40)?;
+        (object != 0x1_FFFF && storage + object * size == entity && hash != 0).then_some(hash)
+    })
+}
+
+/// A weapon's ammunition: the weapon, its slot, rounds in it, rounds in all, and its capacity.
+#[derive(Clone, Copy, Debug)]
+struct Ammo {
+    weapon: usize,
+    slot: u32,
+    clip: i32,
+    total: i32,
+    max: i32,
+}
+
+fn ammo(handle: u32) -> Option<Ammo> {
+    let base = BASE.load(Acquire);
+    if base == 0 || handle == 0 {
+        return None;
+    }
+    // SAFETY: as in `weapon_hash`.
+    let weapon = unsafe { std::mem::transmute::<usize, extern "system" fn(u32) -> usize>(base + GET_WEAPON) }(handle);
+    if !heap(weapon) || read::<u8>(weapon + 4555)? & 2 == 0 {
+        return None;
+    }
+    let slot = read::<u32>(weapon + 824)?;
+    let slots = read::<usize>(weapon + 808).filter(|&p| heap(p))?;
+    if slot >= u32::from(read::<u16>(weapon + 816)?).min(32) {
+        return None;
+    }
+    let [clip, total] = read::<[i32; 2]>(slots + slot as usize * 20 + 12)?;
+    Some(Ammo { weapon, slot, clip: clip.max(0), total: total.max(0), max: read::<i32>(weapon + 4512)?.clamp(1, 200) })
+}
+
+fn set_clip(a: &Ammo, rounds: i32) {
+    let base = BASE.load(Acquire);
+    let rounds = rounds.min(a.total).clamp(0, a.max) as u32;
+    // SAFETY: the title's own setter on the weapon it just returned, on its game thread.
+    let set = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u32, u32)>(base + SET_CLIP) };
+    set(a.weapon, rounds, a.slot);
+    // Loaded by hand: the weapon leaves its "empty" state.
+    if rounds > 0 && region(a.weapon + 0x1058, 0x180, true) {
+        // SAFETY: committed, writable bytes of that weapon.
+        unsafe {
+            ((a.weapon + 0x1058) as *mut u8).write(0);
+            ((a.weapon + 0x11C9) as *mut u8).write(0);
+        }
+    }
+    vr::log_msg(&format!("vr: reload clip {} -> {rounds} of {} (total {})", a.clip, a.max, a.total));
+}
+
+fn play(a: &Ammo, event: Event) {
+    // The title's own pistol reload sounds.
+    let sound: u64 = match event {
+        Event::Eject => 0xFFFF_FFFF_001B_4496,
+        Event::Take => 0xFFFF_FFFF_001B_444E,
+        Event::Enter => 0xFFFF_FFFF_001B_441E,
+        Event::Seat => 0xFFFF_FFFF_001B_4436,
+        Event::Rack => 0xFFFF_FFFF_001B_45DE,
+        Event::Fill => return,
+    };
+    let base = BASE.load(Acquire);
+    // SAFETY: the title's own call on the weapon's sound entity; it fills missing parameters.
+    let start = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64, usize, usize) -> u64>(base + PLAY_SOUND) };
+    start(a.weapon + 848, sound, 0, 0);
+}
+
+/// A bone the reload moves: its place in the skeleton's buffer and its rest pose.
+type Moved = (usize, Bone);
+
+struct Parts {
+    skeleton: usize,
+    buffer: usize,
+    mag: Vec<Moved>,
+    mag_at: V,
+    slide: Vec<Moved>,
+}
+
+/// The weapon in hand, as far as the reload needs it.
+struct Gun {
+    entity: usize,
+    handle: u32,
+    model: u32,
+    hash: Option<u32>,
+    mech: Option<Mech>,
+    parts: Option<Parts>,
+}
+static GUN: Mutex<Option<Gun>> = Mutex::new(None);
+/// What the weapon's bones should show: magazine, slide, and until when the slide is written.
+static SHOWN: Mutex<Option<(usize, Option<(Q, V, f32)>, f32, Instant)>> = Mutex::new(None);
+
+struct Named {
+    part: usize,
+    name: String,
+}
+
+/// All bones in the order of the skeleton's own tables.
+fn named_bones(skeleton: usize, parts: usize) -> Option<Vec<Named>> {
+    let mut all = Vec::new();
+    for part in 0..parts {
+        let data = read::<usize>(skeleton + 24 + 8 * part).filter(|&d| heap(d))?;
+        let count = read::<u16>(data + 0x6c)? as usize;
+        let bones = read::<usize>(data + 0x28)?;
+        if count > 512 {
+            return None;
+        }
+        for bone in 0..count {
+            let name = read::<usize>(bones + bone * 0x50 + 0x30).and_then(read_name).unwrap_or_default();
+            all.push(Named { part, name: name.to_ascii_lowercase() });
+        }
+    }
+    Some(all)
+}
+
+fn find_parts(skeleton: usize, parts: usize) -> Option<Parts> {
+    let names = named_bones(skeleton, parts)?;
+    let buffer = read::<usize>(skeleton)?;
+    let [_, total, active] = read::<[u32; 3]>(skeleton + 0x1d0)?.map(|v| v as usize);
+    let first = buffer + 0x30 + active * 48;
+    let table = first + active * 48;
+    if !region(first, active * 48, true) || !region(table, total * 4, false) {
+        return None;
+    }
+    let map = |i: usize| read::<i16>(table + 2 * i).and_then(|v| usize::try_from(v).ok()).filter(|&v| v < active);
+    let parents: Vec<Option<usize>> =
+        (0..total).map(|i| read::<i16>(table + 2 * total + 2 * i).and_then(|v| usize::try_from(v).ok())).collect();
+    let tree = |socket: &str, part: &str, loose: &[&str]| -> (Vec<Moved>, Option<V>) {
+        let parts: Vec<usize> = names.iter().filter(|n| n.name == part).map(|n| n.part).collect();
+        let own = |i: usize| names.get(i).is_some_and(|n| n.name == socket || parts.contains(&n.part) || loose.contains(&n.name.as_str()));
+        let belongs = |mut i: usize| {
+            (0..32).any(|_| {
+                if own(i) {
+                    return true;
+                }
+                match parents.get(i).copied().flatten().filter(|&p| p != i) {
+                    Some(p) => i = p,
+                    None => return false,
+                }
+                false
+            })
+        };
+        let mut bones = Vec::new();
+        let mut root = None;
+        for i in (0..total.min(names.len())).filter(|&i| belongs(i)) {
+            let Some(at) = map(i).map(|m| first + m * 48) else { continue };
+            let Some(bone) = read::<Bone>(at).filter(|b| b.iter().all(|v| v.is_finite())) else { continue };
+            if root.is_none() || names[i].name == socket {
+                root = Some(position(bone));
+            }
+            bones.push((at, bone));
+        }
+        (bones, root)
+    };
+    let (mag, mag_at) = tree("wap_mag", "aap_mag", &[]);
+    let (mut slide, _) = tree("wap_slide", "aap_slide", &[]);
+    if slide.is_empty() {
+        slide = tree("wap_bolt", "aap_bolt", &["wpn_anim_bolt"]).0;
+    }
+    vr::log_msg(&format!("vr: reload bones total={total} active={active} magazine={} at={mag_at:.3?} slide={}", mag.len(), slide.len()));
+    Some(Parts { skeleton, buffer, mag, mag_at: mag_at?, slide })
+}
+
+/// Places of a weapon's moving parts from its named points.
+fn mech(points: &[Point], pistol: bool) -> Option<Mech> {
+    let find = |n: &str| points.iter().find(|p| p.name == n).and_then(|p| Some(add(part_origin(points, p.part, 0)?, p.at)));
+    let seat = find("wap_mag").or_else(|| find("wpn_loc_mag"))?;
+    let mouth = find("wap_magwell").unwrap_or_else(|| add(seat, [-0.02, 0.0, -0.09]));
+    let way = sub(seat, mouth);
+    // A socket at the seat itself says nothing about the well.
+    let (up, travel) = if length(way) > 0.03 && way[2] > 0.0 { (unit(way)?, length(way)) } else { ([0.0, 0.0, 1.0], 0.09) };
+    let slide = find("wap_slide").or_else(|| find("wap_bolt"));
+    Some(Mech { seat, up, travel: travel.clamp(0.055, 0.18), slide, pistol })
+}
+
+/// Called from the attachment hook for the weapon in the right hand.
+pub(super) fn note(player: usize, entity: usize, handle: u32, model: u32) {
+    if vr::manual_reload() == 0 && vr::weapon_fingers() == 0 {
+        return;
+    }
+    let mut gun = GUN.lock().unwrap_or_else(|e| e.into_inner());
+    if !gun.as_ref().is_some_and(|g| g.entity == entity && g.handle == handle && g.model == model) {
+        let hash = weapon_hash(player, entity);
+        let spec = hash.and_then(spec);
+        let skeleton = find_skeleton(entity);
+        let mech = spec
+            .filter(|s| s.box_magazine)
+            .zip(skeleton.as_ref())
+            .and_then(|(s, (_, at, n))| mech(&read_points(*at, *n), s.pistol));
+        let parts = mech.and(skeleton).and_then(|(_, at, n)| find_parts(at, n));
+        vr::log_msg(&format!(
+            "vr: gunplay weapon model={model:08x} hash={hash:08x?} name={} ammo={:?} mech={mech:.3?} parts={}",
+            spec.map_or("unknown", |s| s.name), ammo(handle), parts.is_some(),
+        ));
+        *gun = Some(Gun { entity, handle, model, hash, mech, parts });
+    }
+    drop(gun);
+    let skeleton = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.parts.as_ref()).map(|p| p.skeleton);
+    if let Some(s) = skeleton {
+        show(s);
+    }
+}
+
+/// Puts the magazine and the slide where the reload has them. Called for every skeleton.
+pub(super) fn show(skeleton: usize) {
+    let Some((at, mag, slide, until)) = *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    if at != skeleton {
+        return;
+    }
+    let gun = GUN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((parts, m)) = gun.as_ref().and_then(|g| g.parts.as_ref().zip(g.mech)) else { return };
+    if parts.skeleton != skeleton || read::<usize>(skeleton) != Some(parts.buffer) {
+        return;
+    }
+    let put = |(to, rest): &Moved, turn: Q, from: V, place: V, size: f32| {
+        let mut b = *rest;
+        b[..4].copy_from_slice(&qnorm(qmul(turn, orientation(*rest))));
+        b[4..7].copy_from_slice(&add(place, qrot(turn, sub(position(*rest), from))));
+        b[8..11].iter_mut().for_each(|v| *v *= size);
+        if region(*to, 48, true) {
+            // SAFETY: a bone of the live weapon skeleton whose buffer was just compared.
+            unsafe { (*to as *mut Bone).write_unaligned(b) };
+        }
+    };
+    if let Some((turn, place, size)) = mag {
+        let place = add(parts.mag_at, sub(place, m.seat));
+        parts.mag.iter().for_each(|b| put(b, turn, parts.mag_at, place, size));
+    }
+    if slide > 0.0 || Instant::now() < until {
+        let back = [-slide * if m.pistol { 0.048 } else { 0.068 }, 0.0, 0.0];
+        parts.slide.iter().for_each(|b| put(b, UNTURNED, [0.0; 3], back, 1.0));
+    }
+}
+
+/// Finger poses wanted now, left and right, and since when.
+static HANDS: Mutex<[Option<(Fingers, Instant)>; 2]> = Mutex::new([None, None]);
+/// Set while the title's own reload has to stay away.
+static BY_HAND: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+
+static NO_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Without its callback the title's reload would run beside this one.
+pub fn disable_reload() {
+    NO_RELOAD.store(true, Release);
+}
+
+/// Whether the title's own reload of `player` is replaced now.
+pub fn blocks_reload(player: usize) -> bool {
+    (*BY_HAND.lock().unwrap_or_else(|e| e.into_inner()))
+        .is_some_and(|(p, at)| p == player && at.elapsed() < Duration::from_millis(500))
+}
+
+/// One step per camera: reload, magazine in hand and finger poses. Returns whether the left
+/// hand is taken by the reload.
+pub(super) fn step(player: usize, targets: &mut [Option<Target>; 2], carried: Option<&Carried>, head: Option<V>, down: V) -> bool {
+    static STATES: Mutex<Vec<(u32, Reload)>> = Mutex::new(Vec::new());
+    let quiet = || {
+        *BY_HAND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        false
+    };
+    let known = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| {
+        carried.filter(|c| c.handle == g.handle)?;
+        Some((g.handle, g.model, g.mech, g.parts.as_ref().map(|p| p.skeleton)))
+    });
+    let (Some(carried), Some(right), Some((handle, model, Some(mech), Some(skeleton)))) = (carried, targets[1], known) else {
+        return quiet();
+    };
+    let Some(ammo) = (vr::manual_reload() != 0 && !NO_RELOAD.load(Acquire)).then(|| ammo(handle)).flatten() else {
+        *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return quiet();
+    };
+    *BY_HAND.lock().unwrap_or_else(|e| e.into_inner()) = Some((player, Instant::now()));
+    vr::set_reload_owns_b();
+    // The weapon in the actor's frame.
+    let turn = qnorm(qmul(right.rotation, carried.hold.turn));
+    let origin = add(right.wrist, qrot(right.rotation, carried.hold.origin));
+    let inward = |v: V| qrot(conj(turn), v);
+    let left = targets[0].map(|t| (inward(sub(t.wrist, origin)), qnorm(qmul(conj(turn), t.rotation))));
+    let at_belt = targets[0].zip(head).is_some_and(|(t, h)| {
+        let d = sub(add(t.wrist, qrot(t.rotation, LEFT_PALM)), h);
+        (-0.95..-0.42).contains(&d[2]) && d[0].hypot(d[1]) < 0.42
+    });
+    let cs: VrControllerState = vr::controller_state();
+    let input = Input {
+        now: Instant::now(),
+        left,
+        at_belt,
+        trigger: cs.left_trigger,
+        button: cs.b,
+        clip: ammo.clip,
+        total: ammo.total,
+        max: ammo.max,
+        down: inward(down),
+    };
+    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let i = states.iter().position(|(m, _)| *m == model).unwrap_or_else(|| {
+        states.push((model, Reload::default()));
+        states.len() - 1
+    });
+    let state = &mut states[i].1;
+    let out = state.step(&mech, &input);
+    for &event in &out.events {
+        vr::log_msg(&format!("vr: reload {event:?} model={model:08x} left={left:.3?}"));
+        play(&ammo, event);
+        match event {
+            Event::Eject => set_clip(&ammo, ammo.clip.min(1)),
+            Event::Fill => set_clip(&ammo, ammo.max),
+            _ => {}
+        }
+    }
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let until = match *shown {
+        Some((s, _, slide, until)) if s == skeleton && slide <= out.slide => until,
+        _ => Instant::now() + Duration::from_millis(250),
+    };
+    *shown = Some((skeleton, out.mag, out.slide, until));
+    drop(shown);
+    if let Some((p, q)) = out.left {
+        targets[0] = Some(Target { wrist: add(origin, qrot(turn, p)), rotation: qnorm(qmul(turn, q)) });
+    }
+    if out.busy {
+        let hash = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| g.hash);
+        if let Some(s) = hash.and_then(spec) {
+            let pose = if state.on_slide { s.rack } else { s.magazine };
+            HANDS.lock().unwrap_or_else(|e| e.into_inner())[0] = Some((pose, Instant::now()));
+        }
+    }
+    out.busy
+}
+
+/// The poses of a hand on the weapon: the right one on its grip, the left one on its support.
+pub(super) fn hold_pose(carried: Option<&Carried>, supported: bool, trigger: f32) {
+    let hash = GUN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|g| {
+        carried.filter(|c| c.handle == g.handle)?;
+        g.hash
+    });
+    let Some(s) = hash.and_then(spec) else { return };
+    let mut hands = HANDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut grip = s.grip;
+    let pull = ((trigger - 0.05) / 0.95).clamp(0.0, 1.0);
+    for (joint, deg) in [(1, 10.0), (2, 18.0), (3, 12.0)] {
+        grip[1][joint] += deg * pull;
+    }
+    hands[1] = Some((grip, Instant::now()));
+    if supported {
+        hands[0] = Some((s.support, Instant::now()));
+    }
+}
+
+// ---- Fingers ----
+
+/// A hand's fingers in the player's skeleton: their bones from the root on, and every bone
+/// below them with its rest pose relative to its parent.
+pub struct FingerRig {
+    chains: [Vec<usize>; 5],
+    below: Vec<(usize, usize, Q, V)>,
+}
+
+/// `names` are the skeleton's bone names, `rest` the inverses of their rest matrices.
+fn finger_rig(side: usize, names: &[String], parents: &[i16], rest: &[(Q, V)]) -> Option<FingerRig> {
+    let letter = ["l", "r"][side];
+    let chains: [Vec<usize>; 5] = std::array::from_fn(|f| {
+        (0..4).map_while(|j| names.iter().position(|n| *n == format!("skel_{letter}_finger{f}{j}"))).collect()
+    });
+    if chains.iter().any(|c| c.len() < 2) {
+        return None;
+    }
+    let mut inside = vec![false; names.len()];
+    let mut below = Vec::new();
+    for i in 0..names.len() {
+        let Some(p) = usize::try_from(parents[i]).ok().filter(|&p| p < i) else { continue };
+        if inside[p] || chains.iter().any(|c| c[0] == i) {
+            inside[i] = true;
+            let ((pq, pp), (q, at)) = (rest[p], rest[i]);
+            below.push((i, p, qnorm(qmul(conj(pq), q)), qrot(conj(pq), sub(at, pp))));
+        }
+    }
+    Some(FingerRig { chains, below })
+}
+
+/// Reads the finger bones of the player's skeleton.
+pub(super) fn read_finger_rigs(data: usize, parents: &[i16]) -> [Option<FingerRig>; 2] {
+    let read_all = || -> Option<(Vec<String>, Vec<(Q, V)>)> {
+        let (bones, inverse) = (read::<usize>(data + 0x28)?, read::<usize>(data + 0x30)?);
+        let n = parents.len().min(read::<u16>(data + 0x6c)? as usize);
+        let mut names = Vec::with_capacity(n);
+        let mut rest = Vec::with_capacity(n);
+        for i in 0..n {
+            names.push(read::<usize>(bones + i * 0x50 + 0x30).and_then(read_name).unwrap_or_default().to_ascii_lowercase());
+            let m = read::<[f32; 16]>(inverse + i * 64)?;
+            // The inverse's columns are the bone's axes.
+            let axis = |k: usize| unit([m[k], m[4 + k], m[8 + k]]).unwrap_or([0.0; 3]);
+            rest.push((qfrom_columns(axis(0), axis(1), axis(2)), rest_place(&m)));
+        }
+        Some((names, rest))
+    };
+    let Some((names, rest)) = read_all() else { return [None, None] };
+    let rigs = [0, 1].map(|side| finger_rig(side, &names, &parents[..names.len()], &rest));
+    vr::log_msg(&format!("vr: finger rig bones={} left={} right={}", names.len(), rigs[0].is_some(), rigs[1].is_some()));
+    rigs
+}
+
+/// Bends one finger to `angles`: each bone is turned the short way to its absolute direction.
+/// `turned(j, pivot, turn)` moves what hangs on bone `j`.
+fn bend(right_hand: bool, thumb: bool, axes: [V; 3], chain: &mut [(V, Q)], angles: [f32; 4], mut turned: impl FnMut(usize, V, Q)) {
+    let [fwd, up, right] = axes;
+    let palm = if right_hand { scale(right, -1.0) } else { right };
+    let along = |parts: [(V, f32); 3]| parts.iter().fold([0.0; 3], |s, (v, k)| add(s, scale(*v, *k)));
+    let deg = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi).to_radians();
+    let mut dirs = Vec::new();
+    if thumb {
+        let (se, ce) = deg(angles[0], 8.0, 58.0).sin_cos();
+        let (sa, ca) = deg(angles[1], -34.0, 44.0).sin_cos();
+        let first = unit(along([(palm, se), (fwd, ca * ce), (up, sa * ce)])).unwrap_or(fwd);
+        let inward = sub(scale(palm, 0.35), scale(up, 0.93));
+        let inward = unit(sub(inward, scale(first, dot(inward, first)))).unwrap_or(scale(up, -1.0));
+        let (a, b) = (deg(angles[2], 0.0, 32.0), deg(angles[3], 0.0, 24.0));
+        dirs.push((0, first));
+        for (j, t) in [(1, a), (2, a + b)] {
+            dirs.push((j, add(scale(first, t.cos()), scale(inward, t.sin()))));
+        }
+    } else {
+        // The first of four bones lies in the palm.
+        let start = usize::from(chain.len() >= 4);
+        let (sa, ca) = deg(angles[0], -22.0, 22.0).sin_cos();
+        let straight = add(scale(fwd, ca), scale(up, sa));
+        let mut sum = 0.0;
+        for k in 0..3 {
+            sum += deg(angles[1 + k], -8.0, 105.0);
+            dirs.push((start + k, add(scale(straight, sum.cos()), scale(palm, sum.sin()))));
+        }
+    }
+    let mut shaft = None;
+    let bones = chain.len();
+    for (j, to) in dirs.into_iter().filter(|(j, _)| *j < bones) {
+        let now = match chain.get(j + 1).map(|c| c.0) {
+            Some(next) => unit(sub(next, chain[j].0)),
+            // The last bone has no next one: it points along the same axis as the one before.
+            None => shaft.map(|s| qrot(chain[j].1, s)),
+        };
+        let Some(now) = now else { continue };
+        shaft = Some(qrot(conj(chain[j].1), now));
+        let Some(q) = qbetween(now, to) else { continue };
+        let pivot = chain[j].0;
+        for (k, (p, r)) in chain.iter_mut().enumerate().skip(j) {
+            if k > j {
+                *p = add(pivot, qrot(q, sub(*p, pivot)));
+            }
+            *r = qnorm(qmul(q, *r));
+        }
+        turned(j, pivot, q);
+    }
+}
+
+/// The poses of all finger bones for a hand at `wrist`.
+fn fingers(rig: &FingerRig, right_hand: bool, wrist: (V, Q), palm_bones: impl Fn(usize) -> Option<(V, Q)>, pose: &Fingers) -> HashMap<usize, (V, Q)> {
+    let mut at: HashMap<usize, (V, Q)> = HashMap::new();
+    for &(i, p, q, v) in &rig.below {
+        let Some((pp, pq)) = at.get(&p).copied().or_else(|| palm_bones(p)) else { continue };
+        at.insert(i, (add(pp, qrot(pq, v)), qnorm(qmul(pq, q))));
+    }
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|v| qrot(wrist.1, v));
+    for (f, bones) in rig.chains.iter().enumerate() {
+        let Some(mut chain) = bones.iter().map(|b| at.get(b).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let mut turns = Vec::new();
+        bend(right_hand, f == 0, axes, &mut chain, pose[f], |j, pivot, q| turns.push((j, pivot, q)));
+        // Nails, pads and knuckle helpers follow the bone they hang on.
+        for (j, pivot, q) in turns {
+            let mut moved = vec![bones[j]];
+            for &(i, p, ..) in &rig.below {
+                if moved.contains(&p) {
+                    moved.push(i);
+                    if !bones.contains(&i) {
+                        if let Some((v, r)) = at.get_mut(&i) {
+                            *v = add(pivot, qrot(q, sub(*v, pivot)));
+                            *r = qnorm(qmul(q, *r));
+                        }
+                    }
+                }
+            }
+        }
+        for (b, pose) in bones.iter().zip(chain) {
+            at.insert(*b, pose);
+        }
+    }
+    at
+}
+
+/// Replaces the animated fingers in `changes` by the weapon poses in force. `index` maps a
+/// bone to its entry; `wrists` are the bones of both hands.
+pub(super) fn pose_fingers(rigs: &[Option<FingerRig>; 2], wrists: [usize; 2], index: impl Fn(usize) -> Option<usize>, changes: &mut [(usize, Bone)]) {
+    static WEIGHT: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+    static LAST: Mutex<[Option<Fingers>; 2]> = Mutex::new([None, None]);
+    if vr::weapon_fingers() == 0 {
+        return;
+    }
+    let wanted = *HANDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut weight = WEIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let places: HashMap<usize, usize> = changes.iter().enumerate().map(|(k, (idx, _))| (*idx, k)).collect();
+    for side in 0..2 {
+        let now = wanted[side].filter(|(_, at)| at.elapsed() < Duration::from_millis(150)).map(|(p, _)| p);
+        weight[side] = (weight[side] + if now.is_some() { 0.15 } else { -0.15 }).clamp(0.0, 1.0);
+        if let Some(to) = now {
+            // Between two poses (support to magazine) the fingers move, they do not jump.
+            last[side] = Some(last[side].filter(|_| weight[side] > 0.2).map_or(to, |from| {
+                std::array::from_fn(|f| std::array::from_fn(|k| from[f][k] + (to[f][k] - from[f][k]) * 0.35))
+            }));
+        }
+        let (Some(rig), Some(pose), true) = (&rigs[side], last[side], weight[side] > 0.01) else { continue };
+        let place = |bone: usize| index(bone).and_then(|i| places.get(&i).copied());
+        let at = |bone: usize| place(bone).map(|k| (position(changes[k].1), orientation(changes[k].1)));
+        let Some(wrist) = at(wrists[side]) else { continue };
+        let posed = fingers(rig, side == 1, wrist, at, &pose);
+        let writes: Vec<(usize, V, Q)> = posed.into_iter().filter_map(|(b, (p, q))| Some((place(b)?, p, q))).collect();
+        for (k, p, q) in writes {
+            let bone = &mut changes[k].1;
+            let (was_p, was_q) = (position(*bone), orientation(*bone));
+            let w = weight[side];
+            let mut next = *bone;
+            next[..4].copy_from_slice(&qblend(was_q, q, w));
+            next[4..7].copy_from_slice(&add(scale(was_p, 1.0 - w), scale(p, w)));
+            if valid(next) {
+                *bone = next;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn near(a: V, b: V, by: f32) {
+        assert!(length(sub(a, b)) < by, "{a:?} != {b:?}");
+    }
+    fn pistol() -> Mech {
+        Mech { seat: [-0.01, 0.0, -0.02], up: unit([0.29, 0.0, 0.957]).unwrap(), travel: 0.10, slide: Some([0.0, 0.0, 0.03]), pistol: true }
+    }
+    fn input(now: Instant) -> Input {
+        Input { now, left: Some(([0.3, 0.3, -0.5], UNTURNED)), at_belt: false, trigger: 0.0, button: false, clip: 5, total: 40, max: 17, down: [0.0, 0.0, -1.0] }
+    }
+    /// The wrist that holds a magazine upright `below` its seat and `aside` of it.
+    fn wrist_for(m: &Mech, below: f32, aside: f32) -> (V, Q) {
+        let (turn, off) = in_hand(m);
+        let q = conj(turn);
+        (sub(add(sub(m.seat, scale(m.up, below)), [0.0, aside, 0.0]), qrot(q, off)), q)
+    }
+
+    #[test]
+    fn every_weapon_has_its_poses() {
+        let all = parse_specs(include_str!("weapon_poses.txt"));
+        assert_eq!(all.len(), 53);
+        assert!(all[&0x362c_337e].pistol && all[&0x362c_337e].box_magazine);
+        assert_eq!(all.values().filter(|s| s.box_magazine).count(), 36);
+    }
+
+    #[test]
+    fn a_magazine_is_dropped_taken_pushed_in_and_the_slide_let_go() {
+        for m in [pistol(), Mech { pistol: false, travel: 0.15, ..pistol() }] {
+            let mut s = Reload::default();
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            // Untouched weapons are left alone.
+            let o = s.step(&m, &input(t0));
+            assert!(o.mag.is_none() && o.slide == 0.0 && !o.busy && o.events.is_empty());
+            // Out, and it falls.
+            let o = s.step(&m, &Input { button: true, clip: 0, ..input(at(20)) });
+            assert_eq!(o.events, [Event::Eject]);
+            let o = s.step(&m, &Input { button: true, clip: 0, ..input(at(220)) });
+            assert!(o.events.is_empty() && o.mag.unwrap().1[2] < m.seat[2] - m.travel * 0.9 - 0.15);
+            let o = s.step(&m, &Input { clip: 0, ..input(at(900)) });
+            assert_eq!(o.mag.unwrap().2, 0.0);
+            // The trigger away from the belt takes nothing; without rounds left neither.
+            s.step(&m, &Input { trigger: 1.0, clip: 0, ..input(at(920)) });
+            assert_eq!(s.mag, Mag::Out);
+            s.step(&m, &Input { clip: 0, ..input(at(940)) });
+            s.step(&m, &Input { trigger: 1.0, at_belt: true, clip: 0, total: 0, ..input(at(960)) });
+            assert_eq!(s.mag, Mag::Out);
+            s.step(&m, &Input { clip: 0, ..input(at(980)) });
+            let held = |ms, left| Input { trigger: 1.0, clip: 0, left: Some(left), ..input(at(ms)) };
+            let o = s.step(&m, &Input { at_belt: true, ..held(1000, ([0.0, 0.3, -0.6], UNTURNED)) });
+            assert!(o.events == [Event::Take] && o.busy);
+            // Beside the well it does not go in; under it, it does, along the rail.
+            s.step(&m, &held(1020, wrist_for(&m, m.travel, 0.07)));
+            assert_eq!(s.mag, Mag::Hand);
+            let o = s.step(&m, &held(1040, wrist_for(&m, m.travel, 0.03)));
+            assert_eq!(o.events, [Event::Enter]);
+            let o = s.step(&m, &held(1060, wrist_for(&m, m.travel * 0.5, 0.05)));
+            assert!(matches!(s.mag, Mag::Rail(t) if (t - 0.5).abs() < 0.02));
+            near(o.mag.unwrap().1, sub(m.seat, scale(m.up, m.travel * 0.5)), 0.002);
+            // The hand stays on the magazine.
+            near(o.left.unwrap().0, wrist_for(&m, m.travel * 0.5, 0.0).0, 0.002);
+            // Home: with an empty chamber it still has to be racked.
+            let o = s.step(&m, &held(1080, wrist_for(&m, 0.0, 0.0)));
+            assert!(o.events == [Event::Seat] && s.rack && o.slide == 1.0);
+            s.step(&m, &Input { clip: 0, ..input(at(1100)) });
+            let on = (sub(m.slide.unwrap(), LEFT_PALM), UNTURNED);
+            assert!(s.step(&m, &held(1120, on)).busy);
+            let o = s.step(&m, &Input { clip: 0, ..input(at(1140)) });
+            assert_eq!(o.events, [Event::Rack, Event::Fill]);
+            let o = s.step(&m, &Input { clip: 17, ..input(at(1160)) });
+            assert!(!o.busy && o.slide == 0.0 && o.mag == Some((UNTURNED, m.seat, 1.0)));
+        }
+    }
+
+    #[test]
+    fn a_round_in_the_chamber_needs_no_rack_and_the_button_frees_the_slide() {
+        let m = pistol();
+        let t0 = Instant::now();
+        let mut s = Reload { mag: Mag::Hand, was_trigger: true, ..Reload::default() };
+        let held = |clip, below| Input { trigger: 1.0, clip, left: Some(wrist_for(&m, below, 0.0)), ..input(t0) };
+        s.step(&m, &held(1, 0.1));
+        assert_eq!(s.step(&m, &held(1, 0.0)).events, [Event::Seat, Event::Fill]);
+        let mut s = Reload { rack: true, ..Reload::default() };
+        assert_eq!(s.step(&m, &Input { button: true, clip: 0, ..input(t0) }).events, [Event::Rack, Event::Fill]);
+        // Letting go of a magazine drops it.
+        let mut s = Reload { mag: Mag::Hand, was_trigger: true, ..Reload::default() };
+        s.step(&m, &input(t0));
+        assert!(matches!(s.mag, Mag::Falling(..)));
+    }
+
+    #[test]
+    fn fingers_bend_to_their_angles_on_both_hands() {
+        for (side, sign) in [(0usize, 1.0f32), (1, -1.0)] {
+            let letter = ["l", "r"][side];
+            let mut names = vec!["hand".to_owned()];
+            let mut parents = vec![-1i16];
+            let mut rest = vec![(UNTURNED, [0.0; 3])];
+            for f in 0..5 {
+                for j in 0..if f == 0 { 3 } else { 4 } {
+                    parents.push(if j == 0 { 0 } else { names.len() as i16 - 1 });
+                    names.push(format!("skel_{letter}_finger{f}{j}"));
+                    rest.push((UNTURNED, [0.03 * (j + 1) as f32, 0.03 - 0.015 * f as f32, 0.0]));
+                }
+            }
+            // A nail on the index finger's last bone.
+            parents.push(names.iter().position(|n| n.ends_with("finger13")).unwrap() as i16);
+            names.push("nail".into());
+            rest.push((UNTURNED, [0.13, 0.015, 0.0]));
+            let rig = finger_rig(side, &names, &parents, &rest).unwrap();
+            let wrist = ([1.0, 2.0, 3.0], qnorm([0.3, -0.2, 0.5, 0.8]));
+            let pose = [[20.0, 0.0, 0.0, 0.0], [0.0, 30.0, 40.0, 20.0], [0.0; 4], [0.0; 4], [0.0; 4]];
+            let at = fingers(&rig, side == 1, wrist, |b| (b == 0).then_some(wrist), &pose);
+            let local = |n: &str| {
+                let b = names.iter().position(|x| x == n).unwrap();
+                qrot(conj(wrist.1), sub(at[&b].0, wrist.0))
+            };
+            let bone = |j: usize| local(&format!("skel_{letter}_finger1{j}"));
+            // Toward the palm: +Z on the left hand, -Z on the right.
+            for (a, b, deg) in [(1, 2, 30.0f32), (2, 3, 70.0)] {
+                let d = unit(sub(bone(b), bone(a))).unwrap();
+                near(d, [deg.to_radians().cos(), 0.0, sign * deg.to_radians().sin()], 1e-3);
+            }
+            let tip = unit(sub(local("nail"), bone(3))).unwrap();
+            near(tip, [0.0, 0.0, sign], 1e-2);
+            let straight = local(&format!("skel_{letter}_finger23"));
+            near(straight, [0.12, 0.0, 0.0], 1e-3);
+        }
+    }
+}

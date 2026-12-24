@@ -3848,6 +3848,19 @@ extern "system" fn render_attachment(entity:usize,out:*mut [[f32;4];4],flag:u8)-
     result
 }
 
+static RELOAD_START:AtomicUsize=AtomicUsize::new(0);
+
+/// The reload task's start. Address from dariulone/VI-vr-port (GPL-3.0-or-later).
+extern "system" fn start_reload(task:usize,slot:i32)->u8 {
+    // SAFETY: the task is live for this call; its owner is at + 0x10.
+    let owner=if task>65536 {unsafe{((task+0x10) as *const usize).read_unaligned()}} else {0};
+    if larp_hle::arm_ik::gunplay::blocks_reload(owner) {return 0;}
+    // SAFETY: installed only for the verified title and the matching ABI.
+    let original:extern "system" fn(usize,i32)->u8=
+        unsafe{std::mem::transmute(RELOAD_START.load(Ordering::Acquire))};
+    original(task,slot)
+}
+
 pub fn arm_palettes(hash:&str,base:usize) {
     if !larp_gpu::vr::active(){return;}
     let Some(h)=larp_game::hooks::hooks(hash) else{return;};
@@ -3863,6 +3876,14 @@ pub fn arm_palettes(hash:&str,base:usize) {
     // A partial installation only passes calls through.
     larp_hle::arm_ik::enable_for_title(base);
     larp_gpu::vr::log_msg("vr: skeletal IK palette callbacks ready");
+    // push r15; push r14; push rsi; push rdi.
+    match unsafe{larp_loader::detour(base+0x169_79F0,&[0x41,0x57,0x41,0x56,0x56,0x57],&[],start_reload as *const () as usize,&RELOAD_START)}{
+        Ok(_)=>larp_gpu::vr::log_msg("vr: manual reload callback ready"),
+        Err(e)=>{
+            larp_hle::arm_ik::gunplay::disable_reload();
+            larp_gpu::vr::log_msg(&format!("vr: manual reload unavailable, the title reloads: {e:?}"));
+        }
+    }
     let lookup=h.prop_lookup;
     let addr=base+lookup.rva;
     // The reference lookup is called directly, never patched.

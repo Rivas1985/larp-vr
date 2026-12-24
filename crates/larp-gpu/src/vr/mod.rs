@@ -35,7 +35,7 @@ pub fn level_recenter() -> bool {
     *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
 }
 
-pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
+pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, reload_owns_b, set_reload_owns_b, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
 pub mod framegen;
@@ -1274,6 +1274,8 @@ pub fn save_settings() {
          hybrid_settle = {}\n\
          virtual_stock = {}\n\
          two_hand_grab = {}\n\
+         manual_reload = {}\n\
+         weapon_fingers = {}\n\
          wrist_pitch_deg = {}\n\
          skeletal_ik = {}\n\
          fps_lock = {}\n\
@@ -1336,6 +1338,8 @@ pub fn save_settings() {
         hybrid_settle(),
         virtual_stock(),
         two_hand_grab(),
+        manual_reload(),
+        weapon_fingers(),
         wrist_pitch_deg(),
         tracked_hands(),
         if alternate_selected() { VR_FPS_LOCK.load(Ordering::Relaxed) } else { fps_lock_mode() },
@@ -1443,6 +1447,8 @@ fn load_saved_settings() {
             "hybrid_settle" => if let Ok(n) = val.parse::<u32>() { set_hybrid_settle(n); loaded += 1; },
             "virtual_stock" => if let Ok(n) = val.parse::<u32>() { set_virtual_stock(n); loaded += 1; },
             "two_hand_grab" => if let Ok(n) = val.parse::<u32>() { set_two_hand_grab(n); loaded += 1; },
+            "manual_reload" => if let Ok(n) = val.parse::<u32>() { set_manual_reload(n); loaded += 1; },
+            "weapon_fingers" => if let Ok(n) = val.parse::<u32>() { set_weapon_fingers(n); loaded += 1; },
             "wrist_pitch_deg" => if let Ok(n) = val.parse::<i32>() { set_wrist_pitch_deg(n); loaded += 1; },
             "skeletal_ik" => if let Ok(n) = val.parse::<u32>() { set_tracked_hands(n); loaded += 1; },
             "fps_lock" => if let Ok(n) = val.parse::<u32>() {

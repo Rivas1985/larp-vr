@@ -13,6 +13,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "gunplay.rs"]
+pub mod gunplay;
+
 type Matrix = [[f32; 4]; 4];
 type Bone = [f32; 12];
 const PLAYER_SLOT: usize = 0x0ab5_6e38;
@@ -111,7 +114,12 @@ fn capture(base: usize, cam: Matrix) -> Option<Frame> {
     let mut targets = hands.map(|h| h.and_then(|g| convert(cam, body, g)));
     let stance = basis(body).map(|axes| Stance { axes });
     let carried = (*HOLD.lock().unwrap_or_else(|e| e.into_inner())).filter(|c| c.still(player));
-    apply_two_hand(&mut targets, carried.map(|c| c.hold), stance);
+    let axes = basis(body);
+    let head = axes.map(|axes| axes.map(|a| dot(a, sub(world(cam[3]), world(body[3])))));
+    let down = axes.map_or([0.0, 0.0, -1.0], |axes| axes.map(|a| -a[2]));
+    let busy = gunplay::step(player, &mut targets, carried.as_ref(), head, down);
+    let supported = apply_two_hand(&mut targets, carried.filter(|_| !busy).map(|c| c.hold), stance);
+    gunplay::hold_pose(carried.as_ref(), supported, vr::controller_state().right_trigger);
     // The aim follows the weapon in the hand also while the title does not draw it.
     if let Some((c, right)) = carried.zip(targets[1]).filter(|(c, _)| c.drawn.elapsed() > Duration::from_millis(60)) {
         let muzzle = qrot(right.rotation, qrot(c.hold.turn, [1.0, 0.0, 0.0]));
@@ -380,6 +388,8 @@ impl Stock {
 struct Hold {
     /// Turns the weapon's axes (+X muzzle, +Y left, +Z up) into the wrist's.
     turn: Q,
+    /// The weapon's own origin.
+    origin: V,
     /// The middle of the right hand's grip.
     grip: V,
     /// Where the left hand belongs.
@@ -538,12 +548,12 @@ fn apply_two_hand_with(
     state.held
 }
 
-fn apply_two_hand(targets: &mut [Option<Target>; 2], hold: Option<Hold>, stance: Option<Stance>) {
+fn apply_two_hand(targets: &mut [Option<Target>; 2], hold: Option<Hold>, stance: Option<Stance>) -> bool {
     let level = vr::virtual_stock();
     let stock = stance.filter(|_| level > 0).map(|s| (level, s, Instant::now()));
     let take = Take { trigger: vr::controller_state().left_trigger, automatic: vr::two_hand_grab() == 1 };
     let mut state = TWO_HAND.lock().unwrap_or_else(|e| e.into_inner());
-    apply_two_hand_with(&mut state, targets, hold, take, stock);
+    apply_two_hand_with(&mut state, targets, hold, take, stock)
 }
 
 #[derive(Debug)]
@@ -1126,6 +1136,7 @@ struct Cache {
     data: usize,
     parents: Vec<i16>,
     rig: Rig,
+    fingers: [Option<gunplay::FingerRig>; 2],
 }
 static RIG: Mutex<Option<Cache>> = Mutex::new(None);
 static BUSY: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
@@ -1199,17 +1210,28 @@ unsafe fn apply(s: usize, frame: Frame, bind: bool) -> Option<Restore> {
                 data,
                 parents: p.to_vec(),
                 rig,
+                fingers: gunplay::read_finger_rigs(data, p),
             });
         }
-        plan_with_fists(
-            &cache.as_ref()?.rig,
+        let cache = cache.as_ref()?;
+        let mut changes = plan_with_fists(
+            &cache.rig,
             p,
             poses,
             indices,
             frame.targets,
             vr::unarmed_fist_levels(),
             &mut wrists,
-        )?
+        )?;
+        // The rig's arms come in the order found; the fingers are left, right.
+        let mut hands = [usize::MAX; 2];
+        for arm in &cache.rig {
+            let shoulder = usize::try_from(indices[arm.joints[0]]).ok().and_then(|i| poses.get(i));
+            hands[usize::from(shoulder.is_some_and(|b| b[4] > 0.0))] = arm.joints[2];
+        }
+        let index = |i: usize| indices.get(i).and_then(|&v| usize::try_from(v).ok());
+        gunplay::pose_fingers(&cache.fingers, hands, index, &mut changes);
+        changes
     };
     let mut saved = Restore {
         entries: Vec::with_capacity(changes.len()),
@@ -1260,6 +1282,7 @@ pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
     if !vr::larp_arms() || s < 65536 {
         return None;
     }
+    gunplay::show(s);
     let instance = INSTANCE.load(Acquire);
     if instance == 0 {
         return None;
@@ -1515,7 +1538,7 @@ mod tests {
         };
         let turn = qmul(calib_turn(-18.0, 4.0, -6.0), USUAL_GRIP);
         let grip = [0.10, 0.045, -0.03];
-        let hold = |ahead: f32| Hold { turn, grip, support: add(grip, qrot(turn, [ahead, 0.0, 0.02])), adjust: [0; 6] };
+        let hold = |ahead: f32| Hold { turn, origin: grip, grip, support: add(grip, qrot(turn, [ahead, 0.0, 0.02])), adjust: [0; 6] };
         let take = |trigger| Take { trigger, automatic: false };
         let world_of = |t: Target, v: V| add(t.wrist, qrot(t.rotation, v));
         let left_at = |palm: V| {
@@ -2875,9 +2898,10 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
                 if !part && used != 0 {
                     let turn = qmul(calib_turn(c[3] as f32, c[4] as f32, c[5] as f32), vr::weapon_grip(used).unwrap_or(USUAL_GRIP));
                     let origin = [0.100 + c[0] as f32 * 0.001, 0.062 + c[1] as f32 * 0.001, -0.020 + c[2] as f32 * 0.001];
+                    gunplay::note(player, entity, handle, used);
                     let (grip, support) = weapon_points(entity, used, weapon_model(entity).1);
                     let place = |p: V| add(origin, qrot(turn, p));
-                    let hold = Hold { turn, grip: place(grip), support: place(support), adjust: std::array::from_fn(|i| c[6 + i]) };
+                    let hold = Hold { turn, origin, grip: place(grip), support: place(support), adjust: std::array::from_fn(|i| c[6 + i]) };
                     *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Carried { hold, drawn: Instant::now(), entity, handle, record, bones: pair });
                 }
                 if c[..6] != [0; 6] {
