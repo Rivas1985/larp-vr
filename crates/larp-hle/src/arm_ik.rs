@@ -2189,6 +2189,54 @@ fn attached_to(record: usize, player: usize) -> bool {
     player >= 65536 && read::<usize>(record + 0x10) == Some(player)
 }
 
+/// Player weapon slots and object pool: addresses from dariulone/VI-vr-port (GPL-3.0-or-later).
+const GET_WEAPON_SLOTS: usize = 0x050E_1520;
+const OBJECT_POOL: usize = 0x0ABB_E2E8;
+
+fn heap(p: usize) -> bool {
+    p >= 0x1_0000_0000 && p >> 47 == 0 && p % 8 == 0
+}
+
+/// The title's name hash of the weapon object in hand, from the player's weapon slots.
+fn weapon_hash(player: usize, entity: usize) -> Option<u32> {
+    let base = BASE.load(Acquire);
+    let handle = read::<u32>(player + 0x9c)?;
+    if base == 0 || handle & 0x003E_0000 != 0x0006_0000 {
+        return None;
+    }
+    // SAFETY: the title's own table lookup by handle, at its address in the one supported
+    // build (`BASE` is set for that build only).
+    let slots = unsafe { std::mem::transmute::<usize, extern "system" fn(u32) -> usize>(base + GET_WEAPON_SLOTS) }(handle);
+    let pool = read::<usize>(base + OBJECT_POOL).filter(|&p| heap(p))?;
+    let (storage, size) = (read::<usize>(pool)?, read::<u32>(pool + 8)? as usize);
+    if !heap(slots) || size < 0x80 {
+        return None;
+    }
+    (0..32).find_map(|s| {
+        let item = read::<usize>(slots + 136 + s * 40).filter(|&p| heap(p))?;
+        let object = (read::<u32>(item + 24)? & 0x1_FFFF) as usize;
+        let hash = read::<u32>(item + 40)?;
+        (object != 0x1_FFFF && storage + object * size == entity && hash != 0).then_some(hash)
+    })
+}
+
+/// Whether an object is one of the player's weapons, not a part of one. Asked once per object.
+fn is_weapon(player: usize, entity: usize, handle: u32) -> bool {
+    static KNOWN: Mutex<Vec<(usize, u32, bool, Instant)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    // A "no" is asked again: a weapon can be drawn before its slot is filled in.
+    if let Some(k) = known.iter().find(|k| k.0 == entity && k.1 == handle && (k.2 || k.3.elapsed() < Duration::from_millis(250))) {
+        return k.2;
+    }
+    let is = weapon_hash(player, entity).is_some();
+    known.retain(|k| k.0 != entity);
+    known.push((entity, handle, is, Instant::now()));
+    if known.len() > 24 {
+        known.remove(0);
+    }
+    is
+}
+
 /// The weapon last drawn from the right hand's own bones, and when.
 static RIGHT_HELD: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
@@ -2351,7 +2399,8 @@ pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" 
         // along with it (a magazine) must not take over the weapon's latch.
         let weapon = (side == 1 && own >= 0).then(|| {
             let (model, size, stable) = weapon_model(entity);
-            let used = vr::note_weapon_in_hand(model, size, stable);
+            let own_weapon = ours && is_weapon(player, entity, handle);
+            let used = vr::note_weapon_in_hand(model, size, stable, own_weapon);
             log_weapon_model(entity, handle, model, used, stable, bone, own, source);
             if model == used {
                 log_weapon_route(handle, bone, source, anim_dist);

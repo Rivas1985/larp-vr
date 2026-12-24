@@ -172,8 +172,9 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
 /// Called by the attachment hook for everything the right hand carries, every frame. `size` is
 /// the model's bounding radius; `stable` is false when `id` lasts for this session only.
 /// Returns the weapon whose calibration applies: `id`, or the weapon in hand when this is a
-/// smaller part drawn along with it (a magazine), which has to move with the weapon.
-pub fn note_weapon_in_hand(id: u32, size: f32, stable: bool) -> u32 {
+/// smaller part drawn along with it (a magazine), which has to move with the weapon. A `weapon`
+/// of the player's own slots is never such a part, however large the one before it was.
+pub fn note_weapon_in_hand(id: u32, size: f32, stable: bool, weapon: bool) -> u32 {
     if id == 0 {
         return 0;
     }
@@ -184,7 +185,7 @@ pub fn note_weapon_in_hand(id: u32, size: f32, stable: bool) -> u32 {
             held.seen_ms = now;
             return id;
         }
-        if held.id != 0 && now.saturating_sub(held.seen_ms) < 150 && size <= held.size {
+        if !weapon && held.id != 0 && now.saturating_sub(held.seen_ms) < 150 && size <= held.size {
             return held.id;
         }
         *held = Held { id, size, seen_ms: now };
@@ -326,12 +327,15 @@ mod tests {
 
     #[test]
     fn parts_follow_the_weapon_and_a_new_weapon_takes_over() {
-        assert_eq!(note_weapon_in_hand(0x10001, 0.4, true), 0x10001);
-        assert_eq!(note_weapon_in_hand(0x10002, 0.1, true), 0x10001);
+        assert_eq!(note_weapon_in_hand(0x10001, 0.4, true, false), 0x10001);
+        assert_eq!(note_weapon_in_hand(0x10002, 0.1, true, false), 0x10001);
         assert_eq!(current_weapon(), 0x10001);
-        assert_eq!(note_weapon_in_hand(0x10003, 0.5, true), 0x10003);
+        assert_eq!(note_weapon_in_hand(0x10003, 0.5, true, false), 0x10003);
         std::thread::sleep(std::time::Duration::from_millis(200));
-        assert_eq!(note_weapon_in_hand(0x10002, 0.1, true), 0x10002);
+        assert_eq!(note_weapon_in_hand(0x10002, 0.1, true, false), 0x10002);
         assert_eq!(current_weapon(), 0x10002);
+        // A pistol drawn right after a rifle has its own calibration at once.
+        assert_eq!(note_weapon_in_hand(0x10003, 0.5, true, true), 0x10003);
+        assert_eq!(note_weapon_in_hand(0x10004, 0.1, true, true), 0x10004);
     }
 }

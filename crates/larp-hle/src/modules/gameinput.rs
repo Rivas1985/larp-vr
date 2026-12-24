@@ -2067,7 +2067,9 @@ impl Hub {
             controller: larp_gpu::vr::controller_state(),
             physical_pressed: host_pad.pressed(),
         };
-        let vr_pad = host::vr_controller_pad(sample.controller);
+        let mut controller = sample.controller;
+        controller.right_stick_click &= !larp_gpu::vr::look_behind_off();
+        let vr_pad = host::vr_controller_pad(controller);
         if let Some(vp) = vr_pad {
             if vp.pressed() {
                 note_input(LastInput::Pad);
