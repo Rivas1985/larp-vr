@@ -27,7 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Fields of one calibration, in the order of the F10 rows and the file.
 pub const FIELDS: usize = 12;
 /// Limits: of each six, millimetres for the first three and degrees for the rest.
-pub const LIMITS: [i32; FIELDS] = [150, 150, 150, 60, 60, 90, 250, 150, 150, 90, 90, 180];
+pub const LIMITS: [i32; FIELDS] = [400, 300, 300, 60, 60, 90, 500, 300, 300, 90, 90, 180];
+/// What a weapon without its own calibration uses: 8 degrees of pitch down.
+const DEFAULT: Calib = [0, 0, 0, -8, 0, 0, 0, 0, 0, 0, 0, 0];
 /// Fields of the weapon itself, the whole of a line in older files.
 const WEAPON_FIELDS: usize = 6;
 
@@ -125,7 +127,7 @@ fn parse(text: &str) -> HashMap<u32, Calib> {
         for i in 0..vals.len() {
             out[i] = vals[i].clamp(-LIMITS[i], LIMITS[i]) as i16;
         }
-        if out != [0; FIELDS] {
+        if out != DEFAULT {
             map.insert(id, out);
         }
     }
@@ -199,12 +201,17 @@ pub fn current_weapon() -> u32 {
     if now_ms().saturating_sub(held.seen_ms) > 1000 { 0 } else { held.id }
 }
 
-/// The calibration of one weapon model (zeros when it has none).
+/// The calibration of one weapon model (the default when it has none of its own).
 pub fn weapon_calib(id: u32) -> [i16; FIELDS] {
     if id == 0 {
         return [0; FIELDS];
     }
-    with_table(|t| t.live.get(&id).copied().unwrap_or([0; FIELDS]))
+    with_table(|t| t.live.get(&id).copied().unwrap_or(DEFAULT))
+}
+
+/// Whether the player calibrated this weapon model.
+pub fn weapon_is_calibrated(id: u32) -> bool {
+    with_table(|t| t.live.contains_key(&id))
 }
 
 /// Uses `calib` for one weapon model from now on; [`save_weapon_calib`] writes it to the file.
@@ -214,7 +221,7 @@ pub fn set_weapon_calib(id: u32, calib: [i16; FIELDS]) {
     }
     with_table(|t| {
         t.edited.insert(id);
-        if calib == [0; FIELDS] {
+        if calib == DEFAULT {
             t.live.remove(&id);
         } else {
             t.live.insert(id, calib);
@@ -278,11 +285,12 @@ mod tests {
     fn parses_clamps_and_round_trips() {
         let m = parse(
             "\u{feff}# c\r\n1b06d571 = 12 -8 0 -4 2 0 # pistol\r\n0xdeadbeef = 999 0 0 0 0 0 1 2 3 4 5 -999\n\
-             bad = 1 2\n20002 = 1 x 3 4 5 6\n30003 = 0 0 0 0 0 0\n00000200 = 39 -17 -13 -7 0 0\n",
+             bad = 1 2\n20002 = 1 x 3 4 5 6\n30003 = 0 0 0 -8 0 0\n40004 = 0 0 0 0 0 0\n00000200 = 39 -17 -13 -7 0 0\n",
         );
         assert_eq!(m[&0x1b06d571], [12, -8, 0, -4, 2, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(m[&0xdeadbeef], [150, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, -180]);
-        assert_eq!(m.len(), 2);
+        assert_eq!(m[&0xdeadbeef], [400, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, -180]);
+        assert_eq!(m[&0x40004], [0; FIELDS]);
+        assert_eq!(m.len(), 3);
         assert_eq!(parse(&format(&m, &HashMap::new())), m);
         let grips = HashMap::from([(0x1b06d571, [0.0, 0.6, 0.0, 0.8])]);
         let text = format(&m, &grips);
@@ -299,7 +307,7 @@ mod tests {
         assert!(weapon_calib_unsaved() && !learn_weapon_grip(id, a));
         assert_eq!(weapon_grip(id), Some(b));
         reset_weapon_calib(id);
-        assert_eq!((weapon_grip(id), weapon_calib(id)), (None, [0; FIELDS]));
+        assert_eq!((weapon_grip(id), weapon_calib(id)), (None, DEFAULT));
         assert!(learn_weapon_grip(id, a));
         // Edited before a grip was known: the first one learned stays.
         let id = 0x7000_0002;
