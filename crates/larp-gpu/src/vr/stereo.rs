@@ -121,6 +121,7 @@ const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 
 struct Shared {
     root: ID3D12RootSignature,
+    pso_aim: ID3D12PipelineState,
     pso_splat: ID3D12PipelineState,
     pso_warp: ID3D12PipelineState,
     pso_clear: ID3D12PipelineState,
@@ -217,6 +218,7 @@ impl Shared {
             res.map_err(|e| format!("vr stereo PSO {label} failed: {e}"))
         };
 
+        let pso_aim = make_pso(windows::core::s!("CS_Aim"), "CS_Aim")?;
         let pso_splat = make_pso(windows::core::s!("CS_Splat"), "CS_Splat")?;
         let pso_warp = make_pso(windows::core::s!("CS_Warp"), "CS_Warp")?;
         let pso_clear = make_pso(windows::core::s!("CS_Clear"), "CS_Clear")?;
@@ -228,7 +230,7 @@ impl Shared {
                 device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        Ok(Self { root, pso_splat, pso_warp, pso_clear, views, cpu, gpu, step, next: AtomicU32::new(0) })
+        Ok(Self { root, pso_aim, pso_splat, pso_warp, pso_clear, views, cpu, gpu, step, next: AtomicU32::new(0) })
     }
 
     fn alloc_table(&self) -> (usize, u64) {
@@ -273,6 +275,7 @@ pub(crate) struct StereoResources {
     dmap: ID3D12Resource,
     land: ID3D12Resource,
     land_elems: u32,
+    aim_live: bool,
     dummy_tex: ID3D12Resource,
     /// Persistent UAV eye textures (resting in `COPY_SOURCE`). Reused on repeated OpenXR frames
     /// when no new game frame arrived, skipping redundant 72/90Hz `CS_Splat` + `CS_Warp` dispatches!
@@ -329,7 +332,7 @@ impl StereoResources {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )?;
 
-        let land_elems = 2u32 * eye_w * eye_h;
+        let land_elems = 2u32 * eye_w * eye_h + 2; // aim depth and timestamp
         let land = create_default_resource(
             device,
             &D3D12_RESOURCE_DESC {
@@ -398,6 +401,7 @@ impl StereoResources {
             dmap,
             land,
             land_elems,
+            aim_live: false,
             dummy_tex,
             cache_eyes,
             tag: 1,
@@ -611,6 +615,15 @@ impl StereoResources {
         unsafe {
             list.SetDescriptorHeaps(&[Some(sh.views.clone())]);
             list.SetComputeRootSignature(&sh.root);
+            let aim = constants.hand_l[1] & 0xffff_fffe == 0x4149_4d06
+                && constants.flags & (F_HANDS | F_RETICLE | F_AER | F_FLAT | F_HAS_UI | F_HIDE_UI_CENTER)
+                    == (F_AER | F_HAS_UI)
+                && depth.is_some();
+            if !aim && constants.flags & F_HANDS == 0 {
+                constants.hand_l[1] = 0;
+            }
+            if aim && !self.aim_live { constants.hand_l[1] |= 8; }
+            self.aim_live = aim;
             list.SetComputeRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(&constants).cast(), 0);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base });
 
@@ -637,6 +650,13 @@ impl StereoResources {
                     transition(&self.dmap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     uav_barrier(),
                 ]);
+            }
+
+            if aim {
+                list.ResourceBarrier(&[uav_barrier()]);
+                list.SetPipelineState(&sh.pso_aim);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[uav_barrier()]);
             }
 
             // Phase 1: Stereo warp into persistent cached eye UAV textures, then copy to OpenXR swapchain.
@@ -669,8 +689,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vrstereo_hlsl_compiles_all_three_entry_points() {
+    fn vrstereo_hlsl_compiles_all_entry_points() {
         for (entry, name) in [
+            (windows::core::s!("CS_Aim"), "CS_Aim"),
             (windows::core::s!("CS_Splat"), "CS_Splat"),
             (windows::core::s!("CS_Warp"), "CS_Warp"),
             (windows::core::s!("CS_Clear"), "CS_Clear"),
@@ -988,3 +1009,7 @@ mod tests {
         run_case("Repeated OpenXR Frame (Exact Cache Hit)", c_aer_fast, true, false, false);
     }
 }
+
+#[cfg(test)]
+#[path = "aim_hud_gpu.rs"]
+mod aim_hud_gpu;

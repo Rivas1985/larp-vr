@@ -2064,6 +2064,10 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let mut host_pad = joined_input(mode, &pads, hid_ps_pad);
+        // Keep real inputs separate from the scripted slot and VR emulation.
+        let physical = std::iter::once(&physical_zero).chain(&pads[1..]).chain([&hid_ps_pad]).flatten();
+        let hud_pad_lt = physical.clone().any(|p| p.left_trigger > 0.15);
+        let connected = physical.count() != 0;
         let sample = MenuSample {
             controller: larp_gpu::vr::controller_state(),
             physical_pressed: host_pad.pressed(),
@@ -2103,6 +2107,17 @@ impl Hub {
         }
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord, sample);
+        if larp_gpu::vr::active() {
+            // An idle gamepad stays in control after releasing the weapon button.
+            // VR input can also set LastInput::Pad, so only real activity can opt in.
+            if !connected || vr_pad.is_some_and(|p| p.pressed())
+                || last_input() == Some(LastInput::KeyboardMouse) {
+                larp_gpu::vr::vehicle_hud::gamepad(false);
+            } else if activity.is_some() {
+                larp_gpu::vr::vehicle_hud::gamepad(true);
+            }
+            larp_gpu::vr::aim_hud::pad_lt(hud_pad_lt && pad.is_some_and(|p| p.left_trigger > 0.15));
+        }
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());

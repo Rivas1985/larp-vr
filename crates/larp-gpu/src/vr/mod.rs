@@ -18,6 +18,9 @@ mod session_test;
 mod kerosene_overlay;
 mod stereo;
 mod display_roll;
+pub mod aim_hud;
+mod reticle;
+pub mod vehicle_hud;
 
 /// Starts compiling the Kestrel Hybrid shaders in the background (see `stereo::hybrid`).
 pub(crate) fn prewarm_hybrid() {
@@ -2828,6 +2831,7 @@ unsafe impl Sync for VrMailbox {}
 const COPY_SLOTS: usize = 8;
 
 struct CopyRing {
+    hud_probe: vehicle_hud::Probe,
     ring: [Option<ID3D12Resource>; COPY_SLOTS],
     dims: (u32, u32, i32),
     ui_ring: [Option<ID3D12Resource>; COPY_SLOTS],
@@ -3011,6 +3015,7 @@ fn submit_frame_inner(
                     .spawn(move || vr_worker_thread(device, mb, src_max_dim));
             }
             Ok(CopyRing {
+                hud_probe: vehicle_hud::Probe::default(),
                 ring: std::array::from_fn(|_| None),
                 dims: (0, 0, 0),
                 ui_ring: std::array::from_fn(|_| None),
@@ -3043,6 +3048,7 @@ fn submit_frame_inner(
 
     // Pick a slot whose previous copy has finished on GPU AND is not currently being read by `vr_queue`!
     let completed = unsafe { ring.mailbox.copy_fence.GetCompletedValue() };
+    ring.hud_probe.retire(completed);
     // Increment even on a skipped copy. Two consecutive fence values alone
     // would otherwise hide a gap between the alternating renders.
     ring.present_serial = ring.present_serial.wrapping_add(1);
@@ -3174,6 +3180,8 @@ fn submit_frame_inner(
             list.CopyResource(dst, shown);
             if let Some((ui_src, _, udst)) = ui_copy {
                 list.CopyResource(udst, ui_src);
+                // Sample the separate UI in COPY_SOURCE before HUD composition or FG.
+                ring.hud_probe.record(&host.device, list, ui_src, ring.fence_val + 1);
             }
             // Optional one-shot lossless GPU frame dump (`LARP_VR_DUMP_PPM=<path>`,
             // `LARP_VR_DUMP_DELAY_S=78`) for offline visual quality verification.
@@ -3208,6 +3216,7 @@ fn submit_frame_inner(
         })
     };
     if let Err(e) = rec {
+        ring.hud_probe.cancel(ring.fence_val + 1);
         tracing::warn!(error = %e, "vr: copy list record failed");
         return;
     }
@@ -3224,6 +3233,7 @@ fn submit_frame_inner(
     ring.fence_val += 1;
     let fval = ring.fence_val;
     if let Err(e) = host.run_own(list, &ring.mailbox.copy_fence, fval) {
+        ring.hud_probe.cancel(fval);
         ring.held[slot].clear();
         tracing::warn!(error = %e, "vr: copy submit failed");
         return;
@@ -4026,6 +4036,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let hud_delta=follow.update(if head_on && frame.orientation_valid {hud_follow()}else{0},
             frame.predicted_display_time,RECENTER_GEN.load(Ordering::Relaxed),yaw,pitch);
         was_head_on = head_on;
+        let vehicle_aim = vehicle_hud::sync(head_on && frame.orientation_valid);
         let rot_mat = if head_on && frame.orientation_valid {
             let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
             let gain = head_gain();
@@ -4118,7 +4129,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 } else {
                     (d_aim_y * gain, d_aim_p * gain)
                 }
-            } else if third_person_active() && !tp_aiming {
+            } else if third_person_active() && !tp_aiming && !vehicle_aim {
                 // Third-Person VR (exploring): do NOT pump head rotation into `mousehook` (which
                 // orbits the camera on a boom arm like stick rotation). Instead, `vrcam` rotates
                 // the camera IN PLACE by exact 1:1 head `(yaw, pitch)`, keeping the right stick
@@ -4131,7 +4142,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
                 VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
                 (0.0, 0.0)
-            } else if tp_aiming {
+            } else if tp_aiming || vehicle_aim {
                 aim_start_ms = None;
                 aim_anchor_head_yp = None;
                 GUN_AIM_DECOUPLED.store(false, Ordering::Release);
@@ -5379,6 +5390,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 if real_eyes.is_some() {
                     // Upper 15 bits are distance in millimetres (incl. world scale).
                     c.flags |= ((distance * 1000.).round() as u32) << 17;
+                }
+                if head_on && !overlay_open && use_aer && has_depth_tex {
+                    let submitted_q = if midpoint && !ofxr_aer {
+                        midpoint_q.map_or(atw_render_q, |(a, b)| q_nlerp(a, b, midpoint_t))
+                    } else { atw_render_q };
+                    let axis = q_rotate(q_mul(q_conj(submitted_q), head_q), [0., 0., -1.]);
+                    aim_hud::project(&mut c, vfov, axis);
                 }
                 let hit = stereo.record(
                     &device,

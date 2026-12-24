@@ -204,6 +204,8 @@ enum VrRow {
     MenuScreen,
     MotionControls,
     AimEye,
+    AimHud3d,
+    VehicleHeadAim,
     HandMarkers,
     DpadMod,
     WeaponCalibration,
@@ -263,6 +265,8 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::WristPitch,
     VrRow::MotionControls,
     VrRow::AimEye,
+    VrRow::AimHud3d,
+    VrRow::VehicleHeadAim,
     VrRow::HandMarkers,
     VrRow::DpadMod,
     VrRow::WeaponCalibration,
@@ -420,7 +424,7 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .iter()
         .copied()
         .filter(|row| match row {
-            VrRow::ReconstructionFramework => reconstruction,
+            VrRow::ReconstructionFramework | VrRow::AimHud3d => reconstruction,
             VrRow::AlternateOutput => alternate,
             VrRow::AerCabinSr => reconstruction,
             VrRow::AerMotionRecovery => reconstruction || alternate,
@@ -632,6 +636,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             .collect(),
         VrRow::Fov => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
         VrRow::MotionControls => vec!["Off".into(), "On (Gun Aim with LT)".into()],
+        VrRow::VehicleHeadAim | VrRow::AimHud3d => vec!["Off".into(), "On".into()],
         VrRow::AimEye => vec!["Off (Both Eyes)".into(), "Right Eye".into(), "Left Eye".into()],
         VrRow::HandMarkers => vec!["Off".into(), "On".into()],
         VrRow::DpadMod => vec!["Thumbrest".into(), "A + B Touch".into(), "Both (Thumbrest or A+B)".into(), "Off (Physical D-Pad)".into(), "Thumbrest (Idle Right Stick)".into()],
@@ -733,6 +738,8 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::Fov => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
         VrRow::MenuScreen => VR_MENU_SCREEN_STEPS.iter().position(|&d| d == vr::menu_screen_deg()).unwrap_or(5),
         VrRow::MotionControls => usize::from(vr::motion_controls()),
+        VrRow::VehicleHeadAim => usize::from(vr::vehicle_hud::enabled()),
+        VrRow::AimHud3d => usize::from(vr::aim_hud::enabled()),
         VrRow::AimEye => (vr::aim_eye() as usize).min(2),
         VrRow::HandMarkers => usize::from(vr::hand_markers()),
         VrRow::DpadMod => (vr::dpad_mod_mode() as usize).min(4),
@@ -1022,6 +1029,8 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]);
         }
         VrRow::MotionControls => vr::set_motion_controls(idx != 0),
+        VrRow::VehicleHeadAim => vr::vehicle_hud::set_enabled(idx != 0),
+        VrRow::AimHud3d => vr::aim_hud::set_enabled(idx != 0),
         VrRow::AimEye => vr::set_aim_eye(idx as u32),
         VrRow::HandMarkers => vr::set_hand_markers(idx != 0),
         VrRow::DpadMod => vr::set_dpad_mod_mode(idx as u32),
@@ -1161,6 +1170,8 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV status, and frame times directly inside VR."),
         VrRow::MenuScreen => ("Menu & Cutscene Screen", "Height of the floating screen for the title's menus and cutscenes. Smaller = farther and smaller; 'Follow Game FOV' is the old behaviour, which first shows the menu at the 95 deg gameplay FOV."),
         VrRow::Fov => ("FOV", "Controls VR camera FOV (horizontal FOV auto-matches 1:1; 95 deg fills headset, lower = sharper)."),
+        VrRow::AimHud3d => ("3D Aim HUD", "Place the HUD at target depth while aiming with LT on foot or using Vehicle Head Aim. AFW / OSR only."),
+        VrRow::VehicleHeadAim => ("Vehicle Head Aim", "Gamepad only. Aim with your head when the three-bar vehicle reticle is visible. Hide the weapon to return to free look."),
         VrRow::AimEye => ("Aiming Eye", "Depth 3D, first person: while you hold LT to aim, this eye sees the game's own camera so iron sights and red dots line up with the target (like aiming with your dominant eye)."),
         VrRow::HandMarkers => ("VR Hand Markers", "Shows a small sphere at each tracked controller and a short pointer on the right hand, so you can see where your hands are."),
         VrRow::MotionControls => ("Controller Aim (LT)", "Hold LT and point your right VR controller to aim: about 0.1 s after LT the gun turns to where the controller points and keeps following it."),
