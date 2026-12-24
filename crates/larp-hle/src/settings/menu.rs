@@ -153,7 +153,11 @@ enum VrRow {
     ConsoleProfile,
     Resolution,
     StereoMode,
+    NonlinearOuter,
+    NonlinearGrid,
+    NonlinearGaze,
     OfxrMode,
+    HairSync,
     AdaptiveLod,
     PacingTrace,
     HudFollow,
@@ -166,6 +170,12 @@ enum VrRow {
     WristPitch,
     FgHalfLock,
     FoveatedDlss,
+    FovealScale,
+    ClarityLod,
+    ClarityHistory,
+    ClarityPeriphery,
+    FoveatedGi,
+    NonlinearGi,
     CheekyPeriphDlaa,
     DlssNr,
     DlssNrStyle,
@@ -195,6 +205,9 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::FirstPerson,
     VrRow::DisplayMode,
     VrRow::StereoMode,
+    VrRow::NonlinearOuter,
+    VrRow::NonlinearGrid,
+    VrRow::NonlinearGaze,
     VrRow::OfxrMode,
     VrRow::FgHalfLock,
     VrRow::Fov,
@@ -222,7 +235,14 @@ const VR_ROWS: &[VrRow] = &[
 
 const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::Resolution,
+    VrRow::FovealScale,
+    VrRow::ClarityLod,
+    VrRow::ClarityHistory,
+    VrRow::ClarityPeriphery,
+    VrRow::FoveatedGi,
+    VrRow::NonlinearGi,
     VrRow::Vrs,
+    VrRow::HairSync,
     VrRow::AdaptiveLod,
     VrRow::RayTracing,
     VrRow::ConsoleProfile,
@@ -264,6 +284,7 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .copied()
         .filter(|row| match row {
             VrRow::OfxrMode => !aer,
+            VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
             VrRow::FgHalfLock => fg_on,
             VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw,
             VrRow::HybridReflect => pd_afw || hybrid,
@@ -337,6 +358,20 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "AER + PureDark AFW + DLSS FG".into(),
             "Kestrel Hybrid".into(),
             "Kestrel Hybrid + DLSS FG".into(),
+            "Nonlinear AFW + DLSS FG (Restart)".into(),
+        ],
+        VrRow::NonlinearOuter => vec![
+            "Mild (3/4 Outer)".into(),
+            "Strong (1/2 Outer)".into(),
+            "Extreme (1/4, Exp.)".into(),
+        ],
+        VrRow::NonlinearGrid => vec![
+            "Columns (X Only)".into(),
+            "2D Grid (9-Tile)".into(),
+        ],
+        VrRow::NonlinearGaze => vec![
+            "Off (Centered)".into(),
+            "On (Eye-Tracked)".into(),
         ],
         VrRow::OfxrMode => vec![
             "Auto (DLSS-FG)".into(),
@@ -345,6 +380,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Depth ASW (No DLSS-FG)".into(),
             "ATW Only (No FG / ASW)".into(),
         ],
+        VrRow::HairSync => vec!["Off".into(), "On".into()],
         VrRow::AdaptiveLod => vec!["Off".into(), "Grass and clutter".into(), "Grass, clutter + distance".into()],
         VrRow::PacingTrace => vec!["Off".into(), "On".into()],
         VrRow::HudFollow => vec!["Head (default)".into(), "Lazy".into(), "Room".into()],
@@ -393,6 +429,15 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "Style B (Natural)".into(),
             "Style C (Cinematic)".into(),
         ],
+        VrRow::FovealScale => larp_gpu::vr::FOVEAL_SCALE_STEPS
+            .iter()
+            .map(|&pct| match pct {
+                0 => "Off".to_owned(),
+                67 => "67% (Quality)".to_owned(),
+                _ => format!("{pct}%"),
+            })
+            .collect(),
+        VrRow::ClarityLod | VrRow::ClarityHistory | VrRow::ClarityPeriphery | VrRow::FoveatedGi | VrRow::NonlinearGi => vec!["Off".into(), "On".into()],
         VrRow::Vrs => vec![
             "Off (1x1 Native)".into(),
             "Quality (Eye-Tracked 2x2)".into(),
@@ -459,8 +504,18 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
             let Some(real_idx) = s.opts[o].wanted else { return default_pos };
             indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
-        VrRow::StereoMode => (vr::stereo_mode() as usize).min(7),
+        VrRow::StereoMode => {
+            if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
+                8
+            } else {
+                (vr::stereo_mode() as usize).min(7)
+            }
+        }
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
+        VrRow::NonlinearOuter => launcher_env_i32("nonlinear_outer", 0).clamp(0, 2) as usize,
+        VrRow::NonlinearGrid => launcher_env_i32("nonlinear_grid", 0).clamp(0, 1) as usize,
+        VrRow::NonlinearGaze => usize::from(launcher_env_i32("nonlinear_gaze", 0) != 0),
+        VrRow::HairSync => usize::from(vr::hair_sync()),
         VrRow::AdaptiveLod => vr::adaptive_lod() as usize,
         VrRow::PacingTrace => vr::pacing_trace() as usize,
         VrRow::HudFollow => vr::hud_follow() as usize,
@@ -476,6 +531,12 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::CheekyPeriphDlaa => usize::from(vr::cheeky_periph_dlaa()),
         VrRow::DlssNr => (vr::dlss_nr_mode() as usize).min(3),
         VrRow::DlssNrStyle => (vr::dlss_nr_style() as usize).min(2),
+        VrRow::FovealScale => nearest_u32(vr::FOVEAL_SCALE_STEPS, vr::next_foveal_scale()),
+        VrRow::ClarityLod => usize::from(vr::next_clarity_lod()),
+        VrRow::ClarityHistory => usize::from(vr::clarity_history()),
+        VrRow::ClarityPeriphery => usize::from(vr::clarity_periphery()),
+        VrRow::FoveatedGi => usize::from(vr::foveated_gi()),
+        VrRow::NonlinearGi => usize::from(vr::nonlinear_gi()),
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
@@ -500,6 +561,57 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::ContentFilter => usize::from(vr::content_filter() || crate::profanity::enabled()),
         VrRow::NoNudity => usize::from(crate::modesty::enabled()),
     }
+}
+
+fn launcher_env_ini_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("larp").join("launcher_env.ini")
+}
+
+fn launcher_env_i32(key: &str, default: i32) -> i32 {
+    let Ok(text) = std::fs::read_to_string(launcher_env_ini_path()) else {
+        return default;
+    };
+    text.lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            k.trim().eq_ignore_ascii_case(key).then(|| v.trim().parse::<i32>().ok())?
+        })
+        .unwrap_or(default)
+}
+
+fn set_launcher_env_val(key: &str, val: &str) {
+    let path = launcher_env_ini_path();
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in existing.lines() {
+        if let Some((k, _)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            lines.push(format!("{key} = {val}"));
+            found = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        lines.push(format!("{key} = {val}"));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{}\n", lines.join("\n")));
+}
+
+fn launcher_nonlinear_flag() -> bool {
+    launcher_env_i32("nonlinear_renderer", 0) == 1
+}
+
+fn set_launcher_nonlinear_flag(on: bool) {
+    set_launcher_env_val("nonlinear_renderer", if on { "1" } else { "0" });
 }
 
 fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
@@ -534,7 +646,35 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             }
             return;
         }
-        VrRow::StereoMode => vr::set_stereo_mode(idx as u32),
+        VrRow::StereoMode => {
+            if idx == 8 {
+                vr::set_stereo_mode(5);
+                set_launcher_nonlinear_flag(true);
+                s.menu.note = Some("Nonlinear AFW saved — restart from the launcher to apply.".to_owned());
+            } else {
+                let was_nonlinear = launcher_nonlinear_flag();
+                set_launcher_nonlinear_flag(false);
+                vr::set_stereo_mode(idx as u32);
+                if was_nonlinear {
+                    s.menu.note = Some("Switched off Nonlinear AFW — restart from the launcher to apply.".to_owned());
+                }
+            }
+        }
+        VrRow::NonlinearOuter => {
+            let v = idx.min(2).to_string();
+            set_launcher_env_val("nonlinear_outer", &v);
+            s.menu.note = Some("Nonlinear outer density saved — restart from the launcher to apply.".to_owned());
+        }
+        VrRow::NonlinearGrid => {
+            let v = idx.min(1).to_string();
+            set_launcher_env_val("nonlinear_grid", &v);
+            s.menu.note = Some("Nonlinear grid layout saved — restart from the launcher to apply.".to_owned());
+        }
+        VrRow::NonlinearGaze => {
+            let v = usize::from(idx != 0).to_string();
+            set_launcher_env_val("nonlinear_gaze", &v);
+            s.menu.note = Some("Nonlinear gaze tracking saved — restart from the launcher to apply.".to_owned());
+        }
         VrRow::OfxrMode => {
             vr::set_ofxr_mode(idx as u32);
             // When DLSS-FG is enabled in VR settings (modes 0..=2), also enable DLSS
@@ -552,6 +692,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 }
             }
         }
+        VrRow::HairSync => vr::set_hair_sync(idx == 1),
         VrRow::AdaptiveLod => vr::set_adaptive_lod(idx as u32),
         VrRow::PacingTrace => vr::set_pacing_trace(idx as u32),
         VrRow::HudFollow => vr::set_hud_follow(idx as u32),
@@ -587,6 +728,18 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::CheekyPeriphDlaa => vr::set_cheeky_periph_dlaa(idx != 0),
         VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
         VrRow::DlssNrStyle => vr::set_dlss_nr_style(idx as u32),
+        VrRow::FovealScale => {
+            vr::set_next_foveal_scale(vr::FOVEAL_SCALE_STEPS.get(idx).copied().unwrap_or(0));
+            s.menu.note = Some("Foveal render scale saved. Restart to apply.".into());
+        }
+        VrRow::ClarityLod => {
+            vr::set_next_clarity_lod(idx != 0);
+            s.menu.note = Some("Texture LOD saved. Restart to apply.".into());
+        }
+        VrRow::ClarityHistory => vr::set_clarity_history(idx != 0),
+        VrRow::ClarityPeriphery => vr::set_clarity_periphery(idx != 0),
+        VrRow::FoveatedGi => vr::set_foveated_gi(idx != 0),
+        VrRow::NonlinearGi => vr::set_nonlinear_gi(idx != 0),
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
         VrRow::RayTracing => {
             vr::set_rt_mode(idx as u32);
@@ -667,7 +820,11 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "Kestrel Hybrid projects the newest eye over the previous opposite eye using depth. DLSS FG adds intermediate pairs to Hybrid or PureDark AFW."),
+        VrRow::NonlinearOuter => ("Nonlinear Outer Density", "Restart from launcher. Lower resolution outside the fovea box. Mild (3/4) uses the custom lighting shader; Strong (1/2) & Extreme (1/4) save more pixels."),
+        VrRow::NonlinearGrid => ("Nonlinear Grid Layout", "Restart from launcher. Columns warps X only (faster). 2D Grid warps X and Y (9-tile broadcast)."),
+        VrRow::NonlinearGaze => ("Nonlinear Gaze Tracking", "Restart from launcher. Shifts the high-res fovea band toward OpenXR eye gaze (up to +/-1/8 screen)."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Select frame generation or reprojection for Depth 3D, Synced Stereo and Mono. With a DLSS-FG choice, Depth 3D and Mono generate 2x at FPS Lock 1/2 and 3x at 1/3."),
+        VrRow::HairSync => ("Hair Synchronization", "Capture hair color data earlier to reduce color flashes. Applies to new uploads immediately. Does not change hair position."),
         VrRow::AdaptiveLod => ("Adaptive LOD", "Adjust grass and small objects to sustain the real frame rate. Uses the headset refresh and FPS divider. Manual graphics overrides win."),
         VrRow::PacingTrace => ("Pacing diagnostics", "Log OpenXR timing gaps and VR CPU work every five seconds."),
         VrRow::HudFollow => ("HUD follow", "Move the separate gameplay UI as you turn. Lazy follows large turns smoothly. Room uses the recentered direction."),
@@ -683,6 +840,12 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::CheekyPeriphDlaa => ("Cheeky Peripheral DLAA", "Runs a 1/2-scale DLAA pass outside the Cheeky fovea box (uses ~400-600 MB extra VRAM). Off uses zero-VRAM Karis AA."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
         VrRow::DlssNrStyle => ("DLSS-NR Style", "Selects DLSS 5 Neural Rendering style profile (Style A = 0, Style B = 1, Style C = 2). Applies live."),
+        VrRow::FovealScale => ("Foveal Render Scale", "Minimum Cheeky DLSS input per axis. Renders geometry for the entire scene at the higher scale, increasing GPU and VRAM use."),
+        VrRow::ClarityLod => ("Texture LOD Clarity", "Applies an extra -0.5 mip bias to anisotropic textures with Auto-soft. May increase shimmer."),
+        VrRow::ClarityHistory => ("Cheeky Gaze Stability", "Reduces DLSS history resets during small gaze movements."),
+        VrRow::FoveatedGi => ("Foveated GI", "With Cheeky DLSS, nearby pixels on smooth peripheral surfaces share diffuse probe shading. Works with VRS off."),
+        VrRow::NonlinearGi => ("Nonlinear GI Projection", "Experimental. Projects probe sampling onto a denser grid near the Cheeky box. Overrides Foveated GI. Geometry resolution stays uniform."),
+        VrRow::ClarityPeriphery => ("Cheeky Peripheral Detail", "Improves reconstruction outside the Cheeky center region."),
         VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial eye-tracked foveated shading rate on color passes."),
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
         VrRow::RtHistoryFix => ("RT Stereo History Fix", "Restart to apply. True Stereo (AER / Synced) only. Shortens RT denoiser history to cut cross-eye ghosting while keeping GI shadows stable."),
@@ -1778,7 +1941,8 @@ fn show_vr(s: &State, page: usize) {
             spans.push(span(VALUE_AT, txt.to_owned(), Tone::Value));
         }
         let (when_txt, when_tone) = match item {
-            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory => ("restart", Tone::Dim),
+            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory
+            | VrRow::FovealScale | VrRow::ClarityLod => ("restart", Tone::Dim),
             _ => ("now", Tone::Now),
         };
         spans.push(span(WHEN_AT, when_txt, when_tone));
@@ -1791,7 +1955,7 @@ fn show_vr(s: &State, page: usize) {
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let note = s.menu.note.as_deref().unwrap_or("Applies immediately and saves to vr_settings.ini.");
+    let note = s.menu.note.as_deref().unwrap_or("Changes save to vr_settings.ini. Restart for settings marked restart.");
     rows.push(row(Band::Plain, vec![span(1, note, Tone::Now)]));
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
@@ -2481,6 +2645,55 @@ mod tests {
     }
 
     #[test]
+    fn clarity_menu_preserves_restart_and_live_options() {
+        use larp_gpu::vr;
+        const CHILD: &str = "LARP_TEST_CLARITY_MENU";
+        let Ok(stage) = std::env::var(CHILD) else {
+            let root = std::env::temp_dir().join(format!("larp-clarity-menu-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            for stage in ["edit", "restart"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, stage)
+                    .env("LARP_TEST_CLARITY_ROOT", &root)
+                    .env("LOCALAPPDATA", &root)
+                    .env("LARP_VR", "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(result.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        };
+        assert!(matches!(stage.as_str(), "edit" | "restart"));
+        let root = std::env::var_os("LARP_TEST_CLARITY_ROOT").unwrap();
+        assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root);
+        assert!(vr::active());
+        let mut s = open_menu();
+        let restarted = stage == "restart";
+        for (row, selection) in [
+            (VrRow::FovealScale, 2),
+            (VrRow::ClarityLod, 1),
+            (VrRow::ClarityHistory, 1),
+            (VrRow::ClarityPeriphery, 1),
+            (VrRow::FoveatedGi, 1),
+            (VrRow::NonlinearGi, 1),
+        ] {
+            assert!(selection < vr_choices(&s, row).len());
+            if !restarted {
+                assert_eq!(vr_current_idx(&s, row), 0);
+                vr_apply(&mut s, row, selection);
+            }
+            assert_eq!(vr_current_idx(&s, row), selection);
+        }
+        assert_eq!(vr::foveal_scale(), if restarted { 77 } else { 0 });
+        assert_eq!(vr::clarity_lod(), restarted);
+        assert!(vr::clarity_history() && vr::clarity_periphery() && vr::foveated_gi() && vr::nonlinear_gi());
+        assert_eq!(vr_choices(&s, VrRow::FovealScale)[1], "67% (Quality)");
+    }
+
+    #[test]
     fn aer_menu_activates_afw_and_restores_frame_gen() {
         use larp_gpu::vr;
         // Menu confirmation writes settings. Isolate the file and global state.
@@ -2497,6 +2710,11 @@ mod tests {
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success() && stdout.contains("1 passed;"),
                 "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        if let Ok(expected) = std::env::var("LARP_TEST_HAIR_RESTART") {
+            assert!(vr::active());
+            assert_eq!(vr::hair_sync(), expected == "1");
             return;
         }
         let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
@@ -2536,6 +2754,7 @@ mod tests {
         assert!(std::fs::read_to_string(root.join("settings.ini")).unwrap().contains("first_person = on"));
         vr_apply(s,VrRow::TrackedHands,0);
         for (row,key,max) in [
+            (VrRow::HairSync,"hair_sync",1),
             (VrRow::AdaptiveLod,"adaptive_lod",2),
             (VrRow::HudFollow,"hud_follow",2),
             (VrRow::PacingTrace,"pacing_trace",1),
@@ -2551,6 +2770,16 @@ mod tests {
                 assert_eq!(vr_current_idx(s,row),i);
                 let saved=std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
                 assert!(saved.contains(&format!("{key} = {i}\n")));
+                if key == "hair_sync" {
+                    let restart = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                        .env("LARP_TEST_HAIR_RESTART", i.to_string())
+                        .env("LARP_VR", "1")
+                        .output().unwrap();
+                    let stdout = String::from_utf8_lossy(&restart.stdout);
+                    assert!(restart.status.success() && stdout.contains("1 passed;"),
+                        "{stdout}{}", String::from_utf8_lossy(&restart.stderr));
+                }
                 assert_eq!(vr::stereo_mode(),2);
             }
         }
@@ -2580,7 +2809,8 @@ mod tests {
         vr_apply(s, VrRow::StereoMode, 5);
         assert!(vr::afw_fg_selected() && vr::stereo_aer() && vr::stereo_true());
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
-        let extras = [VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::HairSync)));
+        let extras = [VrRow::HairSync, VrRow::AdaptiveLod, VrRow::PacingTrace, VrRow::HudFollow,
             VrRow::AfwNear,
     VrRow::AfwNearVeh, VrRow::HybridFill, VrRow::TrackedHands];
         for idx in [1, 0] {

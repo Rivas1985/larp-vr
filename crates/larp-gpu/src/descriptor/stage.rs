@@ -1102,6 +1102,24 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+/// The same indexed entries as the quick path, without making a page or
+/// following an entry's revocable view pointer. Frame sets have no entry.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -3116,7 +3134,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3803,7 +3821,7 @@ mod tests {
     }
 
     // Production table, range index, staging heap and list order are process globals.
-    fn run_isolated(test: &str) -> bool {
+    pub(crate) fn run_isolated(test: &str) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;

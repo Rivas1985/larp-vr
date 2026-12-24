@@ -190,6 +190,14 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
     return max(0.0f, acc);
 }
 
+#include "nonlinear_probe.hlsli"
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+float2 mrProbeNdc(float2 ndc) {
+    return mad(mrCameraUV(mad(ndc,float2(0.5,-0.5),0.5)),float2(2,-2),float2(-1,1));
+}
+#endif
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
@@ -265,6 +273,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 fullNdc  = float2(
         mad(cam68.z + cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)fullPix.y + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+    fullNdc = mrProbeNdc(fullNdc);
+#endif
     float3 rayDir   = reconstruct_ray(fullNdc, cam8, cam24, cam40);
     float3 viewDir  = normalize(rayDir);
 
@@ -285,7 +296,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
     float  roughSq  = max(0.00100000005f, roughLin * roughLin);
 
-    bool  isFoliage   = ((asuint(gbufMatTex.Load(int3(fullPix, 0)).y) >> 3u) & 1u) != 0u;
+    uint gbufMatY = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
+    bool  isFoliage   = ((gbufMatY >> 3u) & 1u) != 0u;
     float foliageMask = select(isFoliage, 1.0f, 0.0f);
 
     // 128x128x8 blue noise volume.
@@ -331,6 +343,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 jitNdc      = float2(
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+    jitNdc = mrProbeNdc(jitNdc);
+#endif
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
     float  jitDepth = useAltDepth
         ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
@@ -353,7 +368,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     int    risIdx            = -1;
     float  risWeightSum      = 0.0f;
 
-    if (maxLayers > 0)
+    const bool nonlinear = ud[0].w == 0x46565232u;
+    uint owner = WaveGetLaneIndex();
+    if (nonlinear)
+        owner = probe_owner(pix, screenParams.xy, asfloat(ud[0].xy), asfloat(ud[0].z),
+                            linearZ, N, roughLin, gbufMatY, isFoliage);
+
+    if (maxLayers > 0 && owner == WaveGetLaneIndex())
     {
         const int    maxGridX   = (int)gridW - 1;
         const int    maxGridY   = (int)gridH - 1;
@@ -394,6 +415,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 uint pWord0 = pRaw.x;
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+                pNdc = mrProbeNdc(pNdc);
+#endif
                 float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
                 float3 pN   = decode_norm8x3(pRaw.z);
 
@@ -442,6 +466,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
             }
         }
+    }
+
+    // Reconstruct on the original grid before any per-pixel outputs.
+    if (nonlinear)
+    {
+        topIdx = WaveReadLaneAt(topIdx, owner);
+        topWeight = WaveReadLaneAt(topWeight, owner);
+        risIdx = WaveReadLaneAt(risIdx, owner);
+        risWeightSum = WaveReadLaneAt(risWeightSum, owner);
+        bestFallbackIdx = WaveReadLaneAt(bestFallbackIdx, owner);
     }
 
     const bool noProbeFound  = (risWeightSum == 0.0f);
@@ -502,6 +536,47 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     shB.b7 = (0.429042757f * (shDir.x * shDir.x - shDir.y * shDir.y)) * z2;
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
+    // ud[0] is reserved by this replacement. Only the matching host
+    // passes a valid tag. No VRS, derivatives or extra resources required.
+    // Shade diffuse SH once per peripheral 2x2 quad on smooth surfaces.
+    // In a checkerboard dispatch only share horizontal pairs. Validate
+    // the actual pixel coordinates rather than relying on lane ordering.
+    uint sourceLane = WaveGetLaneIndex();
+    bool share = false;
+    if (nonlinear)
+    {
+        float ao0 = WaveReadLaneAt(aoFinal, owner);
+        float3 dir0 = WaveReadLaneAt(shDir, owner);
+        share = owner != sourceLane && abs(aoFinal - ao0) < 0.04f && dot(shDir, dir0) > 0.99f;
+        if (share) sourceLane = owner;
+    }
+    if (ud[0].w == 0x46565231u)
+    {
+        float2 delta = abs(uv - asfloat(ud[0].xy));
+        float radius = max(delta.x, delta.y);
+        float inner = asfloat(ud[0].z);
+        uint lane = WaveGetLaneIndex();
+        // Compute waves may use quad or row-major ordering. Match by
+        // screen-space cell so both layouts choose a neighboring sample.
+        bool pairRows = checkerboardMode != 0u || radius >= inner + 0.10f;
+        uint row = pairRows ? pix.y >> 1u : pix.y;
+        uint cell = (pix.x >> 1u) | (row << 16u) | (pairRows ? 0x8000u : 0u);
+        uint leader = firstbitlow(WaveMatch(cell).x);
+        // Require the representative itself to be a leader in its band.
+        uint donors = WaveActiveBallot(lane == leader && radius > inner && !isFoliage).x;
+        bool valid = (donors & (1u << leader)) != 0u;
+        uint candidate = valid ? leader : lane;
+        uint2 origin = WaveReadLaneAt(pix, candidate);
+        float z0 = WaveReadLaneAt(linearZ, candidate);
+        float3 n0 = WaveReadLaneAt(N, candidate);
+        float ao0 = WaveReadLaneAt(aoFinal, candidate);
+        share = valid && lane != candidate && radius > inner && !isFoliage
+             && all(abs(int2(pix) - int2(origin)) <= 1)
+             && abs(linearZ-z0) < 0.005f * abs(linearZ)
+             && dot(N,n0) > 0.985f && abs(aoFinal-ao0) < 0.06f;
+        sourceLane = share ? candidate : lane;
+    }
+
     // 6. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
     const uint shBase = tsrv_bias(1u);
 
@@ -510,7 +585,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 fallbackSh = 0.0f;
 
     [loop]
-    for (uint k = 0u; k < 5u; ++k)
+    for (uint k = 0u; k < (share ? 0u : 5u); ++k)
     {
         bool isFallback = (k == 4u);
         int pid = select(k == 0u, topIdx.x,
@@ -551,6 +626,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         diffIrr = (fallbackSh * INV_PI) * expCur.x;
     }
+
+    if (nonlinear || ud[0].w == 0x46565231u)
+        diffIrr = WaveReadLaneAt(diffIrr, sourceLane);
 
     // 7. Distant ambient tint and sky fallback.
     float4 cbMain416  = asfloat(cbMain_d[26]);
@@ -730,6 +808,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 pNdc = float2(
             mad(cam68.z + cam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
             mad(-(cam68.w + cam68.w), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+        pNdc = mrProbeNdc(pNdc);
+#endif
         float pRayZ = mad(cam40.x, pNdc.x, mad(cam40.y, pNdc.y, cam40.z));
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 

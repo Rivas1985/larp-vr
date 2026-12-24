@@ -208,6 +208,14 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
     return max(0.0f, acc);
 }
 
+#include "nonlinear_probe.hlsli"
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+float2 mrProbeNdc(float2 ndc) {
+    return mad(mrCameraUV(mad(ndc,float2(0.5,-0.5),0.5)),float2(2,-2),float2(-1,1));
+}
+#endif
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
@@ -288,6 +296,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 fullNdc  = float2(
         mad(cam68.z + cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)fullPix.y + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+    fullNdc = mrProbeNdc(fullNdc);
+#endif
     float3 rayDir  = reconstruct_ray(fullNdc, cam8, cam24, cam40);
     float3 viewDir = normalize(rayDir);
 
@@ -415,6 +426,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 jitNdc      = float2(
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+    jitNdc = mrProbeNdc(jitNdc);
+#endif
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
     float  jitDepth = useAltDepth
         ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
@@ -437,7 +451,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     int    risIdx            = -1;
     float  risWeightSum      = 0.0f;
 
-    if (maxLayers > 0)
+    const bool nonlinear = ud[0].w == 0x46565232u;
+    uint owner = WaveGetLaneIndex();
+    if (nonlinear)
+        owner = probe_owner(pix, screenParams.xy, asfloat(ud[0].xy), asfloat(ud[0].z),
+                            linearZ, N, roughLin, gbufMatY, isFoliage || hasTrans);
+
+    if (maxLayers > 0 && owner == WaveGetLaneIndex())
     {
         const int    maxGridX   = (int)gridW - 1;
         const int    maxGridY   = (int)gridH - 1;
@@ -478,6 +498,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 uint pWord0 = pRaw.x;
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+                pNdc = mrProbeNdc(pNdc);
+#endif
                 float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
                 float3 pN   = decode_norm8x3(pRaw.z);
 
@@ -526,6 +549,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
             }
         }
+    }
+
+    // Reconstruct on the original grid before any per-pixel outputs.
+    if (nonlinear)
+    {
+        topIdx = WaveReadLaneAt(topIdx, owner);
+        topWeight = WaveReadLaneAt(topWeight, owner);
+        risIdx = WaveReadLaneAt(risIdx, owner);
+        risWeightSum = WaveReadLaneAt(risWeightSum, owner);
+        bestFallbackIdx = WaveReadLaneAt(bestFallbackIdx, owner);
     }
 
     const bool noProbeFound  = (risWeightSum == 0.0f);
@@ -591,6 +624,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     shB.b7 = (0.429042757f * (shDir.x * shDir.x - shDir.y * shDir.y)) * z2;
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
+    uint sourceLane = WaveGetLaneIndex();
+    bool share = false;
+    if (nonlinear)
+    {
+        float ao0 = WaveReadLaneAt(aoFinal, owner);
+        float3 dir0 = WaveReadLaneAt(shDir, owner);
+        share = owner != sourceLane && abs(aoFinal - ao0) < 0.04f && dot(shDir, dir0) > 0.99f;
+        if (share) sourceLane = owner;
+    }
     // 8. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
     const uint shBase = tsrv_bias(1u);
 
@@ -599,7 +641,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 fallbackSh = 0.0f;
 
     [loop]
-    for (uint k = 0u; k < 5u; ++k)
+    for (uint k = 0u; k < (share ? 0u : 5u); ++k)
     {
         bool isFallback = (k == 4u);
         int pid = select(k == 0u, topIdx.x,
@@ -640,6 +682,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         diffIrr = (fallbackSh * INV_PI) * expCur.x;
     }
+
+    if (nonlinear)
+        diffIrr = WaveReadLaneAt(diffIrr, sourceLane);
 
     // 9. Translucent back-lit RGB9E5 probe radiance (only when hasTrans && non-zero transTint).
     [branch]
@@ -862,6 +907,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 pNdc = float2(
             mad(cam68.z + cam68.z, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
             mad(-(cam68.w + cam68.w), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
+#ifdef LARP_MULTIRES_PROJECTION
+        pNdc = mrProbeNdc(pNdc);
+#endif
         float pRayZ = mad(cam40.x, pNdc.x, mad(cam40.y, pNdc.y, cam40.z));
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 

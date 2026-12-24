@@ -185,6 +185,14 @@ cbuffer _42_44 : register(b0, space0)
     float4 _44_m0[4] : packoffset(c0);
 };
 
+#ifdef LARP_MULTIRES_PROJECTION
+// The original program only reads constant vectors 1 and 2.
+#define ud asuint_projection
+static const uint4 asuint_projection[1] = { asuint(_44_m0[0]) };
+#include "multires_projection.hlsli"
+#undef ud
+#endif
+
 // The host top level of structure view 0 (table at root parameter 1, dword 8; sites 1, 3).
 uniform RaytracingAccelerationStructure _36 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
@@ -315,8 +323,16 @@ void comp_main()
             float _286 = _258 + _258;
             float _287 = _249 + _249;
             float _288 = (-0.0f) - _286;
+#ifdef LARP_MULTIRES_PROJECTION
+            // Probe positions index packed depth. Unpack only the ray origin,
+            // retaining the original probe index for writes and binning.
+            float2 camera = mrCameraUV(float2(_240 * _249, _238 * _258));
+            float _290 = mad(-2.0f, camera.y, 1.0f);
+            float _292 = mad(2.0f, camera.x, -1.0f);
+#else
             float _290 = mad(_288, _238, 1.0f);
             float _292 = mad(_287, _240, -1.0f);
+#endif
             float _295 = mad(asfloat(heap_ByteAddressBuffer(view_T5_a0).Load<uint>(_259)), _292, mad(_290, asfloat(heap_ByteAddressBuffer(view_T5_a0).Load<uint>(_268)), asfloat(heap_ByteAddressBuffer(view_T5_a0).Load<uint>(_277))));
             uint _296 = 16u + shift_T5_a0;
             uint _304 = 20u + shift_T5_a0;

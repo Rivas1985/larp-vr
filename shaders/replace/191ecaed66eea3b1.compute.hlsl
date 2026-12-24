@@ -28,6 +28,9 @@
 #include "view_heap_layout.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+#endif
 
 // The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
 // each slot begins before the console's view.
@@ -432,8 +435,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float py_f = float(int(py));
         uint  px_u = uint(px_f);
         uint  py_u = uint(py_f);
+#ifdef LARP_MULTIRES_PROJECTION
+        float2 cameraUV = mrCameraUV((float2(px_f,py_f)+0.5f)*float2(inv_w,inv_h));
+        float uv_x = cameraUV.x, uv_y = cameraUV.y;
+#else
         float uv_x = mul_legacy(inv_w, fadd(0.5f, px_f));
         float uv_y = mul_legacy(inv_h, fadd(0.5f, py_f));
+#endif
         float ndc_x = fmad(uv_x, 2.0f, -1.0f);
         float ndc_y = fmad(uv_y, -2.0f, 1.0f);
 
@@ -514,10 +522,18 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float d_nx = tex(e_0_540).Load(int3(uint2(nx_x, nx_y), 0)).x;
         float d_ny = tex(e_0_540).Load(int3(uint2(ny_x, ny_y), 0)).x;
 
+#ifdef LARP_MULTIRES_PROJECTION
+        // Each neighbor can belong to a different density strip.
+        float2 neighbor = mrCameraUV((float2(nx_x,ny_y)+0.5f)*float2(inv_w,inv_h));
+        float ndc_x0 = ndc_x, ndc_y0 = ndc_y;
+        float ndc_x1 = mad(neighbor.x,2.0f,-1.0f);
+        float ndc_y1 = mad(neighbor.y,-2.0f,1.0f);
+#else
         float ndc_x0 = fmad(fmul(fadd(px_u_f, 0.5f), 2.0f), inv_w, -1.0f);
         float ndc_y0 = fmad(fneg(fmul(fadd(py_u_f, 0.5f), 2.0f)), inv_h, 1.0f);
         float ndc_x1 = fmad(fmul(float(int(dx_step)), 2.0f), inv_w, ndc_x0);
         float ndc_y1 = fmad(fneg(fmul(float(int(dy_step)), 2.0f)), inv_h, ndc_y0);
+#endif
 
         uint2 w_1_80_8 = raw_const(e_1_80, sh_1_80, 8u);
         float proj_a = view_float(w_1_80_8, 0u);
@@ -1530,7 +1546,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float su = fmad(step_u, jitter, pos_u);
                             float sv = fmad(step_v, jitter, pos_v);
                             float sz = fmad(step_z, jitter, pos_z);
+#ifdef LARP_MULTIRES_PROJECTION
+                            float samp = heap_tex(heap_off).SampleLevel(samp_4, mrStorageUV(float2(su, sv)), 0.0f).x;
+#else
                             float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+#endif
                             float contrib = eval_contact_step(
                                 samp, sz, step_t, thick_scale, s55_zbias,
                                 cs_v13_op, pos_opacity, neg_rel_bias, cs_v21,
@@ -1545,7 +1565,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float ev = fadd(pos_v, step_v);
                             float pu = fmad(fsub(end_u, eu), jitter, eu);
                             float pv = fmad(fsub(end_v, ev), jitter, ev);
+#ifdef LARP_MULTIRES_PROJECTION
+                            float probe_d = tex(e_0_540).SampleLevel(samp_4, mrStorageUV(float2(pu, pv)), 0.0f).x;
+#else
                             float probe_d = tex(e_0_540).SampleLevel(samp_4, float2(pu, pv), 0.0f).x;
+#endif
                             if (0.0f > probe_d)
                                 InterlockedOr(wave_flags[wave_slot], 1u);
                         }
@@ -1601,7 +1625,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 float su = fmad(step_u, cs_jitter, pos_u);
                 float sv = fmad(step_v, cs_jitter, pos_v);
                 float sz = fmad(step_z, cs_jitter, pos_z);
+#ifdef LARP_MULTIRES_PROJECTION
+                float samp = heap_tex(heap_off).SampleLevel(samp_4, mrStorageUV(float2(su, sv)), 0.0f).x;
+#else
                 float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+#endif
                 float contrib = eval_contact_step(
                     samp, sz, step_t, cs_thick_scale, s55_zbias,
                     cs_neg_op, cs_pos_op, cs_neg_bias, cs_pos_bias,

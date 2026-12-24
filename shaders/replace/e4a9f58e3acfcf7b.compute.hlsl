@@ -158,6 +158,9 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+#endif
 
 // The lists of host view slots view tables are read through (README "Descriptors").
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -846,8 +849,16 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         uint4 vis = asuint(tex(s_vis).Load(int3(px, py, 0)));
         float fx = float(px), fy = float(py);
         float s40 = ldf(s_consts, 0x4cu), s41 = ldf(s_consts, 0x50u);
+#ifdef LARP_MULTIRES_PROJECTION
+        // Reconstruct the camera ray at the visibility pixel. Preserve
+        // the original corner convention and all storage-space depth loads.
+        float2 cameraUV = mrCameraUV(float2(fx,fy)*float2(s40, s41));
+        float ndc_x = mad(cameraUV.x, 2.0f, -1.0f);
+        float ndc_y = mad(cameraUV.y,-2.0f,  1.0f);
+#else
         float ndc_y = mad(-(fy + fy), s41, 1.0f);    // v7 at 0x14c
         float ndc_x = mad(fx + fx, s40, -1.0f);      // v17 at 0x154
+#endif
         if (vis.y != 0u) {
             // 0x188-0x384.
             uint obj = (vis.y & 0xffffu) - 1u;   // v15

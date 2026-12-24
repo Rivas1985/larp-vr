@@ -198,8 +198,70 @@ fn request_for(console: Console, upscaler: u32, requested: u32, output: Option<(
     u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
 }
 
+fn clarity_scale(base: u64, console: Console, output: Option<(u32, u32)>, pct: u32, floor: u32) -> u64 {
+    if upscaler_of(base) != DLSS || pct >= 95 || floor == 0 {
+        return base;
+    }
+    let min = match floor {
+        67 => QUALITY,
+        77 => 0.77,
+        85 => 0.85,
+        100 if native_allowed(console, DLSS, output) => 1.0,
+        _ => return base,
+    };
+    if f32::from_bits(base as u32) >= min { return base; }
+    request_for(console, DLSS, min.to_bits(), output)
+}
+
 fn asked_for() -> u64 {
-    request_for(crate::console::current(), asked_upscaler(), ASKED_SCALE.load(Relaxed), BUDGETED_OUTPUT.get().copied())
+    let console = crate::console::current();
+    let output = BUDGETED_OUTPUT.get().copied();
+    let base = request_for(console, asked_upscaler(), ASKED_SCALE.load(Relaxed), output);
+    if upscaler_of(base) != DLSS || !crate::vr::active() { return base; }
+    if crate::vr::mr_lab::active()
+        && let Some(scale) = crate::vr::mr_lab::packed_scale(crate::vr::active_foveated_dlss_pct()) {
+        return request_for(console,DLSS,scale.to_bits(),output);
+    }
+    clarity_scale(base, console, output, crate::vr::active_foveated_dlss_pct(), crate::vr::foveal_scale())
+}
+
+#[test]
+fn clarity_scale_respects_backend_and_native_budget() {
+    let size = Some((3264,3024));
+    let base = request_for(Console::SeriesX, DLSS, 0.58f32.to_bits(), size);
+    let pick = |pct, floor| clarity_scale(base, Console::SeriesX, size, pct, floor);
+    assert_eq!(pick(100,77), base);
+    assert_eq!(pick(35,0), base);
+    assert_eq!(clarity_scale(base, Console::SeriesS, size, 35, 100), base);
+    assert_eq!(clarity_scale(0, Console::SeriesX, size, 35, 77), 0);
+    let fsr = request_for(Console::SeriesX, FSR, 0.5f32.to_bits(), size);
+    assert_eq!(clarity_scale(fsr, Console::SeriesX, size, 35, 85), fsr);
+    for (step, target) in [(67,(2176,2016)),(77,(2512,2336)),(85,(2768,2576)),(100,(3264,3024))] {
+        let choice = pick(35, step);
+        assert_eq!(scaled_size(3264,3024,f32::from_bits(choice as u32), DLSS),target);
+        assert_eq!(clarity_scale(choice, Console::SeriesX, size, 35, 67),choice);
+    }
+}
+
+/// Constants for the opt-in multi-rate diffuse probe shader only.
+/// Depth, surface materials, specular, velocity and history stay at scene resolution.
+pub(crate) fn lighting_fovea(translucent: bool) -> Option<[u32; 4]> {
+    let pct = crate::vr::active_foveated_dlss_pct();
+    let nonlinear = crate::vr::nonlinear_gi();
+    if (!nonlinear && (translucent || !crate::vr::foveated_gi())) || pct >= 95 || !crate::vr::active() || upscaler() != DLSS {
+        return None;
+    }
+    let (gaze, tracked) = crate::vr::eye_gaze_uv();
+    let uv = if tracked && gaze.iter().all(|x| x.is_finite()) { gaze } else { [0.5; 2] };
+    // Keep the full stabilized DLSS box plus a guard band at full density.
+    let half = pct as f32 * 0.005;
+    let [x, y] = foveated::crop_anchor(uv, pct).map(|u| u.clamp(half, 1.0-half).to_bits());
+    static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    if !SAID[nonlinear as usize + translucent as usize].swap(true, Relaxed) {
+        crate::vr::log_msg(&format!("vr: multi-rate GI constants bound, nonlinear={nonlinear} translucent={translucent} center={pct}% scale={}%, tracked={tracked}",crate::vr::foveal_scale()));
+    }
+    let tag = if nonlinear { 0x46565232 } else { 0x46565231 };
+    Some([x, y, (half + 0.05).to_bits(), tag])
 }
 
 fn native_fallback(taken: u64) -> bool {
@@ -407,15 +469,88 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         scale = (f64::from(scale) * (MAX_RENDER_PIXELS / req_px).sqrt()) as f32;
     }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
+    let match_center = crate::vr::mr_lab::columns() && upscaler_of(selected)==DLSS
+        && std::env::var("LARP_MR_MATCH_CENTER").as_deref()==Ok("1")
+        && matches!(std::env::var("LARP_MR_OUTER").as_deref(), Ok("1" | "2" | "3"))
+        && std::env::var_os("LARP_MR_CENTER").is_none();
+    let proposed = if crate::vr::mr_lab::active() && upscaler_of(selected)==DLSS
+        && std::env::var("LARP_MR_LOGICAL").as_deref()==Ok("1")
+        && std::env::var_os("LARP_MR_CENTER").is_none() {
+        let pct=crate::vr::active_foveated_dlss_pct();
+        let cols=crate::vr::mr_lab::columns();
+        let rate=crate::vr::mr_lab::column_rate(pct);
+        let boost=std::env::var("LARP_MR_SUPERSAMPLE").ok().and_then(|v|v.parse().ok()).unwrap_or(100);
+        let rate=if cols {rate} else {rate.max(2)};
+        // The legacy grid already spends its entire DLSS budget on the
+        // packed buffer. Scale from that grid's actual center, not a smaller
+        // uniform rectangle, so a boost can never reduce central detail.
+        let axis=|n:i32,limit:i32| crate::vr::mr_lab::logical_axis(n as u32,pct,rate)
+            .map_or(n,|v|(v as i32).min(limit));
+        let reference=if cols {render} else {(axis(render.0,width),axis(render.1,height))};
+        let size=mr_center_size(reference,(width,height),pct,rate,cols,boost);
+        static REPORT: std::sync::Once=std::sync::Once::new();
+        REPORT.call_once(||crate::vr::log_msg(&format!("MR center {boost}% base={render:?} boosted packed={size:?}")));
+        size
+    } else { None };
+    let render = if let Some(size)=proposed { size } else if match_center {
+        crate::vr::mr_lab::column_size(
+            render, (width, height), crate::vr::active_foveated_dlss_pct(),
+            std::env::var("LARP_MR_STOCK_DENSITY").as_deref() == Ok("1"),
+            crate::vr::mr_lab::column_rate(crate::vr::active_foveated_dlss_pct()),
+        )
+    } else { render };
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
-        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+        && let Some(scale) = dlss_mip_scale(selected, Some(if match_center && height > 0 {render.1 as f32 / height as f32} else {render.0 as f32 / width as f32}))
     {
         crate::mip_bias::set_scale(Some(scale));
     }
     render
 }
 
+// Nonlinear-only boost relative to the selected DLSS mode. The input to
+// NGX is the unpacked logical plane, so budget that plane before packing.
+fn mr_center_size(base: (i32,i32), display: (i32,i32), pct: u32, outer: u32,
+                  columns: bool, boost: u32) -> Option<(i32,i32)> {
+    if !matches!(boost,125|150|175) || !(20..=85).contains(&pct) ||
+        !(1..=3).contains(&outer) || base.0 < 320 || base.1 < 320 { return None; }
+    let cap = (15_800_000.0 / (base.0 as f64 * base.1 as f64)).sqrt();
+    let scale = (boost as f64 / 100.).min(cap);
+    let axis = |n: i32, limit: i32, rate: u32| {
+        let target = (n as f64 * scale).round().min(limit as f64) as i32;
+        // Choose the nearest aligned packed extent whose true unpacked
+        // dimensions fit output. Avoid clipping a larger map at resolve.
+        (320..=limit.min(6144)).step_by(16).filter_map(|w| {
+            let logical=crate::vr::mr_lab::logical_axis(w as u32,pct,rate)? as i32;
+            (logical<=limit && logical>=n && logical<=target+if cap <= boost as f64 / 100. {0} else {8})
+                .then_some(((logical-target).abs(),w,logical))
+        }).min()
+    };
+    let (_,w,x)=axis(base.0,display.0,outer)?;
+    let (_,h,y)=axis(base.1,display.1,if columns {4} else {outer})?;
+    if i64::from(x)*i64::from(y)>15_800_000 {return None;}
+    Some((w,h))
+}
+
+#[test]
+fn nonlinear_supersample_preserves_resolution_budget() {
+    for columns in [true,false] {
+        for rate in 1..=3 {
+            for pct in [35,50,85] {
+                let mut prev=(1888,1760);
+                for boost in [125,150,175] {
+                    let (w,h)=mr_center_size((1888,1760),(3264,3024),pct,rate,columns,boost).unwrap();
+                    let x=crate::vr::mr_lab::logical_axis(w as u32,pct,rate).unwrap();
+                    let y=crate::vr::mr_lab::logical_axis(h as u32,pct,if columns {4} else {rate}).unwrap();
+                    assert!(x>prev.0 && y>prev.1 && x<=3264 && y<=3024);
+                    assert_eq!((w%16,h%16),(0,0));
+                    prev=(x,y);
+                }
+            }
+        }
+    }
+    assert!(mr_center_size((1888,1760),(3264,3024),35,1,true,100).is_none());
+}
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
@@ -1023,6 +1158,7 @@ struct Context {
     /// Two per-eye low-res DLAA feature slots for CheekyFoveated peripheral anti-aliasing.
     periph_features: [Mutex<FeatureSlot>; 2],
     rr_feature: Mutex<FeatureSlot>,
+    mr_camera: Mutex<Option<(u64, [u32; 2], u32, stereo_mvec::View)>>,
     dispatches: AtomicU64,
     eye_dispatches: [AtomicU64; 2],
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1196,6 +1332,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         features: [Mutex::default(), Mutex::default()],
         periph_features: [Mutex::default(), Mutex::default()],
         rr_feature: Mutex::default(),
+        mr_camera: Mutex::default(),
         dispatches: AtomicU64::new(0),
         eye_dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
         fsr,
@@ -1467,6 +1604,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::host::note_feature(if packed.is_some() { crate::host::MADE_RR } else { crate::host::MADE_SR });
     if packed.is_none() {
         // Count successful SR creation (including standby) from the start
         // of the request, so a slow NGX call cannot hide a quick fallback.
@@ -2054,9 +2192,52 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
-        let color_res = input_resource(list, title_color).cloned();
-        let depth_res = input_resource(list, title_depth).cloned();
-        let vectors_res = input_resource(list, title_vectors).cloned();
+        let mut color_res = input_resource(list, title_color).cloned();
+        let mut depth_res = input_resource(list, title_depth).cloned();
+        let mut vectors_res = input_resource(list, title_vectors).cloned();
+        let lab = crate::vr::mr_lab::active();
+        let nonlinear = lab && crate::vr::mr_lab::consume_scene(render);
+        let snapshot = std::cell::OnceCell::new();
+        let camera_snapshot = || *snapshot.get_or_init(crate::dlssfg::current_camera);
+        let packed_render = render;
+        let packed_scale = scale;
+        // Preserve NGX dimensions when a transition dispatch uses a linear
+        // source between projected frames. Resolve it with the identity map.
+        let logical = if lab { foveated::logical_rect(render, upscale) } else { None };
+        let projected = nonlinear || logical.is_some();
+        let (render, scale, jitter) = if let Some(rect) = logical {
+            let (scale, jitter) = foveated::logical_guides(render, rect.render, scale, jitter);
+            (rect.render, scale, jitter)
+        } else {
+            (render, scale, jitter)
+        };
+        if projected {
+            let resolved = match (&color_res, &depth_res, &vectors_res) {
+                (Some(c), Some(z), Some(v)) if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 => {
+                    list.flush_pending_barriers();
+                    let far_motion = if nonlinear && crate::vr::afw_enabled()
+                        && ctx.flags & FFX_DEPTH_INVERTED != 0 && ctx.flags & FFX_MV_JITTERED == 0
+                        && mr_mixed_motion() && crate::vr::mr_lab::columns()
+                    {
+                        stereo_mvec::far_motion(ctx, camera_snapshot(), dispatch, render, reset,
+                            [read(desc, 0x19C), read(desc, 0x1A0)], read(desc, 0x1A4))
+                    } else { None };
+                    foveated::resolve_projection(list, c, z, v, packed_render, render, packed_scale, nonlinear, far_motion)
+                }
+                _ => None,
+            };
+            let Some([c, z, v]) = resolved else {
+                static FAILED_RESOLVE: AtomicBool = AtomicBool::new(false);
+                if !FAILED_RESOLVE.swap(true, Relaxed) {
+                    crate::vr::log_msg("vr: MR lab resolve unavailable, withholding packed guides");
+                }
+                return;
+            };
+            state.after_foreign(list);
+            color_res = Some(c);
+            depth_res = Some(z);
+            vectors_res = Some(v);
+        }
         let out_res_obj = output_resource(list, out).cloned();
         let found = (
             color_res.as_ref().map(Interface::as_raw),
@@ -2109,7 +2290,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv)) = stereo_mvec::fix(
-                    &list.list,
+                    camera_snapshot(), &list.list,
                     dres,
                     mvres,
                     render,
@@ -2150,7 +2331,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let dlss_out_res: Option<&ID3D12Resource> =
             sharpen_src.as_ref().map(|(r, _, _)| r).or(out_res_obj.as_ref());
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        if !projected && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
@@ -2227,7 +2408,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // compute shaders, cutting DLSS-SR GPU time by 45-80%!
             let fov_pct = if crate::vr::active() { crate::vr::active_foveated_dlss_pct() } else { 100 };
             let (gaze_uv, _) = crate::vr::eye_gaze_uv();
-            let fov_rect = foveated::FoveatedRect::compute(render, upscale, fov_pct, gaze_uv);
+            let fov_rect = logical.or_else(|| foveated::FoveatedRect::compute(render, upscale, fov_pct, gaze_uv));
             let (eval_render, eval_output, foveated_on) = match fov_rect {
                 Some(r) => (r.fov_ren, r.fov_out, true),
                 None => (render, upscale, false),
@@ -2271,6 +2452,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // the full frame so the peripheral region outside the fovea box is temporally
             // anti-aliased instead of raw jittered/noisy bilinear pixels.
             let sr_vectors_res = sr_vectors_hold.as_ref().or(vectors_res.as_ref());
+            // The resolved camera plane carries the sample offset. Follow
+            // that offset when reading it back in the spatial peripheral pass.
+            // Keep NGX and AFW on their original jitter convention.
+            let spatial_jitter = if nonlinear && logical.is_some() { jitter.map(|v| -v) } else { jitter };
             let mut periph_dlaa_out: Option<(ID3D12Resource, foveated::FoveatedRect)> = None;
             if let (Some(r), Some(cres), Some(dres), Some(mvres), Some(ores)) =
                 (fov_rect, color_res.as_ref(), depth_res.as_ref(), sr_vectors_res, dlss_out_res)
@@ -2353,7 +2538,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if let Some((ref dlaa_res, pr)) = periph_dlaa_out {
                     foveated::run_periph(&list.list, dlaa_res, ores, pr, [0.0, 0.0])
                 } else {
-                    foveated::run_periph(&list.list, cres, ores, r, jitter)
+                    foveated::run_periph(&list.list, cres, ores, r, spatial_jitter)
                 }
             } else {
                 false
@@ -2392,7 +2577,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 // When CheekyFoveated subrects are active, omit the un-offset reactive mask
                 // (matching pre-rebase behavior so NGX doesn't read top-left reactive pixels into the fovea).
-                let sr_reactive = if fov_rect.is_some() { std::ptr::null_mut() } else { bias_mask::for_dispatch(false, reactive, None).unwrap_or(std::ptr::null_mut()) };
+                let sr_reactive = if projected || fov_rect.is_some() { std::ptr::null_mut() } else { bias_mask::for_dispatch(false, reactive, None).unwrap_or(std::ptr::null_mut()) };
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive);
                 // SAFETY: an open host list, a live feature and its map.
                 unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
@@ -2406,7 +2591,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if let Some((ref dlaa_res, pr)) = periph_dlaa_out {
                         foveated::run_feather(&list.list, dlaa_res, ores, pr, [0.0, 0.0]);
                     } else {
-                        foveated::run_feather(&list.list, cres, ores, r, jitter);
+                        foveated::run_feather(&list.list, cres, ores, r, spatial_jitter);
                     }
                 }
             }
@@ -2460,6 +2645,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
                 crop_only,
+                if projected { depth_res.as_ref().zip(vectors_res.as_ref()) } else { None },
             );
         }
     });
@@ -3030,6 +3216,11 @@ mod tests {
     }
 }
 
+pub(crate) fn mr_mixed_motion() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_MR_MIXED").as_deref() == Ok("1"))
+}
+
 /// Native CheekyFoveated DLSS D3D12 compute pass:
 /// 1. `CS_Periph`: highlight-limited bilinear upscale of `color` into the peripheral border of `out`.
 /// 2. NGX DLSS runs exclusively on the sharp centered subrect (`fov_ren` -> `fov_out`).
@@ -3057,7 +3248,7 @@ cbuffer PC : register(b0) {
     uint sub_w;
     uint sub_h;
     uint feather;
-    uint _pad;
+    uint detail_mode;
     float jitter_x;
     float jitter_y;
 };
@@ -3102,6 +3293,22 @@ float4 peripheral(uint2 id) {
     float w3=1.0/(1.0+brightness(c3.rgb));
     float w4=1.0/(1.0+brightness(c4.rgb));
     float4 c=(c0*w0+c1*w1+c2*w2+c3*w3+c4*w4)/max(w0+w1+w2+w3+w4,1e-5);
+    // Retain the Karis result on isolated highlights. On a continuous edge,
+    // choose the lower-gradient diagonal instead of averaging across it.
+    if (detail_mode != 0u) {
+        float y0 = brightness(c0.rgb);
+        float a = brightness(c1.rgb), b = brightness(c2.rgb);
+        float d = brightness(c3.rgb), e = brightness(c4.rgb);
+        float lo = min(min(a,b),min(d,e)), high = max(max(a,b),max(d,e));
+        float contrast = high-lo;
+        float trust = saturate(1.0-abs(y0-clamp(y0,lo,high))/(0.01+0.12*high));
+        float axis = saturate(0.5+0.5*(abs(b-d)-abs(a-e))/(contrast+1e-5));
+        float3 along = lerp(c2.rgb+c3.rgb,c1.rgb+c4.rgb,axis)*0.5;
+        float3 estimate = lerp(c0.rgb,along,0.18);
+        float3 lowRGB = min(min(c1.rgb,c2.rgb),min(c3.rgb,c4.rgb));
+        float3 highRGB = max(max(c1.rgb,c2.rgb),max(c3.rgb,c4.rgb));
+        c.rgb = lerp(c.rgb,clamp(estimate,lowRGB,highRGB),0.82*trust);
+    }
     float y=brightness(c.rgb);
     // Look beyond even a 4x4 coarse shading block. Supporting samples
     // on opposite sides keep extended highlights and thin lines intact.
@@ -3111,6 +3318,13 @@ float4 peripheral(uint2 id) {
     [branch] if(y>floorY) {
         float support=min(nearby(p+float2(r,0)),nearby(p-float2(r,0)));
         support=max(support,min(nearby(p+float2(0,r)),nearby(p-float2(0,r))));
+        // The prefilter can erase a one-pixel HDR line. Restore only energy
+        // confirmed on both sides, never a lone bright pixel or 4x4 block.
+        if (support > 1.0 && brightness(c0.rgb) > y) {
+            float gain = saturate((support-y)/max(brightness(c0.rgb)-y,1e-5));
+            c.rgb = lerp(c.rgb,c0.rgb,gain);
+            y = brightness(c.rgb);
+        }
         [branch] if(y>2.0*support+floorY) {
             support=max(support,min(nearby(p+float2(r,r)),nearby(p-float2(r,r))));
             support=max(support,min(nearby(p+float2(r,-r)),nearby(p-float2(r,-r))));
@@ -3210,13 +3424,41 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
+    fn stable_crop(anchor: &std::sync::atomic::AtomicU64, gaze: [f32;2], pct: u32) -> [f32;2] {
+        let half = pct.clamp(20,90) as f32 * 0.005;
+        let center = gaze.map(|p| if p.is_finite() { p.clamp(half,1.0-half) } else { 0.5 });
+        // Keep 15% of the crop width as a guard on each side. Reuse the
+        // shared stereo anchor, expanding the hold threshold from 28% to 35%.
+        stabilize_gaze_with(anchor, center, (pct*5/4).min(90))
+            .map(|u| u.clamp(half,1.0-half))
+    }
+
+    #[test]
+    fn clarity_anchor_reuses_fixations_and_follows_saccades() {
+        let anchor = std::sync::atomic::AtomicU64::new(u64::MAX);
+        assert_eq!(stable_crop(&anchor,[0.5;2],35),[0.5;2]);
+        assert_eq!(stable_crop(&anchor,[0.61,0.52],35),[0.5;2]);
+        let edge=stable_crop(&anchor,[0.99,0.5],35);
+        assert!((edge[0]-0.825).abs()<0.001);
+        assert_eq!(stable_crop(&anchor,[0.81,0.51],35),edge);
+        assert_eq!(stable_crop(&anchor,[0.4,0.4],35),[0.4,0.4]);
+    }
+
+    pub(super) fn crop_anchor(gaze_uv: [f32; 2], pct: u32) -> [f32; 2] {
+        if crate::vr::clarity_history() {
+            stable_crop(&GAZE_ANCHOR, gaze_uv, pct)
+        } else {
+            stabilize_gaze_with(&GAZE_ANCHOR, gaze_uv, pct)
+        }
+    }
+
     impl FoveatedRect {
         pub(super) fn compute(render: [u32; 2], upscale: [u32; 2], pct: u32, gaze_uv: [f32; 2]) -> Option<Self> {
             if pct >= 95 || render[0] < 320 || render[1] < 240 || upscale[0] < 320 || upscale[1] < 240 {
                 GAZE_ANCHOR.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
-            let stable = stabilize_gaze_with(&GAZE_ANCHOR, gaze_uv, pct);
+            let stable = crop_anchor(gaze_uv, pct);
             Self::compute_at(render, upscale, pct, stable)
         }
 
@@ -3376,7 +3618,7 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
             sub_w: r.fov_out[0],
             sub_h: r.fov_out[1],
             feather: r.feather,
-            _pad: 0,
+            _pad: u32::from(crate::vr::clarity_periphery()),
             jitter_x: if jitter[0].is_finite() { jitter[0] } else { 0.0 },
             jitter_y: if jitter[1].is_finite() { jitter[1] } else { 0.0 },
         };
@@ -3493,11 +3735,15 @@ void CS_Downsample(uint3 tid : SV_DispatchThreadID) {
     static DS_PASS: OnceLock<Option<DsPass>> = OnceLock::new();
 
     fn get_ds_pass() -> Option<&'static DsPass> {
-        DS_PASS
+        ds_pass(&DS_PASS, DS_SOURCE)
+    }
+
+    fn ds_pass(cache: &'static OnceLock<Option<DsPass>>, source: &str) -> Option<&'static DsPass> {
+        cache
             .get_or_init(|| {
                 let host = crate::host::host()?;
                 let device = &host.device;
-                let bc = crate::host::compile(DS_SOURCE, s!("CS_Downsample"), s!("cs_5_1")).ok()?;
+                let bc = crate::host::compile(source, s!("CS_Downsample"), s!("cs_5_1")).ok()?;
                 let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bc) }.ok()?;
                 let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
@@ -3642,6 +3888,8 @@ void CS_Downsample(uint3 tid : SV_DispatchThreadID) {
             },
         }
     }
+
+    include!("mr_resolve.rs");
 
     pub(super) fn run_downsample(
         list: &ID3D12GraphicsCommandList,
@@ -4357,7 +4605,38 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         from_clip: M4,
     }
 
+    // Use the last rendered eye, not the last same-eye pose. The downstream
+    // stereo pass composes two consecutive backward flows for DLSS.
+    pub(super) fn far_motion(ctx: &super::Context, snapshot: Option<crate::dlssfg::Camera>, dispatch: u64, size: [u32; 2],
+        reset: bool, planes: [f32; 2], fov: f32) -> Option<([[f32; 4]; 4], f32, f32)> {
+        static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLE.get_or_init(|| std::env::var("LARP_MR_FAR_MOTION").as_deref() == Ok("1")) {
+            return None;
+        }
+        let camera = snapshot?;
+        let eye = camera.near.to_bits() & 1;
+        let curr = View::of(&camera, planes, fov, true)?;
+        let (last, old_size, old_eye, prev) = ctx.mr_camera.lock().ok()?.replace((dispatch, size, eye, curr))?;
+        if reset || last.checked_add(1) != Some(dispatch) || old_size != size || old_eye == eye { return None; }
+        let motion = curr.distant_motion(&prev)?;
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| crate::vr::log_msg("MR distant camera motion active"));
+        Some(motion)
+    }
+
     impl View {
+        fn distant_motion(&self, old: &Self) -> Option<([[f32; 4]; 4], f32, f32)> {
+            let dot: f64 = (0..3).map(|i| self.to_world[2][i]*old.to_world[2][i]).sum();
+            let jump: f64 = (0..3).map(|i| (self.to_world[3][i]-old.to_world[3][i]).powi(2)).sum();
+            if dot < 0.9 || jump > 64.0 || (self.to_clip[1][1]/old.to_clip[1][1]-1.).abs() > 0.05 {
+                return None;
+            }
+            // Reverse Z at 100 metres. Only use an infinite ray for clear sky.
+            let limit = (self.to_clip[3][2]/100. - self.to_clip[2][2]).max(0.);
+            let m = self.clip_to_clip_of(old);
+            if !m.iter().flatten().all(|n| n.is_finite()) { return None; }
+            Some((m, limit as f32, -self.to_clip[2][2] as f32))
+        }
         pub(super) fn of(camera: &crate::dlssfg::Camera, planes: [f32; 2], fov_rad: f32, depth_inverted: bool) -> Option<Self> {
             let m = camera.matrix;
             let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
@@ -4487,7 +4766,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    fn mv_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    pub(super) fn mv_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
         match fmt {
             DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
             DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
@@ -4584,6 +4863,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
     }
 
     pub(super) fn fix(
+        snapshot: Option<crate::dlssfg::Camera>,
         list: &ID3D12GraphicsCommandList,
         depth_res: &ID3D12Resource,
         mv_res: &ID3D12Resource,
@@ -4597,9 +4877,17 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         jitter: [f32; 2],
         vectors_jittered: bool,
     ) -> Option<(usize, ID3D12Resource)> {
-        let cam = crate::dlssfg::current_camera()?;
+        let cam = snapshot?;
         let curr_view = View::of(&cam, planes, fov, depth_inverted)?;
         let eye = (cam.near.to_bits() & 1) as usize;
+        static POSE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POSE_TRACE.get_or_init(||std::env::var_os("LARP_TEST_POSE_FILE").is_some()) {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            if n % 45 < 2 {
+                crate::vr::log_msg(&format!("MR pose {n} eye={eye} aspect={} fov={} back={:?} pos={:?}",cam.aspect,cam.fov_degrees,cam.matrix[2],cam.matrix[3]));
+            }
+        }
         let pass = get_pass()?;
         let host = crate::host::host()?;
         let device = &host.device;
@@ -4930,6 +5218,31 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sky_turn_ignores_ipd_and_matches_both_halves() {
+            let view = |yaw: f32, x: f32| {
+                let (s,c) = yaw.sin_cos();
+                View::of(&crate::dlssfg::Camera {
+                    matrix: [[c,0.,-s,0.],[0.,1.,0.,0.],[s,0.,c,0.],[x,0.,0.,1.]],
+                    near: 0.1, far: 1000., fov_degrees: 90., aspect: 1.,
+                }, [0.1,1000.], 90f32.to_radians(), true).unwrap()
+            };
+            let last = view(0., 0.);
+            for yaw in [-0.1f32, 0., 0.1] {
+                for eye in [-0.032, 0.032] {
+                    let (m, limit, sky) = view(yaw, eye).distant_motion(&last).unwrap();
+                    assert!(limit > 0. && limit < 0.001 && sky < 0.);
+                    for y in [-0.9, 0., 0.9] {
+                        let p = |k: usize| y*m[1][k] + sky*m[2][k] + m[3][k];
+                        assert!((p(0)/p(3)+yaw.tan()).abs()<1e-5);
+                        assert!((p(1)/p(3)-y/yaw.cos()).abs()<1e-5);
+                    }
+                }
+            }
+            assert!(view(1., 0.).distant_motion(&last).is_none());
+            assert!(view(0., 9.).distant_motion(&last).is_none());
+        }
 
         #[test]
         fn clip_to_clip_right_ipd_shift_projects_left() {

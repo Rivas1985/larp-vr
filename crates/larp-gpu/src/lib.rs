@@ -83,6 +83,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod hairtables;
 mod drivercache;
 pub mod dxgi;
 pub mod fence;

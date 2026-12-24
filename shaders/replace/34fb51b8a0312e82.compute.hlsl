@@ -23,6 +23,9 @@ cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
 };
+#ifdef LARP_MULTIRES_PROJECTION
+#include "multires_projection.hlsli"
+#endif
 
 cbuffer CbMain : register(b128, space1)
 {
@@ -252,7 +255,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
 
     // Reconstruct linear depth and view/world-relative position.
+#ifdef LARP_MULTIRES_PROJECTION
+    float2 ndc = mad(mrCameraUV(uv),float2(2,-2),float2(-1,1));
+#else
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
+#endif
     float linearZ = cam8.x / ((cam8.y + 1.0f) - depth);
     float3 rayDir = float3(
         mad(cam8.z,  ndc.x, mad(cam8.w,  ndc.y, cam24.x)),
@@ -261,8 +268,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 pos = rayDir * linearZ;
 
     // Reprojected UV and gather coordinates.
+#ifdef LARP_MULTIRES_PROJECTION
+    // Packed motion endpoints address history. Compare camera motion
+    // and reconstruct previous rays in the uncompressed image plane.
+    float2 historyUV = mad(mvScale, mv, uv);
+    float2 prevUV = mrHistoryUV(historyUV);
+    if (ud[1].z == 0x4d495845u && depth > 0.0f && isfinite(depth)
+        && any(mv != 0.0f) && all(isfinite(mv)) && all(abs(mvScale * mv) < 1.0f))
+    {
+        // Mixed motion already ends on the previous linear camera plane.
+        // The previous projection can have a different gaze center.
+        prevUV = historyUV;
+        historyUV = mrTransform(prevUV, true, true);
+    }
+    float2 prevPixF = mad(screenParams.xy, historyUV, -0.5f);
+#else
     float2 prevUV = mad(mvScale, mv, uv);
     float2 prevPixF = mad(screenParams.xy, prevUV, -0.5f);
+#endif
     float2 gatherUV = (floor(prevPixF) + 1.0f) * screenParams.zw;
 
     // 5. Temporal reprojection and diffuse GI accumulation.

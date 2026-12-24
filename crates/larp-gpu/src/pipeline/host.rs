@@ -896,6 +896,47 @@ impl BindTrace {
     }
 }
 
+// Compiling a view-instanced variant on the recording thread can stall
+// a frame for seconds. Until the variant is ready, use the original PSO
+// with disjoint scissors, which gives exactly the same projection.
+struct MrMesh {
+    create: Box<dyn Fn() -> Option<ID3D12PipelineState> + Send + Sync>,
+    queued: std::sync::atomic::AtomicBool,
+    pso: OnceLock<Option<ID3D12PipelineState>>,
+}
+
+impl MrMesh {
+    fn request(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
+        use std::sync::{atomic::Ordering::Relaxed, mpsc};
+        if let Some(pso) = self.pso.get() { return pso.as_ref(); }
+        if self.queued.swap(true, Relaxed) { return None; }
+        static WORK: OnceLock<Option<mpsc::SyncSender<Arc<MrMesh>>>> = OnceLock::new();
+        let worker = WORK.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Arc<MrMesh>>(512);
+            std::thread::Builder::new().name("MR mesh PSO".into()).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if Arc::strong_count(&job) > 1 {
+                        let _ = job.pso.set((job.create)());
+                    }
+                }
+            }).ok()?;
+            Some(tx)
+        });
+        if let Some(tx) = worker && tx.try_send(self.clone()).is_err() {
+            self.queued.store(false, Relaxed);
+        }
+        None
+    }
+}
+
+impl BuiltPipeline {
+    pub(crate) fn projected(&self) -> Option<&ID3D12PipelineState> {
+        match &self.mr_mesh {
+            Some(m) => m.request(),
+            None => self.mr_pso.as_ref(),
+        }
+    }
+}
 /// Device objects and binding locations produced by the root/PSO builder.
 pub(crate) struct BuiltPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
@@ -904,6 +945,9 @@ pub(crate) struct BuiltPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    mr_mesh: Option<Arc<MrMesh>>,
+    pub(crate) mr_lighting: bool,
+    pub(crate) mr_pso: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
@@ -944,6 +988,7 @@ pub(crate) struct BuiltPipeline {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    pub(crate) indirect: crate::indirect::PipelineFlags,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
 }
@@ -1135,7 +1180,10 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        let indirect = crate::indirect::PipelineFlags::new(
+            built.stages.iter().map(|s| (s.shader.hash.as_str(), s.translated().stores)),
+        );
+        Some(HostPipeline { built, static_data_params, rtas_params, indirect })
     }
 }
 
@@ -1225,6 +1273,16 @@ impl HostPipeline {
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
+        }
+        // Select the prevalidated, binding-identical lighting variant only
+        // for tiled material passes. Camera constants are supplied per draw.
+        let mut mr_lighting = false;
+        if stages.len() == 2 && !fallback && !quad && matches!(stages[0].0.hash.as_str(),
+            "1d7b30217b395cd8" | "23f70fe3863757dc" | "25ebc92075b62822" | "72c739b61097456d")
+            && let Some((bytes, dynamic)) = crate::vr::mr_lab::lighting(&stages[1].0.hash,dxils[1].as_deref()?)
+        {
+            mr_lighting = dynamic;
+            dxils[1] = Some(bytes);
         }
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
@@ -1834,6 +1892,9 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                mr_mesh:None,
+                mr_lighting,
+                mr_pso: None,
                 pso_unk,
                 root_unk,
                 stages: bound,
@@ -1887,11 +1948,42 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name, false) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            // Only build multi-view PSOs for meshes actually drawn against the scene DSV.
+            static VIEW_SUPPORT: OnceLock<bool> = OnceLock::new();
+            let mr_mesh = (crate::vr::mr_lab::fast_enabled() && g.depth_format.0 != 0
+                && *VIEW_SUPPORT.get_or_init(|| {
+                    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+                    // SAFETY: options is the writable structure for OPTIONS3.
+                    let ok = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&raw mut options).cast(), size_of_val(&options) as u32) }.is_ok();
+                    crate::vr::log_msg(&format!("MR view instancing tier {}",options.ViewInstancingTier.0));
+                    ok && options.ViewInstancingTier.0 > 0
+                })).then(|| {
+                let (blend, rasterizer, depth, targets, depth_format, samples) =
+                    (g.blend, g.rasterizer, g.depth, g.targets, g.depth_format, g.samples);
+                let mesh_code = dxils[0].clone();
+                let pixel = dxils.get(1).and_then(|v|v.clone());
+                let label = super::blobs::name("mesh three viewports", name.as_bytes(), &[], "");
+                let signature = root.clone();
+                let create = move || {
+                    let bytes = mesh_code.as_deref()?;
+                    let ms = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+                    let ps = pixel.as_deref().map_or_else(D3D12_SHADER_BYTECODE::default, |b|
+                        D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() });
+                    let g = GraphicsState { blend, rasterizer, depth, targets, depth_format, samples, depth_bounds, ..Default::default() };
+                    mesh_pipeline(&crate::host::host()?.device, &signature, ms, ps, &g, sample_mask, depth_bounds, &label, true)
+                        .inspect_err(|e| {
+                            static FIRST: std::sync::Once = std::sync::Once::new();
+                            FIRST.call_once(||tracing::warn!(?e, "MR mesh instancing rejected"));
+                        }).ok()
+                };
+                Arc::new(MrMesh { create: Box::new(create), queued: Default::default(), pso: OnceLock::new() })
+            });
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
@@ -1901,6 +1993,9 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                mr_mesh,
+                mr_lighting,
+                mr_pso:None,
                 pso_unk,
                 root_unk,
                 stages: bound,
@@ -2047,6 +2142,14 @@ impl HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
+            mr_mesh:None,
+            mr_lighting,
+            mr_pso: if crate::vr::mr_lab::fast_enabled()
+                && !depth_bounds && desc.DSVFormat.0 != 0 && desc.GS.BytecodeLength == 0
+                && desc.PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            {
+                crate::vr::mr_fast::make(&host.device, &desc, code_bytes(&code(0)))
+            } else { None },
             pso,
             root,
             pso_unk,
@@ -2242,6 +2345,19 @@ fn graphics_depth_bounds_pipeline(
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
+fn mesh_stream<S>(device:&ID3D12Device, mut stream:S, name:&str, instanced:bool) -> windows::core::Result<ID3D12PipelineState> {
+    if !instanced { return stream_pipeline(device, &mut stream, name, "mesh"); }
+    #[repr(C)]
+    struct Views<S> {
+        stream:S,
+        views:Sub<D3D12_VIEW_INSTANCING_DESC>,
+    }
+    let locations = [0,1,2].map(|i|D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex:i, RenderTargetArrayIndex:0 });
+    let mut combined = Views {stream, views:Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+        D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount:3, pViewInstanceLocations:locations.as_ptr(), Flags:D3D12_VIEW_INSTANCING_FLAG_NONE })};
+    stream_pipeline(device, &mut combined, name, "mesh")
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -2251,6 +2367,7 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    instanced: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -2268,7 +2385,7 @@ fn mesh_pipeline(
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
     let build = |depth: Sub<_>| {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -2284,10 +2401,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        mesh_stream(device, stream, name, instanced)
     };
     if depth_bounds {
-        let mut stream = Stream {
+        let stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
@@ -2303,7 +2420,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        mesh_stream(device, stream, name, instanced)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

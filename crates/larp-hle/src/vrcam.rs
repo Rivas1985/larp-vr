@@ -192,6 +192,8 @@ fn vehicle_basis(f: &[[f32; 4]; 4], hd_yaw: f32, hd_pitch: f32, tilt_scale: f32)
     ])
 }
 
+mod stereo_eye;
+
 unsafe extern "C" fn propagate_cam_frame_hook(
     frame: *mut [[f32; 4]; 4],
     cam: *mut u8,
@@ -514,11 +516,12 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
         let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
         let eye_bit = if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
-            let right = f[0];
+            // Keep 6DoF and the controller anchor in their original basis.
+            // Roll the actual camera before separating the eyes, so the stereo
+            // baseline is horizontal in render space at any head tilt.
+            let eye_delta = stereo_eye::apply(f, hd.roll, eye_shift_m);
             for i in 0..3 {
-                let d = right[i] * eye_shift_m;
-                f[3][i] += d;
-                total_delta[i] += d;
+                total_delta[i] += eye_delta[i];
             }
             if !LOGGED_FIRST_AER.swap(true, Ordering::Relaxed) {
                 larp_gpu::vr::log_msg(&format!(
