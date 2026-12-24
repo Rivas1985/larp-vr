@@ -10,15 +10,38 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod built on **[
 
 
 
-## LarpCity VR 0.9.331 (beta, on larp-vr v0.9.33)
+## LarpCity VR 0.9.340 (beta, on larp-vr v0.9.33)
 
-- **F10 > VR > Weapon Calibration** (below D-Pad Modifier) adjusts how each weapon sits in your hands: forward/back, up/down, left/right, pitch, yaw and roll. The view stays in 3D with your hands tracked, so the weapon moves live while you choose. A/Enter keeps a value, B/Esc restores it, and B/Esc again returns to the VR menu.
-- **Left hand on heavy weapons:** the same six adjustments place the left hand while it steadies the weapon (hold the barrel with both hands to see them). They move the visible hand only; the aim still follows the line between your two controllers.
-- **A weapon always sits the same way.** It used to keep whatever rotation the draw animation had when it reached the hand, so a calibrated weapon could come out tilted. The grip is now learned once the weapon is held still, and Save stores it with the values.
-- **Test: F10 > VR > Virtual Stock** (Off by default) steadies the aim while you hold a weapon with both hands and its rear at your right shoulder.
-- **Every weapon model keeps its own values.** The first line of the submenu shows the code of the weapon in your hand.
-- **Save** writes `weapon_calibration.ini` beside `larp.exe`. It loads by itself at start and can be shared by copying it into another player's mod folder.
-- **Nonlinear mode** has its own renderer, built from the `larpcity-vr-0.9.331-nonlinear` branch. It uses the same `weapon_calibration.ini`.
+### Weapons in your hands
+- **Two-hand grip.** Hold the left trigger near the fore-end: the left hand takes the weapon's own support point and steers the barrel. Virtual Stock steadies the aim.
+- **Manual reload.** Click the right stick to drop the magazine or open the weapon. Take a new load at your belt with the left trigger, push it in, and draw the slide if the chamber is empty.
+  - **Revolvers:** all rounds together, or one by one (*Revolver Reload*).
+  - **Pump shotguns:** shells one by one, and you work the pump after each shot (*Shotgun Pump*).
+  - **Break-open shotguns:** lift the barrels with your left hand to close them.
+- **Shots leave the barrel**, so you can aim with the iron sights. The red dot can be turned off (*Aim Dot*).
+- **Recoil** in your hands, steadier with both (*Weapon Recoil*: Off, Light, Medium, Strong).
+- **Finger poses** for 53 weapons.
+- **Weapon calibration** (F10 > VR > Weapon Calibration): position and rotation per weapon, for each hand, saved in `weapon_calibration.ini`.
+- **Weapons stay still in your hand** while you walk, and no longer stick to the view.
+
+### Your body
+- **Shoulders, elbows and forearms** hang on your chest instead of following the game's animation.
+- **The torso leans and squats** under the headset, with the feet on the ground (*Body Model*).
+- **Crouching for real** works with empty hands too.
+
+### Hands
+- **Knives and clubs:** hold the right trigger and swing. The game has no command to throw knives.
+- **Both triggers with empty hands** make fists and no longer draw a weapon.
+
+All options are in **F10 > VR**. To go back to the old behaviour, turn off *Manual Reload*, *Shots From Barrel* and *Weapon Recoil*, and set *Body Model* to *Old Arms*.
+
+### Known limits
+- Hand placement is not calibrated for every weapon yet, so a thumb or finger may go through some of them. Use Weapon Calibration.
+- The aim dot is exact at about 15 m and drifts a little at other distances.
+- The **nonlinear** renderer has the same changes but has been tested less.
+- Magazine and shell positions of some weapons were not checked in the headset.
+
+### Also
 - **RTX 50 (Blackwell):** automatic prebuilt ray-tracing compaction is off by default, as in VODKA v0.9.0 (#4149, #4322). `LARP_RT_COMPACT_PREBUILT=1` turns it back on.
 - **Distant building windows no longer stay white or flash at night** (#3340; #4360 by `BUZZARDGTA`, design by `Obuk0`). `LARP_WINDOW_FENCE=0` turns the fix off.
 

@@ -21,7 +21,7 @@ option!(ADAPTIVE_LOD, adaptive_lod, set_adaptive_lod, 2);
 option!(VIRTUAL_STOCK, virtual_stock, set_virtual_stock, 3);
 /// How the left hand takes a weapon: 0 left trigger near it, 1 automatic when near.
 option!(TWO_HAND_GRAB, two_hand_grab, set_two_hand_grab, 1);
-// Weapon magazines, slides and finger poses by hand (this test build starts with them on).
+// Weapon magazines, slides and finger poses by hand.
 option!(MANUAL_RELOAD, manual_reload, set_manual_reload, 1, 1);
 option!(WEAPON_FINGERS, weapon_fingers, set_weapon_fingers, 1, 1);
 /// How a revolver is loaded: 0 round by round, 1 all rounds together.
