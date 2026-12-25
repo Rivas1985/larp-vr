@@ -983,7 +983,16 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         {
             t_ui.x += ((e == 0) ? -eye_half : eye_half) / 2.5;
         }
-        float2 raw_uv = (t_ui / float2(tw, th) + 1.0) * 0.5;
+        uint ui_w, ui_h;
+        ui_tex.GetDimensions(ui_w, ui_h);
+        float ui_aspect = max((float)ui_w, 1.0) / max((float)ui_h, 1.0);
+        float scene_aspect = tw / max(th, 1e-6);
+        // Fit the UI plane's native aspect ratio (16:9) inside the scene's tangent box (tw, th)
+        // so non-16:9 headset resolutions (1.08:1, 4:3, 1:1) never squish HUD/prompts/menus.
+        float2 ui_t = (scene_aspect < ui_aspect)
+            ? float2(tw, tw / ui_aspect)
+            : float2(th * ui_aspect, th);
+        float2 raw_uv = (t_ui / ui_t + 1.0) * 0.5;
         float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
             : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
         if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)

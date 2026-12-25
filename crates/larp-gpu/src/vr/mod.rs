@@ -209,6 +209,12 @@ static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
 static HEAD_DYAW_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_DPITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_LIVE: AtomicBool = AtomicBool::new(false);
+/// True only during live head-tracked VR gameplay (`head_on` in `vr_worker_thread`:
+/// excludes pause menus, map, title screen, cutscenes, F10 overlay, and 3D Screen).
+static HEAD_ON: AtomicBool = AtomicBool::new(false);
+/// Latest 3D scene aspect ratio (`src_w / src_h * 10000`), used to auto-compensate
+/// gameplay `hud_scale` inside the 16:9 `3840x2160` UI plane.
+static SCENE_ASPECT_X10000: AtomicU32 = AtomicU32::new(17778);
 /// Signed residual `(target_yaw - cam_yaw, target_pitch - cam_pitch)` in micro-radians published by
 /// `vrcam::propagate_cam_frame_hook` so `mousehook` converges the title's body/camera to exact 1:1 without overshoot.
 static CAM_REM_YAW_URAD: AtomicI32 = AtomicI32::new(0);
@@ -1849,6 +1855,46 @@ impl FrameModes {
     }
 }
 
+/// Fits a separate UI plane of `ui_aspect` (e.g. 16:9) inside the scene's `(tw, th)` tangent
+/// box so `vrstereo.hlsl`, `hud_follow`, and `MAP_POINTER_UV` share identical UI coordinates.
+fn ui_tangents(tw: f32, th: f32, ui_aspect: f32) -> (f32, f32) {
+    if !ui_aspect.is_finite() || ui_aspect <= 1e-4 || th <= 1e-6 {
+        return (tw, th);
+    }
+    let scene_aspect = tw / th;
+    if scene_aspect < ui_aspect {
+        (tw, tw / ui_aspect)
+    } else {
+        (th * ui_aspect, th)
+    }
+}
+
+/// Pure helper for [`hud_viewport_scale`]: returns `None` outside live gameplay (so menus, map,
+/// title screen, and cutscenes render at full 100% UI size) and auto-compensates `hud_scale`
+/// for narrow headset aspects (1.08:1, 4:3) during live gameplay so vertical text height matches
+/// stock `larp-vr` with un-squished 16:9 width and sharper text, clamped cleanly at `1.0`.
+fn hud_viewport_scale_for(head_on: bool, base: f32, scene_aspect: f32) -> Option<f32> {
+    if !head_on || !base.is_finite() || base >= 0.995 {
+        return None;
+    }
+    const UI_ASPECT: f32 = 3840.0 / 2160.0;
+    let aspect = if scene_aspect.is_finite() { scene_aspect.clamp(0.5, 4.0) } else { UI_ASPECT };
+    let comp = if aspect < UI_ASPECT { UI_ASPECT / aspect } else { 1.0 };
+    let eff = (base * comp).min(1.0);
+    (eff < 0.995).then_some(eff)
+}
+
+/// Effective viewport scale inside the `3840x2160` UI plane for `draw.rs::vr_hud_viewport`.
+/// Returns `None` outside live head-tracked gameplay (pause menus, map, title screen, cutscenes).
+pub(crate) fn hud_viewport_scale() -> Option<f32> {
+    if !active() || crate::overlay::menu_shown() || DISPLAY_MODE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let head_on = HEAD_ON.load(Ordering::Acquire) || fake_head_enabled();
+    let scene_aspect = SCENE_ASPECT_X10000.load(Ordering::Relaxed) as f32 * 1e-4;
+    hud_viewport_scale_for(head_on, hud_scale(), scene_aspect)
+}
+
 // Keep each eye's optical center in the same asymmetric frustum passed to
 // xrEndFrame. The game camera bounds (tw, th) only control source sampling.
 fn native_eye_tangents(fov: openxr::XrFovf) -> [f32; 4] {
@@ -3376,6 +3422,7 @@ fn submit_frame_inner(
 fn release_vr_input() {
     *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = VrControllerState::default();
     set_kerosene_menu_open(false);
+    HEAD_ON.store(false, Ordering::Release);
 }
 
 fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: u32) {
@@ -4010,6 +4057,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         };
 
         let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open && !in_cutscene();
+        HEAD_ON.store(head_on, Ordering::Release);
         // Re-zero 6DoF origin whenever gameplay head-tracking starts (so headset sitting on desk
         // during loading never leaves the player 0.75 m too tall!).
         if head_on && !was_head_on && (if level { frame.raw_position_valid } else { frame.position_valid }) {
@@ -4804,6 +4852,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
 
             let aspect = src_w as f32 / src_h.max(1) as f32;
+            SCENE_ASPECT_X10000.store((aspect * 10_000.0).round().clamp(5000.0, 40_000.0) as u32, Ordering::Relaxed);
             let fallback_fov = {
                 let cf = cam_fov_deg();
                 if head_on && cf >= 55.0 { cf.to_radians() } else { 70.0_f32.to_radians() }
@@ -4835,6 +4884,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                 }
             }
+            let ui_aspect = ui_tex.as_ref().map(|ui| {
+                let udesc = unsafe { ui.GetDesc() };
+                (udesc.Width.max(1) as f32) / (udesc.Height.max(1) as f32)
+            });
             let fixed_tw = FIXED_TW_X1000.load(Ordering::Relaxed) as f32 * 0.001;
             let fscale = fov_scale();
             let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
@@ -4915,12 +4968,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
             // Ambient peripheral fill disabled: keep pure 1-layer opaque OpenXR at tight 0.5° FOV
             // for maximum foreground clarity and rock-solid SteamVR/VD ATW.
+            let (ui_tw, ui_th) = match ui_aspect {
+                Some(ua) => ui_tangents(tw, th, ua),
+                None => (tw, th),
+            };
             let mut ui_scale=1.0;
             if ui_tex.is_some() {
                 flags |= F_HAS_UI;
                 if hud_delta != [0.;2] {
                     flags |= stereo::F_FOLLOW;
-                    ui_scale=f32::from_bits(pack_f16x2(hud_delta[0]/(2.*tw), hud_delta[1]/(2.*th)));
+                    ui_scale=f32::from_bits(pack_f16x2(hud_delta[0]/(2.*ui_tw), hud_delta[1]/(2.*ui_th)));
                 }
             }
             if xr.eyes[0].format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
@@ -4943,7 +5000,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // intersect the right controller's aim ray with the floating screen plane (`z = -2 m`)
             // to drive `menumouse::vr_pointer` and draw a stereo cursor dot on the screen.
             let mut map_hit_tangent: Option<(f32, f32)> = None;
-            if !head_on && !overlay_open && cs.active && cs.right_aim_valid && tw > 1e-3 && th > 1e-3 {
+            if !head_on && !overlay_open && cs.active && cs.right_aim_valid && ui_tw > 1e-3 && ui_th > 1e-3 {
                 let a = frame.views[0].pose.position;
                 let b = frame.views[1].pose.position;
                 let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
@@ -4960,8 +5017,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if t > 0.05 && t < 10.0 {
                         let tx = (org[0] + t * dir[0]) / (-SCREEN_Z);
                         let ty = (org[1] + t * dir[1]) / (-SCREEN_Z);
-                        let u = 0.5 + tx / (2.0 * tw);
-                        let v = 0.5 - ty / (2.0 * th);
+                        let u = 0.5 + tx / (2.0 * ui_tw);
+                        let v = 0.5 - ty / (2.0 * ui_th);
                         if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                             *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(([u, v], std::time::Instant::now()));
@@ -5634,6 +5691,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
     meter.publish(elapsed_ms(), None);
     HEAD_LIVE.store(false, Ordering::Release);
+    HEAD_ON.store(false, Ordering::Release);
     // A null fence event waits indefinitely. Never turn a display timeout
     // into an unbounded wait, or destroy a still-referenced output batch.
     // After an OSR -> AFW switch in mode 2 neither post processor owns
@@ -5703,6 +5761,38 @@ mod tests {
             assert_eq!(modes.tangents(fov,aspect,false,true,1.2,1.,0,0),(1.2,1.2/aspect));
             assert!((modes.tangents(fov,aspect,true,false,0.,1.,0,0).1-0.70).abs()<1e-6);
         }
+    }
+
+    #[test]
+    fn ui_tangents_preserve_aspect_without_clipping() {
+        let ui = 3840.0 / 2160.0;
+        for (tw, th) in [
+            (1.1763, 1.0913), // 1.08:1 (2880x2672)
+            (1.4551, 1.0913), // 4:3 (2560x1920)
+            (1.9401, 1.0913), // 16:9
+            (2.5464, 1.0913), // 21:9 ultrawide
+        ] {
+            let (utw, uth) = ui_tangents(tw, th, ui);
+            assert!(utw <= tw + 1e-5 && uth <= th + 1e-5, "exceeded scene box: ({utw},{uth}) vs ({tw},{th})");
+            assert!((utw / uth - ui).abs() < 1e-4, "wrong UI aspect: {}", utw / uth);
+        }
+    }
+
+    #[test]
+    fn hud_viewport_scale_skips_menus_and_compensates_gameplay_aspect() {
+        let ui = 3840.0 / 2160.0;
+        // Non-gameplay screens (pause menu, map, title, cutscenes) must never be shrunk by hud_scale.
+        assert_eq!(hud_viewport_scale_for(false, 0.40, 2688.0 / 2496.0), None);
+        // 1.08:1 gameplay at 0.40 -> compensated to ~0.6603 so vertical height equals 0.40 * th.
+        let s_hmd = hud_viewport_scale_for(true, 0.40, 2688.0 / 2496.0).unwrap();
+        assert!((s_hmd - 0.40 * ui / (2688.0 / 2496.0)).abs() < 1e-4);
+        // 4:3 gameplay at 0.40 -> compensated to 0.5333.
+        let s_43 = hud_viewport_scale_for(true, 0.40, 4.0 / 3.0).unwrap();
+        assert!((s_43 - 0.40 * ui / (4.0 / 3.0)).abs() < 1e-4);
+        // High hud_scale clamps smoothly to full width (None = 1.00, zero clipping).
+        assert_eq!(hud_viewport_scale_for(true, 0.70, 2688.0 / 2496.0), None);
+        // 16:9 is unchanged.
+        assert!((hud_viewport_scale_for(true, 0.40, ui).unwrap() - 0.40).abs() < 1e-5);
     }
 
     #[test]
