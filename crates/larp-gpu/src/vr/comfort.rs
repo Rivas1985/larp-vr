@@ -25,21 +25,21 @@ option!(VIRTUAL_STOCK, virtual_stock, set_virtual_stock, 3);
 /// How the left hand takes a weapon: 0 left trigger near it, 1 automatic when near.
 option!(TWO_HAND_GRAB, two_hand_grab, set_two_hand_grab, 1);
 // Weapon magazines, slides and finger poses by hand.
-option!(MANUAL_RELOAD, manual_reload, set_manual_reload, 1);
+option!(MANUAL_RELOAD, manual_reload, set_manual_reload, 1, 1);
 option!(WEAPON_FINGERS, weapon_fingers, set_weapon_fingers, 1, 1);
 /// How a revolver is loaded: 0 round by round, 1 all rounds together.
 option!(REVOLVER_RELOAD, revolver_reload, set_revolver_reload, 1, 1);
 /// Pump shotguns: 0 the title pumps, 1 the left hand does after each shot.
-option!(SHOTGUN_PUMP, shotgun_pump, set_shotgun_pump, 1);
+option!(SHOTGUN_PUMP, shotgun_pump, set_shotgun_pump, 1, 1);
 /// Whether the weapon in the hand takes the newest camera's place instead of the last arm pose's.
 option!(WEAPON_SYNC, weapon_sync, set_weapon_sync, 1, 1);
 /// How hard a shot throws the weapon in the hands: 0 not at all, 1 light, 2 medium, 3 strong.
-option!(WEAPON_RECOIL, weapon_recoil, set_weapon_recoil, 3);
+option!(WEAPON_RECOIL, weapon_recoil, set_weapon_recoil, 3, 2);
 /// The red dot where the weapon points, and shots that start at the muzzle along the barrel.
 option!(AIM_DOT, aim_dot, set_aim_dot, 1, 1);
-option!(BARREL_SHOTS, barrel_shots, set_barrel_shots, 1);
+option!(BARREL_SHOTS, barrel_shots, set_barrel_shots, 1, 1);
 /// The player's body around the hands: 0 the old arms, 1 new arms, 2 new arms and body.
-option!(BODY_IK, body_ik, set_body_ik, 2);
+option!(BODY_IK, body_ik, set_body_ik, 2, 2);
 option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);

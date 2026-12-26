@@ -134,13 +134,13 @@ const HANDLING: [(&str, i32, i32); 11] = [
     ("virtual_stock", 0, 3),
     ("weapon_sync", 1, 1),
     ("weapon_fingers", 1, 1),
-    ("body_ik", 0, 2),
+    ("body_ik", 2, 2),
     ("aim_dot", 1, 1),
-    ("barrel_shots", 0, 1),
-    ("weapon_recoil", 0, 3),
-    ("manual_reload", 0, 1),
+    ("barrel_shots", 1, 1),
+    ("weapon_recoil", 2, 3),
+    ("manual_reload", 1, 1),
     ("revolver_reload", 1, 1),
-    ("shotgun_pump", 0, 1),
+    ("shotgun_pump", 1, 1),
 ];
 
 fn handling_values(vr: &HashMap<String, String>) -> [i32; HANDLING.len()] {
@@ -1218,7 +1218,7 @@ mod tests {
         let mut cfg = LauncherConfig::load();
         cfg.install_dir = root;
         cfg.game_dir.clear();
-        assert_eq!(cfg.handling, [0,0,1,1,0,1,0,0,0,1,0]);
+        assert_eq!(cfg.handling, [0,0,1,1,2,1,1,2,1,1,1]);
         for mode in [5, 8, ALTERNATE_AER_INDEX] {
             cfg.stereo_mode = mode;
             cfg.handling = HANDLING.map(|(_, _, max)| max);
