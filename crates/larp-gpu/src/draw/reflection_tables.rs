@@ -18,7 +18,8 @@ impl State {
         words: &[u32],
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let sample = rt::camera(kind)?;
+        let taken = self.xr_taken.take();
+        let sample = rt::begin(kind, crate::xr::sample_for(crate::xr::Pass::Reflection(kind), taken))?;
         let failed = |error| {
             rt::failed(kind, sample.eye, error);
             None
@@ -67,6 +68,12 @@ impl State {
                     return None;
                 };
                 word(which, index)?;
+                // A list written down is translated beside the title's per-frame
+                // rewrite of a persistent table: keep out of it, as every draw does.
+                let _guard = match self.table_slots[1].get(usize::from(slots[which]))?.described {
+                    crate::tablefill::Described::Persistent(i) => crate::list::table_reading(i),
+                    _ => None,
+                };
                 crate::descriptor::view(base.checked_add(index as u64 * 32)?)
             };
             let inputs = rt::Inputs::read(kind, host.title_null(), word, view)?;

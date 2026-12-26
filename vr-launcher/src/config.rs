@@ -178,6 +178,7 @@ pub struct LauncherConfig {
     pub clarity_periphery: bool,
     pub cheeky_periph_dlaa: bool,
     pub vrs_mode: i32,          // 0=Off, 1=Quality, 2=Balanced, 3=Performance
+    pub adaptive_crowd: i32,    // 0=Off, 1=down to 70%, 2=50%, 3=30%
     pub adaptive_lod: i32,      // 0=Off, 1=Grass and clutter, 2=Grass, clutter + distance
     pub afw_near: i32,          // 0=Off, 1=0.50m, 2=0.75m, 3=1.00m, 4=1.25m, 5=1.50m
     pub afw_near_veh: bool,     // Vehicle-only 1.35m cockpit AFW bypass
@@ -252,6 +253,7 @@ impl Default for LauncherConfig {
             cheeky_periph_dlaa: false,
             vrs_mode: 0,
             adaptive_lod: 2,
+            adaptive_crowd: 0,
             afw_near: 0,
             afw_near_veh: true,
             hybrid_reflect: 0,
@@ -739,6 +741,7 @@ impl LauncherConfig {
         cfg.cheeky_periph_dlaa = get_i32(&vr, "cheeky_periph_dlaa", 0) != 0;
         cfg.vrs_mode = get_i32(&vr, "vrs_mode", cfg.vrs_mode).clamp(0, 3);
         cfg.adaptive_lod = get_i32(&vr, "adaptive_lod", cfg.adaptive_lod).clamp(0, 2);
+        cfg.adaptive_crowd = get_i32(&vr, "adaptive_crowd", cfg.adaptive_crowd).clamp(0, 3);
         cfg.afw_near = get_i32(&vr, "afw_near", cfg.afw_near).clamp(0, 5);
         cfg.afw_near_veh = get_i32(&vr, "afw_near_veh", 0) != 0;
         cfg.hybrid_reflect = get_i32(&vr, "hybrid_reflect", 0).clamp(0, 2);
@@ -949,6 +952,7 @@ impl LauncherConfig {
                 ("cheeky_periph_dlaa", i32::from(self.cheeky_periph_dlaa).to_string()),
                 ("vrs_mode", self.vrs_mode.to_string()),
                 ("adaptive_lod", self.adaptive_lod.to_string()),
+                ("adaptive_crowd", self.adaptive_crowd.to_string()),
                 ("afw_near", self.afw_near.clamp(0, 5).to_string()),
                 ("afw_near_veh", i32::from(self.afw_near_veh).to_string()),
                 ("hybrid_reflect", self.hybrid_reflect.clamp(0, 2).to_string()),

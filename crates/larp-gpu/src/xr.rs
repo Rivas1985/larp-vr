@@ -16,14 +16,14 @@ pub fn supported_mode() -> bool {
 }
 
 /// Called once inside VR initialization after the saved profile has been applied.
-/// The legacy title patches and command-list implementation are fixed for the process.
+/// The legacy title patches are fixed for the process.
 pub(crate) fn configure_at_launch() {
     let denoisers = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let available = denoisers.trim() != "0" && !denoisers.trim().eq_ignore_ascii_case("histories");
     let on = supported_mode() && crate::vr::rt_per_eye() && available;
     let _ = AT_START.set(on);
     if on {
-        crate::vr::vr_log("vr: per-eye RT GI and reflections enabled, deferred command lists off");
+        crate::vr::vr_log("vr: per-eye RT GI and reflections enabled");
     }
 }
 
@@ -33,6 +33,67 @@ pub fn enabled_at_launch() -> bool {
 
 pub fn enabled() -> bool {
     enabled_at_launch() && supported_mode()
+}
+
+/// The passes that need the camera of the frame that recorded them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Gi,
+    Reflection(reflections::Kind),
+}
+
+impl Pass {
+    pub(crate) fn of(hash: &str) -> Option<Self> {
+        if hash == gi::PROGRAM {
+            return Some(Self::Gi);
+        }
+        reflections::Kind::of(hash).map(Self::Reflection)
+    }
+
+    pub(crate) fn word(self) -> u64 {
+        match self {
+            Self::Gi => 0,
+            Self::Reflection(reflections::Kind::Opaque) => 1,
+            Self::Reflection(reflections::Kind::Alpha) => 2,
+        }
+    }
+
+    pub(crate) fn from_word(word: u64) -> Option<Self> {
+        Some(match word {
+            0 => Self::Gi,
+            1 => Self::Reflection(reflections::Kind::Opaque),
+            2 => Self::Reflection(reflections::Kind::Alpha),
+            _ => return None,
+        })
+    }
+
+    /// Reads the title's camera and pairs it with the upscaler's. Only
+    /// valid on the title's own recording thread: the camera is in its TLS.
+    pub(crate) fn sample(self) -> Option<gi::camera::Sample> {
+        match self {
+            Self::Gi => gi::camera::at_record(),
+            Self::Reflection(kind) => reflections::camera(kind),
+        }
+    }
+}
+
+/// What a list written down (`crate::list::thin`) took at the title's call.
+/// `None` inside: the call was seen, with no camera fit for a history.
+#[derive(Clone, Copy)]
+pub(crate) struct Taken {
+    pub(crate) pass: Pass,
+    pub(crate) sample: Option<gi::camera::Sample>,
+}
+
+/// The camera of the pass being recorded. A list written down is translated
+/// on another thread, maybe during the next frame, so only what was taken at
+/// the call counts there. Without it the title's own pass runs.
+pub(crate) fn sample_for(pass: Pass, taken: Option<Taken>) -> Option<gi::camera::Sample> {
+    if crate::list::thin_on() {
+        taken.filter(|t| t.pass == pass).and_then(|t| t.sample)
+    } else {
+        pass.sample()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,9 +193,6 @@ mod tests {
             let on = expected == "1";
             assert_eq!(enabled_at_launch(), on);
             assert_eq!(enabled(), on);
-            if on {
-                assert!(!crate::list::thin_on());
-            }
             crate::vr::set_rt_per_eye(!on);
             for mode in [6, 3, 5, 8, 2, 4, 7] {
                 crate::vr::set_stereo_mode(mode);
@@ -189,6 +247,18 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn passes_survive_the_stream_of_words() {
+        use reflections::Kind::{Alpha, Opaque};
+        for pass in [Pass::Gi, Pass::Reflection(Opaque), Pass::Reflection(Alpha)] {
+            assert_eq!(Pass::from_word(pass.word()), Some(pass));
+        }
+        assert_eq!(Pass::from_word(3), None);
+        assert_eq!(Pass::of(gi::PROGRAM), Some(Pass::Gi));
+        assert_eq!(Pass::of("71883e40620a567a"), Some(Pass::Reflection(Opaque)));
+        assert_eq!(Pass::of("0000000000000000"), None);
     }
 
     #[test]

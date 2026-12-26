@@ -21,6 +21,8 @@ struct PopulationState {
     crowd_scale_bits: AtomicU32,
     crowd_cap_scale_bits: AtomicU32,
     traffic_scale_bits: AtomicU32,
+    /// Percent of the scales above in use (VR's Adaptive Crowd).
+    adaptive_pct: AtomicU32,
     crowd_hooked: AtomicBool,
     traffic_hooked: AtomicBool,
     targets: OnceLock<HookTargets>,
@@ -41,6 +43,7 @@ impl PopulationState {
             crowd_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             crowd_cap_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
             traffic_scale_bits: AtomicU32::new(1.0_f32.to_bits()),
+            adaptive_pct: AtomicU32::new(100),
             crowd_hooked: AtomicBool::new(false),
             traffic_hooked: AtomicBool::new(false),
             targets: OnceLock::new(),
@@ -96,9 +99,19 @@ impl PopulationState {
         self.crowd_hooked.load(Ordering::Acquire)
     }
 
+    fn set_adaptive(&self, pct: u32) {
+        if self.adaptive_pct.swap(pct.min(100), Ordering::AcqRel) != pct.min(100) {
+            self.sync_targets();
+        }
+    }
+
+    fn adaptive(&self) -> f32 {
+        self.adaptive_pct.load(Ordering::Acquire) as f32 / 100.0
+    }
+
     fn effective_crowd(&self) -> f32 {
         if self.is_crowd_hooked() {
-            self.crowd()
+            self.crowd() * self.adaptive()
         } else {
             1.0
         }
@@ -106,7 +119,7 @@ impl PopulationState {
 
     fn effective_crowd_cap(&self) -> f32 {
         if self.is_crowd_hooked() {
-            self.crowd_cap()
+            self.crowd_cap() * self.adaptive()
         } else {
             1.0
         }
@@ -128,7 +141,7 @@ impl PopulationState {
 
     fn effective_traffic(&self) -> f32 {
         if self.is_traffic_hooked() {
-            self.traffic()
+            self.traffic() * self.adaptive()
         } else {
             1.0
         }
@@ -187,6 +200,12 @@ pub fn crowd_cap() -> f32 {
 /// Sets the live road & parked traffic density multiplier (`0.0..=1.5`, `None` -> `1.0`).
 pub fn set_traffic(scale: Option<f32>) {
     STATE.set_traffic(scale);
+}
+
+/// Percent of the set densities to use now (VR's Adaptive Crowd). Asked every
+/// frame; the saved sliders keep their values.
+pub fn set_adaptive(pct: u32) {
+    STATE.set_adaptive(pct);
 }
 
 /// Current requested vehicle traffic density multiplier.
@@ -259,6 +278,14 @@ mod tests {
         state.mark_hooked(true, true);
         assert!((bits(&TEST_CROWD_CAP) - 0.4).abs() < 1e-6);
         assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
+        assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
+
+        state.set_adaptive(50);
+        assert!((bits(&TEST_CROWD_CAP) - 0.2).abs() < 1e-6);
+        assert!((bits(&TEST_CROWD) - 0.2).abs() < 1e-6);
+        assert!((bits(&TEST_TRAFFIC) - 0.3).abs() < 1e-6);
+        assert_eq!(state.crowd(), 0.4);
+        state.set_adaptive(100);
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
     }
 }

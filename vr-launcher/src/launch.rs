@@ -2,7 +2,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{ALTERNATE_AER_INDEX, GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
+use crate::config::{GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
 fn set_dlss_presets(cmd: &mut Command, cfg: &LauncherConfig) {
     let dlss_preset = match cfg.dlss_preset {
@@ -50,11 +50,9 @@ fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
     bundled
 }
 
-fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, preference: i32) -> &'static str {
-    // Per-eye RT needs the camera from the title's recording thread.
-    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5 | ALTERNATE_AER_INDEX) {
-        return "0";
-    }
+/// The preference as is: per-eye RT takes the camera at the title's call and
+/// carries it in the list, so it no longer needs direct recording.
+fn deferred_lists_for_launch(preference: i32) -> &'static str {
     match preference {
         1 => "0",
         2 => "auto",
@@ -168,13 +166,7 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_VR", "0");
     }
 
-    // Explicit title diagnostics can remove the histories entirely.
-    let denoisers = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
-    let histories = denoisers.trim() != "0" && !denoisers.trim().eq_ignore_ascii_case("histories");
-    cmd.env(
-        "LARP_DEFER_LISTS",
-        deferred_lists_for_launch(vr_mode, cfg.stereo_mode, cfg.rt_per_eye && histories, cfg.defer_lists),
-    );
+    cmd.env("LARP_DEFER_LISTS", deferred_lists_for_launch(cfg.defer_lists));
 
     let mip_bias = match cfg.mip_bias {
         1 => "auto",
@@ -275,7 +267,7 @@ fn system_ram_gb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALTERNATE_AER_INDEX, deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+    use super::{deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
 
     #[test]
     fn rr_preset_does_not_override_super_resolution() {
@@ -307,20 +299,9 @@ mod tests {
     }
 
     #[test]
-    fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {
+    fn the_deferred_lists_preference_is_passed_as_chosen() {
         for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
-            for mode in [2, 3, 5, ALTERNATE_AER_INDEX] {
-                assert_eq!(deferred_lists_for_launch(true, mode, true, preference), "0");
-                assert_eq!(deferred_lists_for_launch(true, mode, false, preference), saved);
-            }
-            for fix in [false, true] {
-                for mode in [0, 1, 4, 6, 7, 8] {
-                    assert_eq!(deferred_lists_for_launch(true, mode, fix, preference), saved);
-                }
-                for mode in 0..=ALTERNATE_AER_INDEX {
-                    assert_eq!(deferred_lists_for_launch(false, mode, fix, preference), saved);
-                }
-            }
+            assert_eq!(deferred_lists_for_launch(preference), saved);
         }
     }
 }

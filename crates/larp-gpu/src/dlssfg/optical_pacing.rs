@@ -1,6 +1,7 @@
 //! Real-frame cap for stereo OFA. Headset ticks guide the coarse
 //! wait. Only the monotonic refresh grid determines the release deadline.
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::vr;
@@ -46,7 +47,30 @@ fn coarse_wait(due: Instant, now: Instant, tick: Instant, refresh: Duration) -> 
     (ticks > 1).then(|| (ticks - 1, budget))
 }
 
+/// Time the real present thread was held back by the cap (ns), and frames
+/// paced. With the frame interval it gives what a real frame costs.
+static HELD_NS: AtomicU64 = AtomicU64::new(0);
+static PACED: AtomicU64 = AtomicU64::new(0);
+
+/// The two counters since the start: a reader keeps the pair it saw last.
+pub(crate) fn held_totals() -> (u64, u64) {
+    (HELD_NS.load(Relaxed), PACED.load(Relaxed))
+}
+
+/// Mean wait of a frame in the cap between two readings, in ms.
+pub(crate) fn spare_ms(from: (u64, u64), to: (u64, u64)) -> Option<f64> {
+    let frames = to.1.saturating_sub(from.1);
+    (frames != 0).then(|| to.0.saturating_sub(from.0) as f64 / frames as f64 / 1e6)
+}
+
 pub(super) fn pace(period: Duration, divisor: Option<u64>) {
+    let entered = Instant::now();
+    hold(period, divisor);
+    HELD_NS.fetch_add(entered.elapsed().as_nanos() as u64, Relaxed);
+    PACED.fetch_add(1, Relaxed);
+}
+
+fn hold(period: Duration, divisor: Option<u64>) {
     // Only the real present thread uses this lock. The OpenXR worker never
     // takes it, and the caller has released PRESENTING before entering.
     static LAST: Mutex<Option<Beat>> = Mutex::new(None);

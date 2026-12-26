@@ -38,7 +38,7 @@ pub fn level_recenter() -> bool {
     *LEVEL.get_or_init(|| std::env::var("LARP_LEVEL_RECENTER").as_deref() == Ok("1"))
 }
 
-pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, aim_dot, set_aim_dot, barrel_shots, set_barrel_shots, body_ik, set_body_ik, revolver_reload, set_revolver_reload, weapon_recoil, set_weapon_recoil, shotgun_pump, set_shotgun_pump, weapon_sync, set_weapon_sync, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
+pub use comfort::{virtual_stock, set_virtual_stock, two_hand_grab, set_two_hand_grab, manual_reload, set_manual_reload, weapon_fingers, set_weapon_fingers, aim_dot, set_aim_dot, barrel_shots, set_barrel_shots, body_ik, set_body_ik, revolver_reload, set_revolver_reload, weapon_recoil, set_weapon_recoil, shotgun_pump, set_shotgun_pump, weapon_sync, set_weapon_sync, larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, adaptive_crowd, set_adaptive_crowd, adaptive_crowd_pct, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, afw_near_veh, set_afw_near_veh, hybrid_fill, set_hybrid_fill, hybrid_reflect, set_hybrid_reflect, hybrid_debug, set_hybrid_debug, hybrid_settle, set_hybrid_settle, tracked_hands, set_tracked_hands};
 mod pd;
 mod ofxr_osr;
 pub mod framegen;
@@ -1327,6 +1327,7 @@ pub fn save_settings() {
          dpad_mod = {}\n\
          hair_sync = {}\n\
          adaptive_lod = {}\n\
+         adaptive_crowd = {}\n\
          pacing_trace = {}\n\
          hud_follow = {}\n\
          camera_prediction = {}\n\
@@ -1399,6 +1400,7 @@ pub fn save_settings() {
         dpad_mod_mode(),
         u8::from(hair_sync()),
         adaptive_lod(),
+        adaptive_crowd(),
         pacing_trace(),
         hud_follow(),
         camera_prediction(),
@@ -1516,6 +1518,7 @@ fn load_saved_settings() {
             },
             "hair_sync" => if matches!(val, "0" | "1") { set_hair_sync(val == "1"); loaded += 1; },
             "adaptive_lod" => if let Ok(n) = val.parse::<u32>() { set_adaptive_lod(n); loaded += 1; },
+            "adaptive_crowd" => if let Ok(n) = val.parse::<u32>() { set_adaptive_crowd(n); loaded += 1; },
             "pacing_trace" => if let Ok(n) = val.parse::<u32>() { set_pacing_trace(n); loaded += 1; },
             "hud_follow" => if let Ok(n) = val.parse::<u32>() { set_hud_follow(n); loaded += 1; },
             "camera_prediction" => if let Ok(n) = val.parse::<u32>() { set_camera_prediction(n); loaded += 1; },
@@ -3597,7 +3600,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut meter = cadence::Meter::default();
     let mut midpoint_time = None;
     let mut governor = comfort::Governor::default();
+    let mut crowd = comfort::Crowd::default();
     let mut trace = comfort::Trace::default();
+    let (mut stall_logged_ms, mut stalls_unlogged) = (0u64, 0u32);
     let mut follow = comfort::Follow::default();
     let mut continuity = cadence::Continuity::default();
     let mut stereo_holds = 0u32;
@@ -3727,6 +3732,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if unsafe { fence.GetCompletedValue() } >= fence_val { ahead_counts[1] += 1; }
         }
         let work = (pacing_trace()!=0).then(std::time::Instant::now);
+        let mut stages = comfort::Stages::new();
         // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
         if last_actions != Some(cs.active) {
@@ -4089,7 +4095,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let period_ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
         let real = FG_REAL_COPIES.load(Ordering::Relaxed);
         // Synced stereo produces two eye copies per game frame.
-        governor.frame(frame.predicted_display_time,head_on && !stereo_synced() && frame.should_render,period_ns,real);
+        let paced = head_on && !stereo_synced() && frame.should_render;
+        let reading = comfort::Reading::take(frame.predicted_display_time, real, period_ns);
+        governor.frame(paced, reading);
+        crowd.frame(paced, reading);
         let hud_delta=follow.update(if head_on && frame.orientation_valid {hud_follow()}else{0},
             frame.predicted_display_time,RECENTER_GEN.load(Ordering::Relaxed),yaw,pitch);
         was_head_on = head_on;
@@ -4333,6 +4342,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             post.interrupt();
             discarded += 1;
         }
+        stages.mark("input");
         if !chain && fence_val > 0 {
             unsafe {
                 if fence.GetCompletedValue() < fence_val {
@@ -4356,6 +4366,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
         }
 
+        stages.mark("display_fence");
         let projection=modes.stereo;
         // The display fence has retired for Alternate. Keep the provider
         // allocated but discard both eye queues and any pending 3/4 sample.
@@ -5203,6 +5214,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 afw_baseline: baseline,
             };
 
+            stages.mark("prepare");
             let kerosene_upload = if kerosene.poll() {
                 let (kw, kh) = kerosene.dims();
                 match xr.acquire_quad_image(kw, kh) {
@@ -5225,6 +5237,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 xr.set_quad_visible(false, 1.0);
             }
 
+            stages.mark("menu_capture");
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
             let xr_eye_r = &xr.eyes[1].images[frame.image_indices[1] as usize];
             let depth_seq = depth_snap.as_ref().map_or(0, |d| d.seq);
@@ -5493,6 +5506,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if kerosene_upload.is_some() {
                 xr.release_quad_image();
             }
+            stages.mark("framegen_warp");
 
             match rec {
                 Err(e) => {
@@ -5703,7 +5717,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             render_poses[0].orientation = poses[0];
             render_poses[1].orientation = poses[1];
         }
-        if let Err(e) = crate::host::time_hitch(crate::host::HITCH_XR_END, || xr.end_frame(&frame, render_poses, submit_fovs)) {
+        stages.mark("submit");
+        let ended = crate::host::time_hitch(crate::host::HITCH_XR_END, || xr.end_frame(&frame, render_poses, submit_fovs));
+        stages.mark("end_frame");
+        if work.is_some() { stages.report(&mut stall_logged_ms, &mut stalls_unlogged); }
+        if let Err(e) = ended {
             vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
             tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
         } else {

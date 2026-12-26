@@ -577,7 +577,7 @@ fn apply_vr_history_fix(build: &larp_game::KnownBuild, base: usize) {
         return;
     }
     if larp_gpu::xr::enabled_at_launch() {
-        println!("dlss           VR RT history: per-eye GI and reflections, original accumulation lengths, deferred command lists off");
+        println!("dlss           VR RT history: per-eye GI and reflections, original accumulation lengths");
         return;
     }
     let mode = larp_gpu::vr::rt_history_fix();

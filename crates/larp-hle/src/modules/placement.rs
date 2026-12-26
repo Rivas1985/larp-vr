@@ -888,9 +888,16 @@ pub fn effective_frame_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// Eight cores with SMT are included: uncapped there, the title's threads
+/// preempted the list translator a submission waits for (on a 9800X3D it ran
+/// 55% of its time; capped, 82%, and stalls over 1 ms fell by 70%).
+fn caps_title_priority(logical: usize) -> bool {
+    logical <= 16
+}
+
+/// Caps title thread priority requests on 8-core/16-thread and smaller CPUs
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+/// <=16 logical processors, unclamped on larger CPUs; MiniXS #501).
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -905,11 +912,11 @@ fn title_priority_max() -> Option<i32> {
             }
         }
         let logical = effective_frame_threads();
-        if logical <= 12 {
+        if caps_title_priority(logical) {
             tracing::info!(
                 max_priority = 1,
                 logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=16T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
             );
             Some(1)
         } else {
