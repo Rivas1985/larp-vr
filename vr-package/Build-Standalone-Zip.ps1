@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.9.34",
+    [string]$Version = "v0.9.35",
     [string]$OutDir = "dist",
     [switch]$IncludeOpenXRLoader,
     [string]$NonlinearPackage,

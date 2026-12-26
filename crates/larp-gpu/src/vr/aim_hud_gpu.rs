@@ -2,6 +2,17 @@ use super::*;
 #[test]
 #[ignore]
 fn aim_hud_stereo_projection() {
+    check_projection(1024, 1024);
+}
+
+#[test]
+#[ignore = "requires D3D12"]
+fn aim_hud_wide_ui_on_square_eyes() {
+    // A native 16:9 UI must keep both its pixel aspect and stereo center.
+    check_projection(1024, 576);
+}
+
+fn check_projection(ui_w: u32, ui_h: u32) {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::core::Interface;
 
@@ -57,7 +68,7 @@ fn aim_hud_stereo_projection() {
     let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
     let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    let ui = make_tex(eye_w, eye_h, DXGI_FORMAT_R8G8B8A8_UNORM, rt);
+    let ui = make_tex(ui_w, ui_h, DXGI_FORMAT_R8G8B8A8_UNORM, rt);
     let scene = make_tex(src_w, src_h, DXGI_FORMAT_R8G8B8A8_UNORM, rt);
     let z = make_tex(rw, rh, DXGI_FORMAT_R32_FLOAT, rt);
     let xr_l = make_tex(eye_w, eye_h, DXGI_FORMAT_R8G8B8A8_UNORM, rt);
@@ -144,10 +155,10 @@ fn aim_hud_stereo_projection() {
                 list.ClearRenderTargetView(handle, &[v; 4], None);
                 if j == 1 {
                     let rect = windows::Win32::Foundation::RECT {
-                        left: 508,
-                        top: 508,
-                        right: 516,
-                        bottom: 516,
+                        left: ui_w as i32 / 2 - 4,
+                        top: ui_h as i32 / 2 - 4,
+                        right: ui_w as i32 / 2 + 4,
+                        bottom: ui_h as i32 / 2 + 4,
                     };
                     list.ClearRenderTargetView(handle, &[1.; 4], Some(&[rect]));
                 }
@@ -216,6 +227,9 @@ fn aim_hud_stereo_projection() {
                 buf.Unmap(0, None);
                 let x = center[0] / center[2];
                 let y = center[1] / center[2];
+                // A stretched UI would increase the area of this 8x8 marker.
+                let area = center[2] / 255.0;
+                assert!((area - 64.0).abs() < 12.0, "marker area {area}");
                 let dx = 512.
                     * (dir + (0.029759 - dir * 0.0363 + if e == 0 { 0.034 } else { -0.034 }) * inv);
                 let dy = 512. * 0.0888378 * inv;
