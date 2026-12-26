@@ -229,6 +229,8 @@ export component MainWindow inherits Window {
     in-out property <int> frame-rate: 3;
     in-out property <int> neural-rendering: 0;
     in-out property <int> neural-rendering-scale: 0;
+    in-out property <int> cpu-cores: 0;
+    in-out property <int> cpu-workers: 0;
     in-out property <int> defer-lists: 0;
     in-out property <int> mip-bias: 0;
     in-out property <int> ram-trim: 0;
@@ -1378,6 +1380,26 @@ export component MainWindow inherits Window {
                                     "On"
                                 ];
                                 current-index <=> root.heat-haze;
+                            }
+                        }
+
+                        if root.stereo-mode != 8 : SettingRow {
+                            title: "CPU cores";
+                            subtitle: "Fast uses performance cores. Full also allows efficiency cores on hybrid CPUs.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Fast (Default)", "Full (all cores)"];
+                                current-index <=> root.cpu-cores;
+                            }
+                        }
+
+                        if root.stereo-mode != 8 : SettingRow {
+                            title: "Render workers";
+                            subtitle: "Threads recording graphics commands. Auto scales with available cores.";
+                            ComboBox {
+                                width: 250px;
+                                model: ["Auto (Default)", "5", "6", "7", "8"];
+                                current-index <=> root.cpu-workers;
                             }
                         }
 

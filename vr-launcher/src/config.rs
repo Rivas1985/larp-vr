@@ -216,6 +216,8 @@ pub struct LauncherConfig {
     // launcher_env.ini (passed as env vars to larp.exe)
     pub roomstep: bool,
     pub veh_tilt_pct: i32, // 0..=100 -> 0.00..=1.00
+    pub cpu_cores: i32,
+    pub cpu_workers: i32,
     pub defer_lists: i32,  // 0=on (1), 1=off (0), 2=auto
     pub mip_bias: i32,     // 0=auto-soft, 1=auto, 2=-1.0, 3=-1.5, 4=-2.0, 5=off
     pub dlss_preset: i32,  // 0=M (default), 1=K, 2=L
@@ -286,6 +288,8 @@ impl Default for LauncherConfig {
             neural_rendering_scale: 0,
             roomstep: true,
             veh_tilt_pct: 100,
+            cpu_cores: 0,
+            cpu_workers: 0,
             defer_lists: 0,
             mip_bias: 0,
             dlss_preset: 0,
@@ -871,6 +875,13 @@ impl LauncherConfig {
         }
         cfg.roomstep = get_i32(&env, "roomstep", 1) != 0;
         cfg.veh_tilt_pct = get_i32(&env, "veh_tilt_pct", 100).clamp(0, 100);
+        // Keep the existing INI numbering. For core placement, zero (legacy)
+        // and one both map to the first, default entry. Workers retain Auto at zero.
+        cfg.cpu_cores = i32::from(get_i32(&env, "cpu_cores", 0) == 2);
+        cfg.cpu_workers = match get_i32(&env, "cpu_workers", 0) {
+            n @ 1..=4 => n,
+            _ => 0,
+        };
         cfg.defer_lists = get_i32(&env, "defer_lists", 0).clamp(0, 2);
         cfg.mip_bias = get_i32(&env, "mip_bias", 0).clamp(0, 5);
         cfg.dlss_preset = get_i32(&env, "dlss_preset", 0).clamp(0, 2);
@@ -1136,6 +1147,8 @@ impl LauncherConfig {
                 ("nonlinear_renderer", i32::from(self.stereo_mode == 8).to_string()),
                 ("roomstep", if self.roomstep { "1" } else { "0" }.to_string()),
                 ("veh_tilt_pct", self.veh_tilt_pct.to_string()),
+                ("cpu_cores", (1 + self.cpu_cores).to_string()),
+                ("cpu_workers", self.cpu_workers.to_string()),
                 ("defer_lists", self.defer_lists.to_string()),
                 ("mip_bias", self.mip_bias.to_string()),
                 ("dlss_preset", self.dlss_preset.to_string()),
@@ -1208,6 +1221,25 @@ mod tests {
         assert_eq!(local_app_data_larp(), root.join("larp"));
         assert!(find_settings_ini().starts_with(root.join("larp").join("data")));
         Some((root, local_app_data_larp().join("vr_settings.ini")))
+    }
+
+    #[test]
+    fn cpu_preferences_survive_restart() {
+        let Some((_root, _)) = isolated_preferences("cpu-options") else { return };
+        let mut cfg = LauncherConfig::load();
+        let choices = |cfg: &LauncherConfig| (cfg.cpu_cores, cfg.cpu_workers);
+        assert_eq!(choices(&cfg), (0, 0));
+        cfg.cpu_cores = 1;
+        cfg.cpu_workers = 4;
+        cfg.save_for_mode(true).unwrap();
+        assert_eq!(choices(&LauncherConfig::load()), (1, 4));
+        let path = local_app_data_larp().join("launcher_env.ini");
+        let saved = parse_ini_map(&path);
+        assert_eq!(saved["cpu_cores"], "2");
+        update_ini_preserving(&path, None, &[
+            ("cpu_cores", "0".into()), ("cpu_workers", "0".into()),
+        ]).unwrap();
+        assert_eq!(choices(&LauncherConfig::load()), (0, 0));
     }
 
     #[test]
