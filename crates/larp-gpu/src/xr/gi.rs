@@ -18,6 +18,8 @@ const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 const MAX_STORAGE: u64 = 512 << 20;
 const MAX_SLOTS: usize = 10;
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
+/// The title's temporal GI dispatch (the bundled replacement's program).
+pub(crate) const PROGRAM: &str = "34fb51b8a0312e82";
 
 pub(crate) fn counters() -> Option<[u64; 3]> {
     let s = STATE.try_lock().ok()?;
@@ -315,9 +317,9 @@ pub(crate) fn dispatch(
     heap: &HostHeap,
     param: u32,
     groups: [u32; 3],
+    sample: Option<Sample>,
     single: impl FnMut() -> Option<u32>,
 ) -> bool {
-    let sample = camera::at_record();
     let mut state = super::lock(&STATE);
     static FIRST: OnceLock<()> = OnceLock::new();
     FIRST.get_or_init(

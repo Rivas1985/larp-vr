@@ -194,6 +194,7 @@ export component MainWindow inherits Window {
     in-out property <bool> cheeky-periph-dlaa: false;
     in-out property <int> vrs-mode: 0;
     in-out property <int> adaptive-lod: 2;
+    in-out property <int> adaptive-crowd: 0;
     in-out property <int> afw-near: 0;
     in-out property <bool> afw-near-veh: true;
     in-out property <int> hybrid-reflect: 0;
@@ -1265,6 +1266,21 @@ export component MainWindow inherits Window {
                         }
 
                         SettingRow {
+                            title: "Adaptive Crowd & Traffic";
+                            subtitle: "When Adaptive LOD is not enough, thins out pedestrians and vehicles in small steps.";
+                            ComboBox {
+                                width: 250px;
+                                model: [
+                                    "Off",
+                                    "Down to 70%",
+                                    "Down to 50%",
+                                    "Down to 30%"
+                                ];
+                                current-index <=> root.adaptive-crowd;
+                            }
+                        }
+
+                        SettingRow {
                             title: "Ray Tracing Mode";
                             subtitle: "VR Clean uses RT GI & reflections with fast raster shadows.";
                             ComboBox {
@@ -1290,7 +1306,7 @@ export component MainWindow inherits Window {
 
                         if root.show-rt-per-eye : SettingRow {
                             title: "FIX RT GI and Reflection flickering";
-                            subtitle: "Keeps separate histories for each eye and automatically disables Deferred Command Lists for this VR mode.";
+                            subtitle: "Keeps separate histories for each eye.";
                             CheckBox {
                                 text: root.rt-per-eye ? "On" : "Off";
                                 checked <=> root.rt-per-eye;
@@ -1420,9 +1436,9 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.native-stereo && (!root.show-rt-per-eye || !root.rt-per-eye) : SettingRow {
+                        if !root.native-stereo : SettingRow {
                             title: "Deferred Command Lists (LARP_DEFER_LISTS)";
-                            subtitle: "Off can eliminate micro-stuttering and improve frame pacing in VR.";
+                            subtitle: "On spreads rendering work over more CPU threads (more FPS). Try Off if you see micro-stuttering.";
                             ComboBox {
                                 width: 250px;
                                 model: ["On (VODKA Default)", "Off (Smoother Pacing)", "Auto"];

@@ -102,13 +102,12 @@ pub(crate) fn camera(kind: Kind) -> Option<Sample> {
     let view = camera.as_ref().and_then(gi::camera::view);
     let mut s = super::lock(&LANES[kind as usize]);
     s.seen += 1;
-    let active = s.pairing.gi(tag.filter(|_| view.is_some()), Instant::now()) && !s.disabled;
+    let active = s.pairing.gi(tag.filter(|_| view.is_some()), Instant::now());
     s.allowed += u64::from(active);
     if s.seen <= 2 || s.seen.is_multiple_of(300) || (active && s.allowed == 1) {
         tracing::info!(?kind,?tag,render=?s.render,seen=s.seen,allowed=s.allowed,streak=s.pairing.streak(),active,"AER: RT camera");
     }
     if !active {
-        s.reset();
         return None;
     }
     let (eye, serial) = tag?;
@@ -117,6 +116,18 @@ pub(crate) fn camera(kind: Kind) -> Option<Sample> {
         serial,
         view: view?,
     })
+}
+
+/// Begins the pass on the thread that translates it, in list order. A frame
+/// with no usable camera breaks the history here, not at the title's call,
+/// where the pass of an earlier frame may still be untranslated.
+pub(crate) fn begin(kind: Kind, sample: Option<Sample>) -> Option<Sample> {
+    let mut s = super::lock(&LANES[kind as usize]);
+    let sample = sample.filter(|_| !s.disabled);
+    if sample.is_none() {
+        s.reset();
+    }
+    sample
 }
 
 pub(crate) fn failed(kind: Kind, eye: usize, error: anyhow::Error) {

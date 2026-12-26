@@ -231,7 +231,7 @@ pub(super) fn panel_open() -> bool {
     size() != Size::Off
 }
 
-pub(super) fn gpu_busy() -> Option<f32> {
+pub(crate) fn gpu_busy() -> Option<f32> {
     let v = f32::from_bits(BUSY.load(Ordering::Relaxed));
     v.is_finite().then_some(v)
 }

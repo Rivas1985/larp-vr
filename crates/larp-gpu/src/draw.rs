@@ -573,6 +573,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// The camera taken at the title's call for the per-eye RT pass that
+    /// follows (`crate::xr::Taken`), in a list written down.
+    xr_taken: Option<crate::xr::Taken>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -5215,6 +5218,11 @@ fn trace_graphics_bind(
 }
 
 impl State {
+    /// The per-eye RT pass recorded next, and its camera at the title's call.
+    pub(crate) fn set_xr_taken(&mut self, taken: crate::xr::Taken) {
+        self.xr_taken = Some(taken);
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
@@ -5230,6 +5238,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             pipeline,
+            xr_taken,
             heaps,
             graphics,
             compute,
@@ -5331,6 +5340,7 @@ impl State {
             heap_pass_heap,
             heap_use_notes,
         } = self;
+        *xr_taken = None;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -7861,7 +7871,7 @@ impl State {
 
     fn stereo_gi(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
         let [stage] = p.stages.as_slice() else { return false };
-        if stage.shader.hash != "34fb51b8a0312e82" || !crate::xr::enabled() {
+        if stage.shader.hash != crate::xr::gi::PROGRAM || !crate::xr::enabled() {
             return false;
         }
         // The private shader is built against the bundled GI replacement's
@@ -7884,7 +7894,8 @@ impl State {
         let heap = crate::descriptor::heap(self.heaps[0] as This);
         let Some(host) = heap.host() else { return false };
         let key = std::ptr::from_ref(heap) as usize;
-        if !crate::xr::gi::dispatch(list, p, host, param, groups, || self.single(key, host)) {
+        let sample = crate::xr::sample_for(crate::xr::Pass::Gi, self.xr_taken.take());
+        if !crate::xr::gi::dispatch(list, p, host, param, groups, sample, || self.single(key, host)) {
             return false;
         }
         // The private PSO used four words of this parameter. Force a full

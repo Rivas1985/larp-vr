@@ -109,6 +109,24 @@ fn find_vicehook_overlay() -> Option<HWND> {
     }
 }
 
+/// Whether a BGRA capture came back opaque everywhere: `PrintWindow` can lose
+/// the layered window's alpha and give its empty part as solid black.
+fn alpha_lost(src: &[u8], row_bytes: usize, x_step: usize, y_step: usize) -> bool {
+    !src.is_empty()
+        && src
+            .chunks_exact(row_bytes)
+            .step_by(y_step)
+            .all(|row| row.chunks_exact(4).step_by(x_step).all(|px| px[3] == 255))
+}
+
+/// The empty part of such a capture is transparent again. Panels and text
+/// over them are never pure black; anything that is lets the game show.
+fn clear_backdrop(bgra: &mut [u8]) {
+    for px in bgra.chunks_exact_mut(4) {
+        px[3] = if px[0] | px[1] | px[2] == 0 { 0 } else { 255 };
+    }
+}
+
 fn kerosene_installed() -> bool {
     let Some(exe) = std::env::current_exe().ok() else {
         return false;
@@ -307,6 +325,9 @@ impl KeroseneOverlayState {
         let row_bytes = (w as usize) * 4;
         let y_step = (h / 96).max(1) as usize;
         let x_step = (w / 64).max(1) as usize;
+        // Without this a small notification covered the view with a black
+        // rectangle and took the controllers for the menu.
+        let alpha_lost = alpha_lost(src, row_bytes, x_step, y_step);
         let mut y_count = 0u32;
         let mut y0 = 0usize;
         while y0 < h as usize {
@@ -321,7 +342,9 @@ impl KeroseneOverlayState {
             while y < h as usize {
                 let i = y * row_bytes + x * 4;
                 total_samples += 1;
-                if src[i + 3] > 2 {
+                if alpha_lost && src[i] | src[i + 1] | src[i + 2] == 0 {
+                    // Nothing drawn here.
+                } else if src[i + 3] > 2 {
                     any_alpha = true;
                     filled_samples += 1;
                     col_filled += 1;
@@ -365,6 +388,9 @@ impl KeroseneOverlayState {
 
         self.bgra.resize(len, 0);
         self.bgra.copy_from_slice(src);
+        if alpha_lost {
+            clear_backdrop(&mut self.bgra);
+        }
         // If Direct2D/PrintWindow left alpha=0 on opaque RGB pixels, derive alpha from luminance.
         if !any_alpha && any_rgb {
             for px in self.bgra.chunks_exact_mut(4) {
@@ -517,5 +543,30 @@ impl KeroseneOverlayState {
             list.ResourceBarrier(&[to_common]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{alpha_lost, clear_backdrop};
+
+    #[test]
+    fn a_black_backdrop_is_cleared_and_real_alpha_is_kept() {
+        let (w, h) = (64usize, 40usize);
+        let mut shot = [0u8, 0, 0, 255].repeat(w * h);
+        // A notification in the corner, in a panel's near-black.
+        for y in 2..6 {
+            for x in 40..60 {
+                shot[(y * w + x) * 4..][..3].copy_from_slice(&[6, 10, 13]);
+            }
+        }
+        assert!(alpha_lost(&shot, w * 4, 1, 1));
+        clear_backdrop(&mut shot);
+        assert_eq!(shot[3], 0);
+        assert_eq!(shot[(3 * w + 50) * 4 + 3], 255);
+        assert_eq!(shot.chunks_exact(4).filter(|px| px[3] != 0).count(), 80);
+        // With per-pixel alpha the capture is taken as it is.
+        assert!(!alpha_lost(&shot, w * 4, 1, 1));
+        assert!(!alpha_lost(&[], w * 4, 1, 1));
     }
 }

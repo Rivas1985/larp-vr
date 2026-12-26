@@ -1382,6 +1382,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
+    crate::population::set_adaptive(larp_gpu::vr::adaptive_crowd_pct());
     let tier = larp_gpu::vr::adaptive_tier() as u8;
     let detail_changed = tier != APPLIED_DETAIL.load(Ordering::Relaxed);
     if !detail_changed && !QUEUED.load(Ordering::Acquire) {

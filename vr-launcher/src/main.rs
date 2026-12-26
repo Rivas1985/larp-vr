@@ -190,6 +190,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_cheeky_periph_dlaa(cfg.cheeky_periph_dlaa);
     ui.set_vrs_mode(cfg.vrs_mode);
     ui.set_adaptive_lod(cfg.adaptive_lod);
+    ui.set_adaptive_crowd(cfg.adaptive_crowd);
     ui.set_afw_near(cfg.afw_near);
     ui.set_afw_near_veh(cfg.afw_near_veh);
     ui.set_hybrid_reflect(cfg.hybrid_reflect);
@@ -296,6 +297,7 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.cheeky_periph_dlaa = ui.get_cheeky_periph_dlaa();
     cfg.vrs_mode = ui.get_vrs_mode();
     cfg.adaptive_lod = ui.get_adaptive_lod();
+    cfg.adaptive_crowd = ui.get_adaptive_crowd();
     cfg.afw_near = ui.get_afw_near();
     cfg.afw_near_veh = ui.get_afw_near_veh();
     cfg.hybrid_reflect = ui.get_hybrid_reflect();

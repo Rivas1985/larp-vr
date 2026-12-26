@@ -70,11 +70,6 @@ const MOST_THREADS: usize = 32;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Per-eye RT reads the camera on the thread recording the dispatch.
-        // Enforce this here too for direct starts and inherited environment settings.
-        if crate::xr::enabled_at_launch() {
-            return false;
-        }
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
         // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
@@ -83,6 +78,11 @@ pub(crate) fn on() -> bool {
             _ => true,
         };
         if !enabled {
+            return false;
+        }
+        // Native Stereo reads its eye offsets on the thread that records.
+        // Here too for direct starts and inherited environment settings.
+        if crate::vr::active() && crate::vr::native_selected() {
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
@@ -252,6 +252,8 @@ pub(super) struct Front {
     has_work: bool,
     /// Even a state-only prefix can have external work recorded on its back.
     handed_any: bool,
+    /// The bound pipeline is a per-eye RT pass ([`take_camera`]).
+    xr_pass: Option<crate::xr::Pass>,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -325,6 +327,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
+        self.xr_pass = crate::pipeline::xr_pass(pipeline);
         self.put([RESET, pipeline as u64]);
     }
 
@@ -2403,6 +2406,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const XR_CAMERA: u64 = after(22);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2468,6 +2472,48 @@ fn record(handle: u64) -> [u64; RECORD] {
 
 // ---------------------------------------------------------------------------
 // The methods that write their calls down.
+
+/// `SetPipelineState`, noting whether it is a per-eye RT pass.
+extern "system" fn set_pipeline_noted(this: This, pipeline: This) {
+    set_pipeline(this, pipeline);
+    front(this).xr_pass = crate::pipeline::xr_pass(pipeline);
+}
+
+/// Per-eye RT needs the title's camera, which is in the TLS of the thread
+/// that records the dispatch: read (and paired with the upscaler's) now, and
+/// written down before the call. The translation takes it from the stream.
+fn take_camera(this: This) {
+    let f = front(this);
+    let Some(pass) = f.xr_pass else { return };
+    if f.closed || f.recording.is_none() || !crate::xr::enabled() {
+        return;
+    }
+    let sample = pass.sample();
+    f.put_with(XR_CAMERA, &[pass.word()], &[bytes_of(sample.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), 1)]);
+}
+
+extern "system" fn dispatch_noted(this: This, x: u32, y: u32, z: u32) {
+    take_camera(this);
+    dispatch(this, x, y, z);
+}
+
+extern "system" fn dispatch_x_noted(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    take_camera(this);
+    dispatch_x(this, x, y, z, flags);
+}
+
+extern "system" fn execute_indirect_noted(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    take_camera(this);
+    execute_indirect(this, signature, max, arguments, offset, count, count_offset);
+}
 
 extern "system" fn list_close(this: This) -> HRESULT {
     locked_front(this).close();
@@ -2882,6 +2928,12 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
                 super::with_back_state(back_mut(), |_, s| s.set_table_noted(compute, slot, handle, layout));
             }
+            XR_CAMERA => {
+                if let Some(pass) = crate::xr::Pass::from_word(word(w, 0)) {
+                    let sample = at_slice::<crate::xr::gi::camera::Sample>(w, 1, 1).first().copied();
+                    super::with_back_state(back_mut(), |_, s| s.set_xr_taken(crate::xr::Taken { pass, sample }));
+                }
+            }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
@@ -3151,7 +3203,7 @@ const MINE: [(usize, *const ()); 56] = [
     (10, list_reset as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
+    (14, dispatch_noted as *const ()),
     (15, copy_buffer_region as *const ()),
     (16, copy_texture_region as *const ()),
     (17, copy_resource as *const ()),
@@ -3161,7 +3213,7 @@ const MINE: [(usize, *const ()); 56] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_noted as *const ()),
     (26, barrier as *const ()),
     (28, begin_query as *const ()),
     (29, end_query as *const ()),
@@ -3184,14 +3236,14 @@ const MINE: [(usize, *const ()); 56] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
-    (59, execute_indirect as *const ()),
+    (59, execute_indirect_noted as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
     (69, write32 as *const ()),
     (70, write64 as *const ()),
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
+    (78, dispatch_x_noted as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
