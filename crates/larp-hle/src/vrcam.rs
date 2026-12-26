@@ -61,10 +61,10 @@ fn level_basis(f: &[[f32; 4]; 4], yaw: f32, pitch: f32) -> [[f32; 4]; 3] {
 /// resumes from it, so the world stays where it was in the headset instead of snapping to the
 /// game camera the gun had turned (each snap left the view a few degrees off the HMD).
 static LAST_DECOUPLED_YAW: Mutex<Option<f32>> = Mutex::new(None);
-/// Latched `(HeadDriveState, six_dof_offset)` from Pass 0 (Left eye) of Synced Sequential Stereo,
+/// Latched `(HeadDriveState, six_dof_offset, vehicle_aim)` from Pass 0 (Left eye) of Synced Sequential Stereo,
 /// reused verbatim on Pass 1 (Right eye, `dt = 0`) so BOTH eyes render from the exact same head
 /// orientation & 6DoF position (matching `atw_render_q = stamped_l` with 0.00 deg error!).
-static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3])>> = Mutex::new(None);
+static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3], bool)>> = Mutex::new(None);
 /// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
 /// Timestamp of the last VR melee swing so the camera stays tightly tethered to the head
@@ -325,6 +325,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     }
     if !frame.is_null() && larp_gpu::vr::head_tracking_live() && !in_cutscene {
         let f = unsafe { &mut *frame };
+        let game_camera = *f;
 
         // 0. Disable the title's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
         //    true native VR vertical FOV (`[camFrame + 0x50]`, default 92 deg) so the title renders
@@ -332,9 +333,11 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         let dof_ptr = unsafe { (frame as *mut u8).add(0xA0).cast::<f32>() };
         unsafe { dof_ptr.write_unaligned(0.0) };
         let vr_fov = larp_gpu::vr::cam_fov_deg();
+        let mut aim_zoom = false;
         if vr_fov >= 55.0 {
             let fov_ptr = unsafe { (frame as *mut u8).add(0x50).cast::<f32>() };
             let cur_fov = unsafe { fov_ptr.read_unaligned() };
+            aim_zoom = !cur_fov.is_finite() || cur_fov < 30.0;
             // Override normal gameplay cameras (skip sniper/zoom scopes < 30 deg), allowing both widening and reduction.
             if cur_fov.is_finite() && cur_fov >= 30.0 {
                 unsafe { fov_ptr.write_unaligned(vr_fov) };
@@ -347,21 +350,24 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    (During normal play, `mousehook` drives the title's camera natively so motion vectors, TAA,
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
-        let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
+        let seat = crate::vehicle::seat();
+        let in_vehicle = seat != crate::vehicle::Seat::None;
         larp_gpu::vr::set_third_person_active(is_third_person);
         larp_gpu::vr::set_in_vehicle(in_vehicle);
-        let (hd, six_dof_off) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
+        larp_gpu::vr::vehicle_hud::seat(seat as u64);
+        let vehicle_aim = in_vehicle && larp_gpu::vr::vehicle_hud::active();
+        let (hd, six_dof_off, vehicle_aim) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
             // Pass 1 (Right eye, `dt = 0`): reuse Pass 0's exact head orientation & 6DoF offset
             // so Left and Right eyes share the identical pose `Q_0` (zero Right-eye ATW judder!).
             let latched = *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            latched.unwrap_or_else(|| (larp_gpu::vr::head_drive_state(), larp_gpu::vr::six_dof_offset()))
+            latched.unwrap_or_else(|| (larp_gpu::vr::head_drive_state(), larp_gpu::vr::six_dof_offset(), vehicle_aim))
         } else {
             let cur_hd = larp_gpu::vr::head_drive_state();
             let cur_off = larp_gpu::vr::six_dof_offset();
             if larp_gpu::vr::stereo_synced() {
-                *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_hd, cur_off));
+                *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_hd, cur_off, vehicle_aim));
             }
-            (cur_hd, cur_off)
+            (cur_hd, cur_off, vehicle_aim)
         };
         // A held trigger can re-enter decoupled aim in the same display tick.
         // Rebase at the same camera generation as the Synced left/right pair.
@@ -501,7 +507,11 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 // `mousehook` fighting the vehicle's heading).
                 // While aiming in third-person (`third_person_aiming()`), keep `f[0..3]` aligned
                 // with the title's real aim camera so the aiming reticle and bullet trajectory match 100%!
-                let basis = if in_vehicle {
+                let basis = if vehicle_aim {
+                    // Head deltas already drive the game's look axis in this mode.
+                    // A second rotation here would separate the view and aim again.
+                    None
+                } else if in_vehicle {
                     tp_in_place_basis(f)
                 } else if larp_gpu::vr::third_person_aiming() {
                     None
@@ -641,6 +651,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
         //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
         let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q, hd.local_epoch);
+        let eye_center = f[3];
         let shifted = larp_gpu::vr::aer_next_eye_shift();
         let eye_bit = if let Some((eye, eye_shift_m)) = shifted {
             // Keep 6DoF and the controller anchor in their original basis.
@@ -695,6 +706,10 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             unsafe { gpos_ptr.write_unaligned(gpos) };
             *last = Some((gpos, total_delta));
         }
+        larp_gpu::vr::aim_hud::camera(
+            pose_tag, eye_bit, shifted.is_some() && !aim_zoom, is_third_person,
+            game_camera, eye_center, *f, hd,
+        );
     } else {
         let mut g = FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_some() {

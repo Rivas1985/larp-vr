@@ -519,6 +519,76 @@ float2 translated_sample(int e, float2 q0, float2 q)
     return q;
 }
 
+// Gamepad LT on foot. Only the unused hand payload carries aim data.
+// Two extra words after the depth splat buffer store one shared, filtered
+// inverse distance and the camera timestamp. No readback on the frame path.
+bool use_aim_hud()
+{
+    return (hand_l1 & 0xFFFFFFF6u) == 0x41494D06u &&
+        (flags & (F_AER|F_HAS_UI|F_RETICLE|F_HIDE_UI_CENTER|F_HANDS|F_FLAT)) == (F_AER|F_HAS_UI);
+}
+
+float depth_median(int2 p)
+{
+    int2 hi = int2(rw,rh)-1;
+    float a=dep.Load(int3(clamp(p+int2(-1,0),0,hi),0));
+    float b=dep.Load(int3(clamp(p+int2( 1,0),0,hi),0));
+    float c=dep.Load(int3(clamp(p+int2(0,-1),0,hi),0));
+    float d=dep.Load(int3(clamp(p+int2(0, 1),0,hi),0));
+    float v=dep.Load(int3(p,0));
+    float lo=max(min(a,b),min(c,d)), high=min(max(a,b),max(c,d));
+    return afw_z(clamp(v,min(lo,high),max(lo,high)));
+}
+
+float2 aim_intercept(float2 axis)
+{
+    float3 o=asfloat(uint3(hand_r0,hand_r1,hand_r2));
+    return o.xy - axis*o.z;
+}
+
+[numthreads(1,1,1)]
+void CS_Aim(uint3 tid:SV_DispatchThreadID)
+{
+    uint slot = 2u*eye_w*eye_h;
+    float2 axis=float2(reticle_tx,reticle_ty);
+    float sourceX = ((hand_l1 & 1u)==0u ? -0.5 : 0.5)*abs(afw_baseline);
+    float2 offset=aim_intercept(axis)-float2(sourceX,0);
+    float inv=0.0;
+    bool ok=all(abs(axis)<float2(tw,th)) && all(isfinite(offset));
+    // Project the unmodified game camera ray into this real eye's depth.
+    [unroll] for (int j=0;j<3;j++)
+    {
+        float2 t=axis+offset*inv;
+        float2 uv=0.5+t/float2(2*tw,-2*th);
+        float z=depth_median(texel_at(uv*float2(src_w,src_h)));
+        float nextInv=1.0/max(z,1.0);
+        ok = ok && all(uv>0) && all(uv<1) && isfinite(z) && z>=1.0 &&
+            (j!=2 || length(offset*(nextInv-inv)) < 0.002);
+        inv=nextInv;
+    }
+    // Never use a weapon/hand just in front of the camera as the HUD plane.
+    // If depth jumps at an edge, ease back to the original HUD instead.
+    bool reset=(hand_l1 & 8u)!=0u;
+    float prev=reset ? -1.0 : asfloat(land[slot]);
+    uint dt=reset ? 0u : hand_l0-land[slot+1];
+    if (ok || (prev>=0 && dt<=160u))
+    {
+        float target=ok ? inv : 0.0;
+        if(prev>=0 && dt<=160u)
+        {
+            // Generated/repeated frames from the same camera do not advance the filter.
+            float alpha=1.0-exp2(-float(dt)/45.0);
+            inv=lerp(prev,target,alpha);
+        }
+        else inv=target;
+    }
+    else inv=-1.0;
+    land[slot]=asuint(inv);
+    land[slot+1]=hand_l0;
+}
+
+
+
 [numthreads(8, 8, 1)]
 void CS_Warp(uint3 tid : SV_DispatchThreadID)
 {
@@ -979,7 +1049,21 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         float2 t_ui = float2(wr_ui.x, -wr_ui.y) / max(-wr_ui.z, 1e-6);
         // Place the HUD/prompts at ~2.5 m convergence during immersive 3D gameplay instead of
         // optical infinity so eyes fuse button prompts cleanly near close-up doors/NPCs/cars.
-        if ((flags & F_AMBIENT_FILL) != 0u && eye_half > 1e-4)
+        bool placed=false;
+        [branch] if (use_aim_hud())
+        {
+            float inv=asfloat(land[2u*eye_w*eye_h]);
+            if (inv>=0.0)
+            {
+                float2 axis=float2(reticle_tx,reticle_ty);
+                float eyeX=(e==0 ? -0.5 : 0.5)*afw_baseline;
+                float2 target=axis+(aim_intercept(axis)-float2(eyeX,0))*inv;
+                // Inverse mapping: positive camera up is negative texture Y.
+                t_ui-=float2(target.x,-target.y);
+                placed=true;
+            }
+        }
+        if (!placed && (flags & F_AMBIENT_FILL) != 0u && eye_half > 1e-4)
         {
             t_ui.x += ((e == 0) ? -eye_half : eye_half) / 2.5;
         }
@@ -993,7 +1077,8 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             ? float2(tw, tw / ui_aspect)
             : float2(th * ui_aspect, th);
         float2 raw_uv = (t_ui / ui_t + 1.0) * 0.5;
-        float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
+        // While aiming, the aim point replaces the Lazy/Room HUD anchor.
+        float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - (placed ? float2(0,0) : unpack_h2(asuint(ui_scale)))
             : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
         if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
         {
