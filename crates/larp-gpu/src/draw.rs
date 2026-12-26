@@ -576,6 +576,9 @@ pub(crate) struct State {
     /// The camera taken at the title's call for the per-eye RT pass that
     /// follows (`crate::xr::Taken`), in a list written down.
     xr_taken: Option<crate::xr::Taken>,
+    /// The Native Stereo eye the calls that follow were recorded for, in a
+    /// list written down (`crate::vr::dual::recorded`).
+    eye_taken: Option<crate::vr::dual::recorded::Recorded>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -5223,6 +5226,15 @@ impl State {
         self.xr_taken = Some(taken);
     }
 
+    pub(crate) fn set_eye_taken(&mut self, eye: Option<crate::vr::dual::recorded::Recorded>) {
+        self.eye_taken = eye;
+    }
+
+    /// The Native Stereo eye being recorded, if one.
+    fn eye(&self) -> Option<crate::vr::dual::recorded::Recorded> {
+        if crate::list::thin_on() { self.eye_taken } else { crate::vr::dual::recorded::now() }
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
@@ -5239,6 +5251,7 @@ impl State {
         let State {
             pipeline,
             xr_taken,
+            eye_taken,
             heaps,
             graphics,
             compute,
@@ -5341,6 +5354,7 @@ impl State {
             heap_use_notes,
         } = self;
         *xr_taken = None;
+        *eye_taken = None;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -6440,7 +6454,7 @@ impl State {
         if self.depth != 0 {
             crate::list::uses(list, self.depth as This, depth_state);
         }
-        crate::vr::dual::decal::visibility::before_draw(list, &self.targets);
+        crate::vr::dual::decal::visibility::before_draw(list, &self.targets, self.eye().as_ref());
         self.targets_noted = Some((list.uses_key(), depth_state));
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::TARGETS_NOTED, 1);
@@ -6966,14 +6980,16 @@ impl State {
                     None => &mut stack_values[..dwords],
                 };
                 let mut probe_offset = None;
+                let eye = if crate::list::thin_on() { self.eye_taken } else { crate::vr::dual::recorded::now() };
                 for u in &t.host.user_data {
                     if matches!(u.root, RootType::Other(crate::shader_replace::USER_NATIVE_PROBE | crate::shader_replace::USER_NATIVE_SHADOW)) {
                         // Each allowlisted program has exactly one set of c5 constants.
                         let offset = probe_offset.get_or_insert_with(|| {
+                            let Some(eye) = eye else { return [0.; 3] };
                             if u.root == RootType::Other(crate::shader_replace::USER_NATIVE_SHADOW) {
-                                crate::vr::dual::local_shadow::offset(&stage.shader.hash)
+                                eye.shadow_offset(&stage.shader.hash)
                             } else {
-                                crate::vr::dual::probe_offset()
+                                eye.probe_offset()
                             }
                         });
                         values[u.index as usize] = offset[u.dword as usize].to_bits();
@@ -7835,7 +7851,8 @@ impl State {
 
     fn native_mask(&mut self, list:&HostList, p:&HostPipeline) -> Option<crate::vr::dual::decal::mask::Restore> {
         use crate::vr::dual::decal::mask;
-        if !p.compute || !mask::wanted() || self.heaps[0]==0 {return None}
+        if !p.compute || self.heaps[0]==0 {return None}
+        let eye=self.eye().filter(|e|mask::wanted(Some(e)))?;
         let [stage]=p.stages.as_slice() else{return None};
         let generator=mask::Generator::from_hash(&stage.shader.hash)?;
         let (param,8..)=stage.user_data? else{return None};
@@ -7866,7 +7883,7 @@ impl State {
         let heap=crate::descriptor::heap(self.heaps[0] as This);
         let host=heap.host()?;
         let key=std::ptr::from_ref(heap) as usize;
-        mask::record(list,p,generator,host,param,camera,original,previous,||self.single(key,host))
+        mask::record(&eye,list,p,generator,host,param,camera,original,previous,||self.single(key,host))
     }
 
     fn stereo_gi(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
@@ -8914,7 +8931,7 @@ impl State {
                 .find(|u| u.index == 5 && u.root == RootType::Table)
                 .map_or(1, |u| u.slot);
             if let Some(id) = self.resolve_table_resource(true, slot, 96 / 4) {
-                crate::vr::dual::decal::visibility::observe(id);
+                crate::vr::dual::decal::visibility::observe(id, self.eye().as_ref());
             }
         }
         if crate::hairtables::enabled()

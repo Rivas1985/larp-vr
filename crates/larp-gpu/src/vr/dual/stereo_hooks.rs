@@ -1084,6 +1084,20 @@ pub(crate) fn probe_offset() -> [f32; 3] {
     shared_probe_offset(ctx.rec.cam_eye[ctx.eye & 1][3], ctx.rec.union_cam[3])
 }
 
+/// What this thread records now: the frame's generation, the eye and the
+/// draw list. Cheap, to be compared at every call.
+#[inline]
+pub(super) fn recording_key() -> Option<(u64, usize, u32)> {
+    let eye = dual_pass_active_eye()?;
+    Some((DP_FRAME_CTX_GEN.load(Ordering::Acquire), eye, TLS_CUR_DL_TYPE.with(|c| c.get())))
+}
+
+/// The camera of `eye`, negated.
+pub(super) fn negative_eye(eye: usize) -> Option<[f32; 3]> {
+    let rec = get_dp_frame_ctx()?.rec;
+    Some([0, 1, 2].map(|i| -rec.cam_eye[eye & 1][3][i]))
+}
+
 /// Returns the active stereo pass (`0` or `1`) while native stereo is executing.
 #[allow(dead_code)]
 pub fn dual_pass_active_pass() -> Option<u32> {

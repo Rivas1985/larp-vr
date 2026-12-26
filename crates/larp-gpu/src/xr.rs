@@ -72,10 +72,14 @@ impl Pass {
     /// Reads the title's camera and pairs it with the upscaler's. Only
     /// valid on the title's own recording thread: the camera is in its TLS.
     pub(crate) fn sample(self) -> Option<gi::camera::Sample> {
-        match self {
+        let mut sample = match self {
             Self::Gi => gi::camera::at_record(),
             Self::Reflection(kind) => reflections::camera(kind),
+        }?;
+        if crate::vr::native_stereo() {
+            sample.origin = crate::vr::dual::rt_origin();
         }
+        Some(sample)
     }
 }
 

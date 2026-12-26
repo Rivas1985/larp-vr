@@ -1960,10 +1960,6 @@ pub use dual::{available as dual_pass_available,install as install_dual_pass,rec
 const DUAL_PASS:u32=10;
 static NATIVE_RATE:AtomicU32=AtomicU32::new(1);
 pub fn native_rate()->u32{NATIVE_RATE.load(Ordering::Acquire)}
-pub(crate) fn native_selected() -> bool { stereo_mode() == DUAL_PASS }
-/// Whether Native Stereo chosen now only works fully after a restart: its
-/// RT histories and direct recording are fixed at the start.
-pub fn native_needs_restart() -> bool { !crate::xr::enabled_at_launch() || crate::list::thin_on() }
 pub fn native_stereo() -> bool { stereo_mode() == DUAL_PASS && !screen_view() }
 pub fn finish_dual_pass_setup() {
     if stereo_mode() == DUAL_PASS && !dual_pass_available() {

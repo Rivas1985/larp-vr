@@ -80,11 +80,6 @@ pub(crate) fn on() -> bool {
         if !enabled {
             return false;
         }
-        // Native Stereo reads its eye offsets on the thread that records.
-        // Here too for direct starts and inherited environment settings.
-        if crate::vr::active() && crate::vr::native_selected() {
-            return false;
-        }
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (jfm1894 on #3863; every caller today comes after the device).
         if crate::host::host().is_none() {
@@ -254,6 +249,8 @@ pub(super) struct Front {
     handed_any: bool,
     /// The bound pipeline is a per-eye RT pass ([`take_camera`]).
     xr_pass: Option<crate::xr::Pass>,
+    /// The Native Stereo eye the stream last named ([`Self::note_eye`]).
+    eye: crate::vr::dual::recorded::Key,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -328,7 +325,25 @@ impl Front {
         self.submitted = false;
         self.retain(pipeline);
         self.xr_pass = crate::pipeline::xr_pass(pipeline);
+        self.eye = None;
         self.put([RESET, pipeline as u64]);
+    }
+
+    /// Names the Native Stereo eye recorded now, if it is another than that
+    /// of the calls before: the translation cannot see it.
+    #[inline]
+    fn note_eye(&mut self) {
+        let key = crate::vr::dual::recorded::key();
+        if key != self.eye {
+            self.name_eye(key);
+        }
+    }
+
+    #[cold]
+    fn name_eye(&mut self, key: crate::vr::dual::recorded::Key) {
+        self.eye = key;
+        let eye = crate::vr::dual::recorded::now();
+        self.put_with(EYE, &[], &[bytes_of(eye.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), 1)]);
     }
 
     #[inline]
@@ -337,7 +352,10 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_work |= !is_pure_state_op(command[0]);
+        if !is_pure_state_op(command[0]) {
+            self.note_eye();
+            self.has_work = true;
+        }
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
@@ -351,7 +369,12 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_work |= !is_pure_state_op(op);
+        if !is_pure_state_op(op) {
+            if op != EYE {
+                self.note_eye();
+            }
+            self.has_work = true;
+        }
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -2407,6 +2430,7 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 const XR_CAMERA: u64 = after(22);
+const EYE: u64 = after(23);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2933,6 +2957,10 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     let sample = at_slice::<crate::xr::gi::camera::Sample>(w, 1, 1).first().copied();
                     super::with_back_state(back_mut(), |_, s| s.set_xr_taken(crate::xr::Taken { pass, sample }));
                 }
+            }
+            EYE => {
+                let eye = at_slice::<crate::vr::dual::recorded::Recorded>(w, 0, 1).first().copied();
+                super::with_back_state(back_mut(), |_, s| s.set_eye_taken(eye));
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");

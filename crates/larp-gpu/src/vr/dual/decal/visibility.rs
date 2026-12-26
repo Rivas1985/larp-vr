@@ -1,6 +1,6 @@
 //! DL81 rasterizes only the visible decal triangles. Its second pass reuses
 //! the first eye's attachment. Uncovered texels must not keep valid IDs.
-use super::stereo_hooks;
+use crate::vr::dual::recorded::Recorded;
 use crate::{host::HostList, object::This};
 use std::sync::{
     Arc,
@@ -17,11 +17,8 @@ pub(super) fn begin() {
 
 // Called only after the resolve has bound its tables. Keep identities, not
 // borrowed GPU resources. Reacquire from the live RTV on the second eye.
-pub(crate) fn observe(id: usize) {
-    if id == 0
-        || stereo_hooks::dual_pass_active_eye() != Some(0)
-        || stereo_hooks::current_dl_type() != Some(81)
-    {
+pub(crate) fn observe(id: usize, eye: Option<&Recorded>) {
+    if id == 0 || !eye.is_some_and(|e| e.draws(0, 81)) {
         return;
     }
     let Some(tex) = crate::resource::host_copy_made(id as This) else {
@@ -43,19 +40,15 @@ fn valid(d: &D3D12_RESOURCE_DESC) -> bool {
         && d.MipLevels == 1
         && d.SampleDesc.Count == 1
 }
-fn claim(pending: &AtomicUsize, id: usize, eye: Option<usize>, dl: Option<u32>) -> bool {
+fn claim(pending: &AtomicUsize, id: usize, right: bool) -> bool {
     id != 0
-        && eye == Some(1)
-        && dl == Some(81)
+        && right
         && pending.compare_exchange(id, 0, AcqRel, Acquire).is_ok()
 }
-pub(crate) fn before_draw(list: &HostList, targets: &[usize]) {
+pub(crate) fn before_draw(list: &HostList, targets: &[usize], eye: Option<&Recorded>) {
     let id = PENDING.load(Acquire);
-    if id == 0
-        || stereo_hooks::dual_pass_active_eye() != Some(1)
-        || stereo_hooks::current_dl_type() != Some(81)
-        || !targets.contains(&id)
-    {
+    let right = eye.is_some_and(|e| e.draws(1, 81));
+    if id == 0 || !right || !targets.contains(&id) {
         return;
     }
     let Some(tex) = crate::resource::host_copy_made(id as This) else {
@@ -67,12 +60,7 @@ pub(crate) fn before_draw(list: &HostList, targets: &[usize]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    if !claim(
-        &PENDING,
-        id,
-        stereo_hooks::dual_pass_active_eye(),
-        stereo_hooks::current_dl_type(),
-    ) {
+    if !claim(&PENDING, id, right) {
         return;
     }
     // The verified typed texture has a single slice, mip and plane.
@@ -94,11 +82,11 @@ fn clear(list: &ID3D12GraphicsCommandList, handle: D3D12_CPU_DESCRIPTOR_HANDLE) 
 #[test]
 fn visibility_only_once_for_right_dl81() {
     let pending = AtomicUsize::new(81);
-    for (id, eye, dl) in [(81, 0, 81), (81, 1, 74), (244, 1, 81), (0, 1, 81)] {
-        assert!(!claim(&pending, id, Some(eye), Some(dl)));
+    for (id, right) in [(81, false), (244, true), (0, true)] {
+        assert!(!claim(&pending, id, right));
     }
-    assert!(claim(&pending, 81, Some(1), Some(81)));
-    assert!(!claim(&pending, 81, Some(1), Some(81)));
+    assert!(claim(&pending, 81, true));
+    assert!(!claim(&pending, 81, true));
     assert_eq!(pending.load(Acquire), 0);
 }
 
