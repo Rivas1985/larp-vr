@@ -196,6 +196,7 @@ struct File {
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
+    probe: Option<usize>,
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -514,6 +515,14 @@ impl Replacements {
             hash.update(key.1.as_bytes());
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
+            if let Some(i) = file.probe {
+                if i < PROBES.len() {
+                    hash.update(b"native-gi-c5-v1");
+                } else {
+                    hash.update(b"native-local-shadow-c5-v2");
+                }
+                hash.update(PROBE_CODE[i]);
+            }
             hash.update(&[u8::from(file.heap)]);
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
@@ -1187,6 +1196,9 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         path: path.to_owned(),
         bytes,
         digest_set,
+        probe: if bundled && stage == "compute" && !digest_set {
+            probe_variant(hash, u128::from_be_bytes(digest))
+        } else { None },
         bindings,
         views: Vec::new(),
         heap: false,
@@ -1359,6 +1371,69 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+include!("../native_probes.rs");
+const PROBE_CODE: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/probe_variants.rs"));
+pub(crate) const USER_NATIVE_PROBE: u32 = 0x10c;
+pub(crate) const USER_NATIVE_SHADOW: u32 = 0x10d;
+pub(crate) fn shadow_variant(name: &str) -> Option<usize> {
+    LOCAL_SHADOWS.iter().position(|&(id, _)| id == name)
+}
+
+fn probe_variant(hash: ReplacementHash, digest: u128) -> Option<usize> {
+    PROBES.iter().position(|&(id, _, release, local)| {
+        (digest == release || digest == local) && ReplacementHash::parse(id) == Some(hash)
+    }).or_else(|| LOCAL_SHADOWS.iter().position(|&(id, release)| {
+        digest == release && ReplacementHash::parse(id) == Some(hash)
+    }).map(|i| PROBES.len() + i))
+}
+
+// c5.xyz of the existing compute root constants. Keep the unmodified program
+// if a different layout uses these words or the larger root would not fit.
+fn install_probe(host: &mut HostShader, i: usize) -> bool {
+    if host.user_data.iter().any(|u| (20..23).contains(&u.index)) { return false; }
+    let kind = if i < PROBES.len() { USER_NATIVE_PROBE } else { USER_NATIVE_SHADOW };
+    let old_len = host.user_data.len();
+    for axis in 0..3 {
+        host.user_data.push(UserData {
+            index: 20 + axis, root: RootType::Other(kind), slot: 0, dword: axis,
+        });
+    }
+    if host.root_dwords() > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+        host.user_data.truncate(old_len);
+        return false;
+    }
+    host.dxil = PROBE_CODE[i].to_vec();
+    true
+}
+
+#[test]
+fn native_probe_programs_are_signed_and_limited_to_known_variants() {
+    assert_eq!(PROBES.len(), 12);
+    assert_eq!(LOCAL_SHADOWS.len(), 7);
+    assert_eq!(PROBE_CODE.len(), PROBES.len() + LOCAL_SHADOWS.len());
+    for (i, &(id, digest)) in LOCAL_SHADOWS.iter().enumerate() {
+        let hash = ReplacementHash::parse(id).unwrap();
+        assert_eq!(probe_variant(hash,digest),Some(PROBES.len()+i));
+        assert_eq!(probe_variant(hash,0),None);
+        assert_eq!(probe_variant(hash,PROBES[0].2),None);
+        let bytes = PROBE_CODE[PROBES.len()+i];
+        assert_eq!(&bytes[4..20],larp_shader::emit::container_digest(bytes));
+        let c = Container::parse(bytes).unwrap();
+        assert!(bindings(&c).unwrap().iter().any(|r| r.resource_kind == Some(KIND_STRUCTURE)));
+    }
+    for (i, &(id, _, a, b)) in PROBES.iter().enumerate() {
+        let hash = ReplacementHash::parse(id).unwrap();
+        for digest in [a,b] { assert_eq!(probe_variant(hash, digest), Some(i)); }
+        assert_eq!(probe_variant(hash,0), None);
+        let bytes = PROBE_CODE[i];
+        assert_eq!(&bytes[4..20],larp_shader::emit::container_digest(bytes));
+        let c = Container::parse(bytes).unwrap();
+        let resources = bindings(&c).unwrap();
+        assert!(resources.iter().any(|r| r.kind == 2 && r.space == 0 && r.lower == 0));
+        assert!(resources.iter().any(|r| r.resource_kind == Some(KIND_STRUCTURE)));
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1487,7 +1562,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    host.dxil = file.bytes.clone();
+    if !file.probe.is_some_and(|i| install_probe(host, i)) {
+        host.dxil = file.bytes.clone();
+        if file.probe.is_some() {
+            crate::vr::log_msg(&format!("[dual-probe] skipped {hash}: incompatible root layout"));
+        }
+    }
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1517,9 +1597,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         hash,
         stage,
         file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
+        size = host.dxil.len(),
+        blake3 = %&blake3::hash(&host.dxil).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(&host.dxil)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
@@ -1826,6 +1906,7 @@ mod tests {
                 .join("191ecaed66eea3b1.compute.dxil"),
             bytes: vec![byte],
             digest_set: false,
+            probe: None,
             bindings: vec![],
             views: vec![],
             heap: false,
@@ -2019,6 +2100,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires LARP_SHADER_REPLACE pointing to a matching package"]
+    fn packaged_native_probe_layout() {
+        let dir = packaged_dir();
+        let data = super::read(&dir, true).unwrap();
+        let custom = super::read(&dir, false).unwrap();
+        assert_eq!(data.files.values().filter(|f| f.probe.is_some()).count(),super::PROBES.len()+super::LOCAL_SHADOWS.len());
+        assert!(custom.files.values().all(|f| f.probe.is_none()));
+        for file in data.files.values().filter(|f| f.probe.is_some()) {
+            let code = super::PROBE_CODE[file.probe.unwrap()];
+            let c = super::Container::parse(code).unwrap();
+            let signature = |bindings: &[super::Binding]| {
+                let mut out: Vec<_> = bindings.iter().map(|b| (b.kind,b.space,b.lower,b.upper,b.resource_kind)).collect();
+                out.sort();
+                out
+            };
+            assert_eq!(signature(&super::bindings(&c).unwrap()), signature(&file.bindings));
+        }
+    }
+
+    #[test]
+    fn native_probe_root_constants_never_overlap_or_exceed_the_budget() {
+        let mut host = super::HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![5],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        let mut local = host.clone();
+        assert!(super::install_probe(&mut local, super::PROBES.len()));
+        assert_eq!(local.user_data_dwords(),24);
+        assert!(local.user_data.iter().all(|u| u.root == super::RootType::Other(super::USER_NATIVE_SHADOW)));
+        assert!(!super::install_probe(&mut local,0));
+        let mut too_large = host.clone();
+        too_large.root_srvs = (0..24).collect();
+        assert!(!super::install_probe(&mut too_large, 0));
+        assert!(too_large.user_data.is_empty() && too_large.dxil.is_empty());
+        assert!(super::install_probe(&mut host, 0));
+        assert_eq!(host.user_data_dwords(),24);
+        assert_eq!(host.user_data.len(),3);
+        assert!(!super::install_probe(&mut host, 1));
+        assert_eq!(host.dxil,super::PROBE_CODE[0]);
+    }
+
+    #[test]
     fn a_typed_uav_binds_only_at_a_declared_table_uav() {
         use larp_shader::emit::{HostShader, PROMOTED_TABLE_SRV_SPACE};
         let host = HostShader {
@@ -2068,6 +2211,7 @@ mod tests {
             path: std::path::PathBuf::from(name),
             bytes: vec![1],
             digest_set: false,
+            probe: None,
             bindings: Vec::new(),
             views: Vec::new(),
             interface: None,

@@ -6430,6 +6430,7 @@ impl State {
         if self.depth != 0 {
             crate::list::uses(list, self.depth as This, depth_state);
         }
+        crate::vr::dual::decal::visibility::before_draw(list, &self.targets);
         self.targets_noted = Some((list.uses_key(), depth_state));
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::TARGETS_NOTED, 1);
@@ -6954,7 +6955,20 @@ impl State {
                     Some(v) => v.as_mut_slice(),
                     None => &mut stack_values[..dwords],
                 };
+                let mut probe_offset = None;
                 for u in &t.host.user_data {
+                    if matches!(u.root, RootType::Other(crate::shader_replace::USER_NATIVE_PROBE | crate::shader_replace::USER_NATIVE_SHADOW)) {
+                        // Each allowlisted program has exactly one set of c5 constants.
+                        let offset = probe_offset.get_or_insert_with(|| {
+                            if u.root == RootType::Other(crate::shader_replace::USER_NATIVE_SHADOW) {
+                                crate::vr::dual::local_shadow::offset(&stage.shader.hash)
+                            } else {
+                                crate::vr::dual::probe_offset()
+                            }
+                        });
+                        values[u.index as usize] = offset[u.dword as usize].to_bits();
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
                         values[u.index as usize] = promoted_srv_shifts;
                         continue;
@@ -7809,6 +7823,42 @@ impl State {
         stores
     }
 
+    fn native_mask(&mut self, list:&HostList, p:&HostPipeline) -> Option<crate::vr::dual::decal::mask::Restore> {
+        use crate::vr::dual::decal::mask;
+        if !p.compute || !mask::wanted() || self.heaps[0]==0 {return None}
+        let [stage]=p.stages.as_slice() else{return None};
+        let generator=mask::Generator::from_hash(&stage.shader.hash)?;
+        let (param,8..)=stage.user_data? else{return None};
+        let translated=stage.translated();
+        let abi=&translated.host;
+        if translated.replaced || !abi.packed_shifts
+            || !abi.promoted_cbvs.contains(&(129,1,17))
+            || !abi.promoted_table_srvs.contains(&(1,0,27,11))
+            || !abi.promoted_srvs.contains(&(130,0,22,236))
+            || !abi.promoted_srvs.contains(&(128,1,4,284))
+            || !abi.promoted_table_srvs.contains(&(9,0,124,2))
+            || !abi.promoted_table_srvs.contains(&(0,0,0,11))
+            || abi.user_data.iter().any(|u|u.index<4)
+            || !abi.user_data.iter().any(|u|u.index==7 && u.root==RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS)) {
+            return None;
+        }
+        let &(_,_,_,_,global)=stage.promoted_srvs.iter().find(|&&(_,slot,i,n,_)|slot==0 && i==22 && n==236)?;
+        let c=self.sent.had[1].get(param as usize)?;
+        if c.kind!=Some(Arg::Constants) || c.words().get(..4)!=Some(&[0;4][..]) {return None}
+        let previous:[u32;7]=c.words().get(..7)?.try_into().ok()?;
+        let arg=self.sent.had[1].get(global as usize)?;
+        if arg.kind!=Some(Arg::Srv) || arg.value==0 {return None}
+
+        let &(_,_,camera)=stage.promoted_cbvs.iter().find(|&&(slot,i,_)|slot==1 && i==17)?;
+        let cb=self.sent.had[1].get(camera as usize)?;
+        if cb.kind!=Some(Arg::Cbv) || cb.value==0 || cb.value%256!=0 {return None}
+        let original=cb.value;
+        let heap=crate::descriptor::heap(self.heaps[0] as This);
+        let host=heap.host()?;
+        let key=std::ptr::from_ref(heap) as usize;
+        mask::record(list,p,generator,host,param,camera,original,previous,||self.single(key,host))
+    }
+
     fn stereo_gi(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
         let [stage] = p.stages.as_slice() else { return false };
         if stage.shader.hash != "34fb51b8a0312e82" || !crate::xr::enabled() {
@@ -7917,6 +7967,7 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        let contact = self.native_mask(list, p);
         match p.group_base {
             None if self.stereo_gi(list, p, [x, y, z]) => {}
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -7937,6 +7988,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        drop(contact);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8843,6 +8895,17 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        // Learn the exact DL81 visibility attachment from this pair's left resolve.
+        if let Some(stage) = p.stages.first()
+            && stage.shader.hash == "e4a9f58e3acfcf7b"
+        {
+            let slot = stage.translated().host.user_data.iter()
+                .find(|u| u.index == 5 && u.root == RootType::Table)
+                .map_or(1, |u| u.slot);
+            if let Some(id) = self.resolve_table_resource(true, slot, 96 / 4) {
+                crate::vr::dual::decal::visibility::observe(id);
+            }
+        }
         if crate::hairtables::enabled()
             && p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
             && let Some(&Root::Table(first)) = self.compute.first()
@@ -12605,6 +12668,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
+        let contact = if exec_kind == DISPATCH { self.native_mask(list, p) } else { None };
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
@@ -12628,6 +12692,7 @@ impl State {
                 )
             }
         }
+        drop(contact);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

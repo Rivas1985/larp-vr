@@ -217,10 +217,11 @@ struct Pipeline {
     }
 
     void record_draw(ID3D12GraphicsCommandList* list, Parameters p, UINT eye,
-                     UINT current, const Flow& flow, const Texture outputs[3], Plan plan) const {
+                     UINT current, const Flow& flow, const Texture outputs[3], Plan plan,
+                     UINT first, UINT end) const {
         transition(list, flow.vectors.Get(), D3D12_RESOURCE_STATE_COMMON, Pixel);
         list->SetGraphicsRootDescriptorTable(0, table(eye, current));
-        for (UINT k = 0; k < plan.count; ++k) {
+        for (UINT k = first; k < end; ++k) {
             p.flags = plan.flags(k);
             list->SetGraphicsRoot32BitConstants(2, ConstantCount, &p, 0);
             auto view = target(plan.target_index(eye, k));

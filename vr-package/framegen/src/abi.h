@@ -7,6 +7,8 @@
 #pragma comment(linker, "/EXPORT:ofxr_ofa_submit_v1,@2")
 #pragma comment(linker, "/EXPORT:ofxr_ofa_submit_eye_v1,@3")
 #pragma comment(linker, "/EXPORT:ofxr_ofa_submit_hybrid_eye_v1,@4")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_begin_hybrid_eye_v1,@5")
+#pragma comment(linker, "/EXPORT:ofxr_ofa_draw_hybrid_phase_v1,@6")
 #define OFXR_OFA_API
 #else
 #define OFXR_OFA_API __declspec(dllimport)
@@ -46,7 +48,7 @@ typedef struct LarpOfaResult {
 // even on failure. Retire the display fence before resubmitting or destroying.
 OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_v1(void** handle, const LarpOfaFrame*, LarpOfaResult*);
 // Use one handle per physical eye. Submit only color[0], with color[1] null.
-// Increment seq by 1 per real endpoint of THIS eye. Only 2x and 4x are valid.
+// Increment seq by 1 per real endpoint of THIS eye. 2x, 3x and 4x are valid. Alternate AER requests only 2x or 4x.
 // Generated images occupy pairs[k][0]. All pairs[k][1] remain null.
 OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_eye_v1(void** handle, const LarpOfaFrame*, LarpOfaResult*);
 // Corrected, unjittered motion of the *same* eye from current to previous.
@@ -63,6 +65,14 @@ typedef struct LarpOfaGuide {
 // guide is available. Stage 1 = guided, stage 6 = optical fallback on success.
 OFXR_OFA_API int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v1(
     void** handle, const LarpOfaFrame*, const LarpOfaGuide*, LarpOfaResult*);
+// Optional phased mono path. Begin returns the usual borrowed slots, but
+// only pairs[0][0] is ready. Before sampling any later zero-based slot,
+// call draw with the same sequence and motion after the prior display fence.
+// A new submission cancels all remaining phases. Draw returns S_OK on success.
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v1(
+    void** handle, const LarpOfaFrame*, const LarpOfaGuide*, LarpOfaResult*);
+OFXR_OFA_API int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v1(
+    void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion);
 OFXR_OFA_API void __cdecl ofxr_ofa_destroy_v1(void* handle);
 
 #ifdef __cplusplus

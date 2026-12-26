@@ -2,7 +2,7 @@
 // Same root signature, samplers, title inputs, UAVs and coverage. The host
 // binds this PSO only for a tagged AER camera. ud[0] holds descriptor indices
 // for the write cache, preceding motion, same-eye history and frame constants.
-// Frame data: uint4 (stamp, prior, same, reserved), then two row-major
+// Frame data: uint4 (stamp, prior, same, direct same-eye motion), then two row-major
 // clip-to-clip matrices for prior and same. Zero means no trusted sample.
 // All temporal radiance comes from the same eye. A cross-eye sample can
 // contribute velocity but never colour, surface metadata or exposure.
@@ -359,7 +359,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
             prevUV = prevCamera;
             referenceZ = linearZ * target.w;
             float4 last = transform_clip(clip, frame, 16u);
-            if (stamps.y != 0u && priorBytes >= needed && validFlow && projects(last))
+            // Both native passes see the same game tick. Motion already maps
+            // this eye to its previous tick. An invalid MV keeps camera reprojection.
+            if (frame.Load(12u) != 0u)
+            {
+                if (validFlow) prevUV = uv + velocity;
+            }
+            else if (stamps.y != 0u && priorBytes >= needed && validFlow && projects(last))
             {
                 float2 crossCamera = camera_uv(last);
                 float2 intermediate = uv + velocity;

@@ -326,7 +326,7 @@ fn live_framework_ofa_gpu() {
 }
 
 #[cfg(test)]
-fn test_queue() -> (&'static ID3D12Device, ID3D12CommandQueue, ID3D12Fence) {
+pub(super) fn test_queue() -> (&'static ID3D12Device, ID3D12CommandQueue, ID3D12Fence) {
     // SAFETY: this isolated process selects the SDK before creating its first device.
     unsafe {
         let mut sdk: Option<ID3D12SDKConfiguration> = None;
@@ -345,7 +345,7 @@ fn test_queue() -> (&'static ID3D12Device, ID3D12CommandQueue, ID3D12Fence) {
 }
 
 #[cfg(test)]
-fn test_texture(device: &ID3D12Device, format: DXGI_FORMAT, width: u64, height: u32) -> ID3D12Resource {
+pub(super) fn test_texture(device: &ID3D12Device, format: DXGI_FORMAT, width: u64, height: u32) -> ID3D12Resource {
     stereo::create_default_resource(
         device,
         &D3D12_RESOURCE_DESC {
@@ -367,7 +367,7 @@ fn test_texture(device: &ID3D12Device, format: DXGI_FORMAT, width: u64, height: 
 }
 
 #[cfg(test)]
-fn retire_test_pair(device: &ID3D12Device, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, tick: u64) {
+pub(super) fn retire_test_pair(device: &ID3D12Device, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, tick: u64) {
     // SAFETY: each tick is unique on this queue. A null event waits synchronously.
     unsafe {
         queue.Signal(fence, tick).unwrap();
@@ -390,7 +390,7 @@ fn alternate_ofa_gpu() {
         let eye = |id: u64, color: &ID3D12Resource| super::SharedFrame {
             color: color.clone(), ui: None, format: DXGI_FORMAT_R8G8B8A8_UNORM,
             width: 1920, height: 1080, depth: None, live_fov_rad: Some(1.2),
-            stamped_q: None, is_gen: false, fence_val: id, pose_ms: id * 12,
+            stamped_q: None, is_gen: false, native_stamp: None, fence_val: id, pose_ms: id * 12,
             alternate_input: Some(super::alternate_input::Pass { serial: id + 30, swap, reset: false }),
             slot: id as usize,
         };

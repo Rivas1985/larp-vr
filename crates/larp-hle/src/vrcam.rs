@@ -671,6 +671,10 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         } else {
             0u32
         };
+        if shifted.is_some() && larp_gpu::vr::native_stereo() {
+            let fov=unsafe{(frame as *const u8).add(0x50).cast::<f32>().read_unaligned()};
+            larp_gpu::vr::dual_camera(*f,fov,pose_tag,hd.local_epoch);
+        }
         let near_ptr = unsafe { (frame as *mut u8).add(0x54).cast::<f32>() };
         let near_val = unsafe { near_ptr.read_unaligned() };
         if near_val.is_finite() && near_val > 0.0 {

@@ -232,7 +232,7 @@ impl State {
                 stamp,
                 prior.map_or(0, |f| f.stamp),
                 same.map_or(0, |f| f.stamp),
-                0,
+                u32::from(crate::vr::native_stereo()),
             ],
             prior: reprojection(sample, prior)?,
             same: reprojection(sample, same)?,

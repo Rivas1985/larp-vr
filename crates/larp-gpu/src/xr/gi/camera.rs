@@ -164,8 +164,7 @@ pub(crate) fn counters() -> Option<[u64; 7]> {
 
 /// Called once per frame at the selected GI pass, even during qualification.
 pub(crate) fn at_record() -> Option<Sample> {
-    let c = crate::dlssfg::current_camera();
-    let tag = crate::xr::sr_eye(c);
+    let (tag,c) = crate::xr::denoiser_camera();
     let view = c.as_ref().and_then(view);
     let mut s = crate::xr::lock(&STATE);
     s.early = tag;

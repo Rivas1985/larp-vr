@@ -174,6 +174,8 @@ export component MainWindow inherits Window {
     in-out property <int> framegen-backend-idx: 1; // OFA, DLSS
     in-out property <int> framegen-multiplier-idx: 0; // 2x, 3x, 4x
     private property <bool> alternate-aer: root.stereo-mode == 9;
+    private property <bool> native-stereo: root.stereo-mode == 10;
+    in-out property <int> native-output-idx: 0;
     in-out property <int> alternate-output-idx: 0;
     in-out property <int> alternate-resolution-idx: 1;
     in-out property <int> ofa-resolution-idx: 1;
@@ -507,7 +509,9 @@ export component MainWindow inherits Window {
 
                         SettingRow {
                             title: "Stereo Projection Mode";
-                            subtitle: root.alternate-aer
+                            subtitle: root.native-stereo
+                                ? "Both eyes render the same game update. Per-eye RT is on and deferred command lists are off."
+                                : root.alternate-aer
                                 ? (root.alternate-output-idx >= 2
                                     ? "Hybrid combines game motion vectors with optical flow."
                                     : "OFA interpolates the missing view between two renders of the same eye.")
@@ -526,7 +530,8 @@ export component MainWindow inherits Window {
                                     "Kestrel Hybrid",
                                     "Kestrel Hybrid + DLSS FG",
                                     "Nonlinear AFW + DLSS FG",
-                                    "Alternate AER (OFXR)"
+                                    "Alternate AER (OFXR)",
+                                    "Native Stereo (Dual Pass)"
                                 ];
                                 current-index <=> root.stereo-mode;
                             }
@@ -542,7 +547,17 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if root.alternate-aer : SettingRow {
+                        if root.native-stereo : SettingRow {
+                            title: "Native Output";
+                            subtitle: "1x renders both eyes. Hybrid adds intermediate stereo pairs using motion vectors and optical flow.";
+                            ComboBox {
+                                width: 310px;
+                                model: ["Native 1x", "Hybrid 2x", "Hybrid 3x", "Hybrid 4x"];
+                                current-index <=> root.native-output-idx;
+                            }
+                        }
+
+                        if root.alternate-aer || (root.native-stereo && root.native-output-idx > 0) : SettingRow {
                             title: "OFA Resolution";
                             subtitle: "Optical flow uses the Medium preset.";
                             ComboBox {
@@ -735,7 +750,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr && !root.alternate-aer : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer && !root.native-stereo : SettingRow {
                             title: "Disable AFW Up Close (On Foot)";
                             subtitle: "Keeps real eye image inside this distance for close-up hands/weapons in PureDark AFW.";
                             ComboBox {
@@ -745,7 +760,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr && !root.alternate-aer : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer && !root.native-stereo : SettingRow {
                             title: "Disable AFW in Vehicle (Cockpit & Mirrors)";
                             subtitle: "Independent 1.35 m real-eye bypass only while driving (keeps interior & mirrors stable without affecting on-foot).";
                             CheckBox {
@@ -754,7 +769,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.aer-osr && !root.alternate-aer : SettingRow {
+                        if !root.aer-osr && !root.alternate-aer && !root.native-stereo : SettingRow {
                             title: "Mirror & Reflection Fix (Experimental)";
                             subtitle: "PureDark AFW & Kestrel Hybrid. Keeps mirrors, windshields, and reflections from jumping sideways in the reconstructed eye.";
                             ComboBox {
@@ -1383,7 +1398,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        if !root.show-rt-per-eye || !root.rt-per-eye : SettingRow {
+                        if !root.native-stereo && (!root.show-rt-per-eye || !root.rt-per-eye) : SettingRow {
                             title: "Deferred Command Lists (LARP_DEFER_LISTS)";
                             subtitle: "Off can eliminate micro-stuttering and improve frame pacing in VR.";
                             ComboBox {

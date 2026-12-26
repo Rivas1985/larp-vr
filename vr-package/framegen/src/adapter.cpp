@@ -63,6 +63,9 @@ struct Engine {
     uint64_t signal{};
     std::vector<Eye> eyes; // Fixed at construction. Release contexts before the driver.
     History history;
+    bool phased{};
+    uint64_t phaseSeq{};
+    LarpOfaGuide phaseGuide{}; // borrowed from the host, validated again on each draw
     UINT current{};
     std::atomic_bool stop{};
     std::atomic<HRESULT> startup{S_FALSE};
@@ -116,7 +119,8 @@ struct Engine {
         ++signal;
     }
 
-    void generate(const LarpOfaFrame& f, LarpOfaResult& out, const LarpOfaGuide* guide) {
+    void generate(const LarpOfaFrame& f, LarpOfaResult& out, const LarpOfaGuide* guide, bool split) {
+        phased = false;
         out.hr = startup.load(std::memory_order_acquire);
         if (out.hr != S_OK) {
             out.stage = FAILED(out.hr) ? stage.load() : 2;
@@ -168,6 +172,23 @@ struct Engine {
         for (auto& eye : eyes) eye.flow.execute(fence.Get(), signal);
         for (auto& eye : eyes) eye.flow.order_draw(queue.Get());
         out.stage = 33;
+        synthesize(guide, 0, split ? 1u : config.count);
+        if (split) {
+            phaseSeq = f.seq;
+            phaseGuide = guide ? *guide : LarpOfaGuide{};
+            phased = true;
+        }
+        for (UINT k = 0; k < config.count; ++k) {
+            for (UINT i = 0; i < config.eyes; ++i) out.pairs[k][i] = eyes[i].outputs[k].Get();
+        }
+        history.commit(f.seq);
+        out.count = config.count;
+        out.hr = S_OK;
+        out.stage = guided && !guide ? 6 : 1;
+    }
+
+    void synthesize(const LarpOfaGuide* guide, UINT first, UINT end) {
+        ID3D12DescriptorHeap* heaps[] = {pipeline.descriptors.Get()};
         auto* render = draw.begin(guide ? pipeline.hybrid.Get() : pipeline.draw.Get());
         Parameters synthesis = p;
         if (guide) {
@@ -182,18 +203,24 @@ struct Engine {
         render->RSSetViewports(1, &viewport);
         render->RSSetScissorRects(1, &rect);
         for (UINT i = 0; i < config.eyes; ++i) {
-            pipeline.record_draw(render, synthesis, i, current, eyes[i].flow, eyes[i].outputs, config);
+            pipeline.record_draw(render, synthesis, i, current, eyes[i].flow, eyes[i].outputs, config, first, end);
         }
         if (guide) transition(render, guide->motion, Pixel, Sampled);
         draw.submit(queue.Get());
         mark();
-        for (UINT k = 0; k < config.count; ++k) {
-            for (UINT i = 0; i < config.eyes; ++i) out.pairs[k][i] = eyes[i].outputs[k].Get();
-        }
-        history.commit(f.seq);
-        out.count = config.count;
-        out.hr = S_OK;
-        out.stage = guided && !guide ? 6 : 1;
+    }
+
+    HRESULT draw_phase(uint64_t seq, UINT slot, ID3D12Resource* motion) {
+        if (!phased || seq != phaseSeq || slot == 0 || slot >= config.count ||
+            (phaseGuide.motion && phaseGuide.motion != motion)) return E_INVALIDARG;
+        check(device->GetDeviceRemovedReason());
+        const auto done = fence->GetCompletedValue();
+        if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (done < signal) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        // Keep the full plan for the fraction and RTV index. The endpoint
+        // images and optical flow remain unchanged until the next begin.
+        synthesize(phaseGuide.motion ? &phaseGuide : nullptr, slot, slot + 1);
+        return S_OK;
     }
 
     ~Engine() {
@@ -269,7 +296,7 @@ static bool launch(Handle& owner, bool startup) noexcept {
 }
 
 static int32_t submit(Layout layout, void** handle, const LarpOfaFrame* input, LarpOfaResult* out,
-                      bool guided = false, const LarpOfaGuide* guide = nullptr) {
+                      bool guided = false, const LarpOfaGuide* guide = nullptr, bool split = false) {
     if (!out || out->size != sizeof(*out)) return -1;
     *out = {sizeof(*out), 0, E_INVALIDARG, 10};
     try {
@@ -300,7 +327,7 @@ static int32_t submit(Layout layout, void** handle, const LarpOfaFrame* input, L
             out->hr = S_FALSE;
             return 0;
         }
-        (*current)->generate(*input, *out, guide);
+        (*current)->generate(*input, *out, guide, split);
         if (out->stage == 4) return 0;
         return FAILED(out->hr) ? -1 : out->count ? 1 : 0;
     } catch (HRESULT hr) { out->hr = hr; }
@@ -322,6 +349,21 @@ extern "C" int32_t __cdecl ofxr_ofa_submit_eye_v1(void** handle, const LarpOfaFr
 extern "C" int32_t __cdecl ofxr_ofa_submit_hybrid_eye_v1(
     void** handle, const LarpOfaFrame* input, const LarpOfaGuide* guide, LarpOfaResult* out) {
     return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out, true, guide);
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_begin_hybrid_eye_v1(
+    void** handle, const LarpOfaFrame* input, const LarpOfaGuide* guide, LarpOfaResult* out) {
+    return larp_ofa::submit(larp_ofa::Layout::Single, handle, input, out, true, guide, true);
+}
+
+extern "C" int32_t __cdecl ofxr_ofa_draw_hybrid_phase_v1(
+    void* handle, uint64_t seq, uint32_t slot, ID3D12Resource* motion) {
+    try {
+        auto* current = static_cast<larp_ofa::Handle*>(handle);
+        if (!current || !*current) return E_INVALIDARG;
+        return (*current)->draw_phase(seq, slot, motion);
+    } catch (HRESULT hr) { return hr; }
+    catch (...) { return E_FAIL; }
 }
 
 extern "C" void __cdecl ofxr_ofa_destroy_v1(void* handle) {

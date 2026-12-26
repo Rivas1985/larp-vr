@@ -5,6 +5,12 @@ time. NVIDIA Optical Flow runs at the Medium preset with 25% or 50% input
 dimensions. All intermediate fractions reuse one flow calculation for each
 submitted eye. The host controls the final presentation of the real frame.
 
+Native Stereo can spread Hybrid 3x and 4x across display intervals. The
+optional begin export produces the first intermediate for one eye. Draw
+each later slot after the previous display fence with the same sequence
+and motion resource. A new submission cancels outstanding slots. Hosts
+without these exports can still use the original all-at-once path.
+
 ## Build and check
 
 From this directory, in a Visual Studio 2022 x64 developer prompt with the
@@ -28,7 +34,7 @@ popd
 ```
 
 This compiles the four shaders, embeds them in `ofxr_ofa.dll` and runs
-the CPU tests. They cover six stereo and four single-eye configurations,
+the CPU tests. They cover six stereo and six single-eye configurations,
 input validation, render target indexing, interpolation fractions, repeated
 frames and separate history discontinuities for each eye.
 Place the resulting DLL beside the host executable for testing. At runtime the

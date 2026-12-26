@@ -1112,6 +1112,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let mut dual = crate::vr::dual::present();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1214,6 +1215,7 @@ extern "system" fn present(
                 .collect();
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
+            if let Some(ref mut pass) = dual { pass.presented = shown.is_some(); }
             crate::reflex::present_end(reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);
