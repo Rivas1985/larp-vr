@@ -2281,9 +2281,6 @@ unsafe extern "system" fn hk_execute_draw_lists(mgr: usize, a2: usize) {
     if DP_PREV_WAS_DUAL_PASS.swap(false, Ordering::AcqRel) {
         drain_pending_presents(Duration::from_millis(1500));
         super::overlap::drain();
-        if crate::submitahead::trial() {
-            crate::submitahead::take_from_now(false);
-        }
         super::HISTORY_RESET.store(true, Ordering::Release);
     }
 

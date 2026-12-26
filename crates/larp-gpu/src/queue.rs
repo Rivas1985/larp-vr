@@ -238,7 +238,7 @@ fn submit_cut(this: This, lists: &[This]) {
         return;
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
-    if crate::submitahead::taking() {
+    if crate::submitahead::on() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
         crate::dlssfg::submitted(lists);

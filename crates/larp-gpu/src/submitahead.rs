@@ -42,7 +42,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -59,43 +59,19 @@ fn opted_value(v: &str) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_SUBMIT_AHEAD").unwrap_or_default();
-        let trial = asked.trim().eq_ignore_ascii_case("native-trial");
-        if !trial && !opted_value(&asked) {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
             tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
             return false;
         }
-        TAKING.store(!trial, SeqCst);
-        TRIAL.store(trial, SeqCst);
         tracing::info!(
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
-}
-
-/// `LARP_SUBMIT_AHEAD=native-trial`: Native Stereo changes between both ways
-/// of submitting while it runs, to compare them at one place
-/// (`crate::vr::dual::timing`). Off elsewhere.
-static TRIAL: AtomicBool = AtomicBool::new(false);
-static TAKING: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn trial() -> bool {
-    on() && TRIAL.load(SeqCst)
-}
-
-/// Whether new submissions go to the thread. While any wait there the next
-/// ones do too, so a change never lets a call pass an earlier one.
-pub(crate) fn taking() -> bool {
-    on() && (TAKING.load(SeqCst) || busy())
-}
-
-pub(crate) fn take_from_now(on: bool) {
-    TAKING.store(on, SeqCst);
 }
 
 /// A call queued for `larp-submit-ahead`.

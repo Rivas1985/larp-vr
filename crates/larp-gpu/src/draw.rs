@@ -579,6 +579,9 @@ pub(crate) struct State {
     /// The Native Stereo eye the calls that follow were recorded for, in a
     /// list written down (`crate::vr::dual::recorded`).
     eye_taken: Option<crate::vr::dual::recorded::Recorded>,
+    /// The decal attachment this list, written down, has to clear before its
+    /// next draw to it (`crate::vr::dual::decal::visibility`); 0 for none.
+    clear_decals: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -5230,6 +5233,12 @@ impl State {
         self.eye_taken = eye;
     }
 
+    pub(crate) fn set_clear_decals(&mut self, id: usize) {
+        self.clear_decals = id;
+        // Have the next draw look at its targets again.
+        self.targets_noted = None;
+    }
+
     /// The Native Stereo eye being recorded, if one.
     fn eye(&self) -> Option<crate::vr::dual::recorded::Recorded> {
         if crate::list::thin_on() { self.eye_taken } else { crate::vr::dual::recorded::now() }
@@ -5252,6 +5261,7 @@ impl State {
             pipeline,
             xr_taken,
             eye_taken,
+            clear_decals,
             heaps,
             graphics,
             compute,
@@ -5355,6 +5365,7 @@ impl State {
         } = self;
         *xr_taken = None;
         *eye_taken = None;
+        *clear_decals = 0;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -6454,7 +6465,13 @@ impl State {
         if self.depth != 0 {
             crate::list::uses(list, self.depth as This, depth_state);
         }
-        crate::vr::dual::decal::visibility::before_draw(list, &self.targets, self.eye().as_ref());
+        if !crate::list::thin_on() {
+            crate::vr::dual::decal::visibility::before_draw(list, &self.targets, self.eye().as_ref());
+        } else if self.clear_decals != 0
+            && crate::vr::dual::decal::visibility::before_first_draw(list, &self.targets, self.clear_decals)
+        {
+            self.clear_decals = 0;
+        }
         self.targets_noted = Some((list.uses_key(), depth_state));
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::TARGETS_NOTED, 1);

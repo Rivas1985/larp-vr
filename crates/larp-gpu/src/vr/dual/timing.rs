@@ -105,11 +105,8 @@ struct Window {
     ended: Option<Instant>,
     pairs: u32,
     cpu: Option<[u64; 3]>,
-    reports: u32,
 }
-/// Three lines, 15 s, of each way of submitting in a trial.
-const REPORTS_A_WAY: u32 = 3;
-static WINDOW: Mutex<Window> = Mutex::new(Window { start: None, ended: None, pairs: 0, cpu: None, reports: 0 });
+static WINDOW: Mutex<Window> = Mutex::new(Window { start: None, ended: None, pairs: 0, cpu: None });
 
 pub(super) fn begin_pair() {
     let w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,14 +133,30 @@ pub(super) fn end_pair() {
     }
     let cpu = cpu_times();
     let (stages, lists) = take();
-    let ahead = crate::submitahead::taking();
-    super::super::vr_log(&format!("{} submit_ahead={}", line(w.pairs, took, stages, &lists, w.cpu.zip(cpu)), u8::from(ahead)));
+    let waited = waits(w.pairs);
+    let decals = super::decal::visibility::counts();
+    super::super::vr_log(&format!(
+        "{} | waited for: {waited} | right decals [lists,claimed,cleared]={decals:?}",
+        line(w.pairs, took, stages, &lists, w.cpu.zip(cpu)),
+    ));
     (w.start, w.pairs, w.cpu) = (Some(now), 0, cpu);
-    w.reports += 1;
-    // Between two pairs: nothing of the title's is being submitted.
-    if w.reports.is_multiple_of(REPORTS_A_WAY) && crate::submitahead::trial() {
-        crate::submitahead::take_from_now(!ahead);
-    }
+}
+
+/// What submissions stood at: time per draw list type of the recording
+/// waited for, asleep and translating it themselves.
+static WAITED_US: [[AtomicU64; TYPES]; 2] = [const { [const { AtomicU64::new(0) }; TYPES] }; 2];
+pub(crate) fn waited(list: u32, inline: bool, took: Duration) {
+    WAITED_US[usize::from(inline)][(list as usize).min(TYPES - 1)].fetch_add(took.as_micros() as u64, Relaxed);
+}
+fn waits(pairs: u32) -> String {
+    let ms = |us: u64| us as f64 / 1000. / f64::from(pairs.max(1));
+    let mut all: Vec<(u64, u64, usize)> = (0..TYPES)
+        .map(|i| (WAITED_US[0][i].swap(0, Relaxed), WAITED_US[1][i].swap(0, Relaxed), i))
+        .filter(|w| w.0 + w.1 != 0)
+        .collect();
+    all.sort_unstable_by_key(|w| std::cmp::Reverse(w.0 + w.1));
+    let top: Vec<String> = all.iter().take(8).map(|&(s, i, l)| format!("dl{l}={:.1}+{:.1}", ms(s), ms(i))).collect();
+    top.join(" ")
 }
 
 type Lists = Vec<(u64, u64, usize)>;

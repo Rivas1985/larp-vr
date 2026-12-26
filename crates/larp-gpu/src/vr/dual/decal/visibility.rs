@@ -10,7 +10,40 @@ use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R32G32B3
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static BACKING: AtomicUsize = AtomicUsize::new(0);
+/// [`PENDING`]'s id until the pair is over.
+static BACKED: AtomicUsize = AtomicUsize::new(0);
+/// Since the start of a report: lists of the right eye that draw to the
+/// attachment, clears claimed at the title's call and clears recorded.
+static COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+pub(in crate::vr::dual) fn counts() -> [usize; 3] {
+    std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed))
+}
+
+/// The attachment, if it is among the targets a list written down sets for
+/// the right eye and this pair's clear is still to be claimed or was not
+/// needed: its id, to be claimed by [`claim_first`] at the first draw.
+pub(crate) fn target_of(targets: impl Iterator<Item = usize>, eye: u32, list: u32) -> usize {
+    if eye != 1 || list != 81 {
+        return 0;
+    }
+    let id = BACKED.load(Acquire);
+    if id == 0 || !targets.into_iter().any(|t| t == id) {
+        return 0;
+    }
+    COUNTS[0].fetch_add(1, Relaxed);
+    id
+}
+
+/// Lists are translated in any order, but the clear has to stand in the
+/// first of them: whoever records the first draw claims it, at the call.
+pub(crate) fn claim_first(id: usize) -> bool {
+    let first = claim(&PENDING, id, true);
+    COUNTS[1].fetch_add(usize::from(first), Relaxed);
+    first
+}
+
 pub(super) fn begin() {
+    BACKED.store(0, Release);
     PENDING.store(0, Release);
     BACKING.store(0, Release);
 }
@@ -29,6 +62,7 @@ pub(crate) fn observe(id: usize, eye: Option<&Recorded>) {
         return;
     }
     BACKING.store(Arc::as_ptr(&tex) as usize, Release);
+    BACKED.store(id, Release);
     PENDING.store(id, Release);
 }
 
@@ -51,17 +85,26 @@ pub(crate) fn before_draw(list: &HostList, targets: &[usize], eye: Option<&Recor
     if id == 0 || !right || !targets.contains(&id) {
         return;
     }
+    clear_target(list, id, || claim(&PENDING, id, right));
+}
+
+/// The clear of a list written down that has claimed it: whether it was recorded.
+pub(crate) fn before_first_draw(list: &HostList, targets: &[usize], id: usize) -> bool {
+    targets.contains(&id) && clear_target(list, id, || true)
+}
+
+fn clear_target(list: &HostList, id: usize, claim: impl FnOnce() -> bool) -> bool {
     let Some(tex) = crate::resource::host_copy_made(id as This) else {
-        return;
+        return false;
     };
     if Arc::as_ptr(&tex) as usize != BACKING.load(Acquire) || list.last_use(&tex) != Some(4) {
-        return;
+        return false;
     }
     let Some(host) = crate::host::host() else {
-        return;
+        return false;
     };
-    if !claim(&PENDING, id, right) {
-        return;
+    if !claim() {
+        return false;
     }
     // The verified typed texture has a single slice, mip and plane.
     // Its default RTV covers exactly that subresource for both 2D and array views.
@@ -70,6 +113,8 @@ pub(crate) fn before_draw(list: &HostList, targets: &[usize], eye: Option<&Recor
     list.note_gpu_work();
     list.bump_indirect_epoch();
     clear(&list.list, handle);
+    COUNTS[2].fetch_add(1, Relaxed);
+    true
 }
 
 fn clear(list: &ID3D12GraphicsCommandList, handle: D3D12_CPU_DESCRIPTOR_HANDLE) {
