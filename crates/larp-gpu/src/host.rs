@@ -8575,6 +8575,93 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     wait.met().then_some([0; 2])
 }
 
+/// End of a real eye. Graphics consumes this eye's remaining uploads and
+/// compute work (including the VR copy on graphics). Both secondary queues
+/// begin their next eye behind that point. All waits refer to signals already
+/// submitted, and no title submission can interleave with this boundary.
+/// Limit CPU recording to one unretired eye, using the existing relay so
+/// readbacks, list recycling, CPU fence callbacks and resource lifetimes remain
+/// under the normal host ownership.
+pub(crate) fn dual_eye_boundary(previous: [u64;2]) -> [u64;2] {
+    use crate::queues::{GRAPHICS, COMPUTE, WHY_SHARED};
+    if !late() { return [0;2]; }
+    let Some(host) = made_host() else { return [0;2]; };
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    host.behind_copies(GRAPHICS);
+    host.order(GRAPHICS, submitted[COMPUTE], WHY_SHARED);
+    let joined = host.signal(&mut submitted, GRAPHICS)
+        .unwrap_or_else(|e| fail(format_args!("Dual Pass graphics signal failed ({e})")));
+    host.card_sent_at(GRAPHICS, joined);
+    host.order(COMPUTE, joined, WHY_SHARED);
+    // SAFETY: this signal is already queued. Any prior copy signal was
+    // enqueued before graphics waited, so the copy queue cannot wait on itself.
+    if let Err(e) = unsafe { host.copy_queue.Wait(&host.fences[GRAPHICS], joined) } {
+        fail(format_args!("Dual Pass copy ordering failed ({e})"));
+    }
+    let current = [STARTED.load(Ordering::Acquire), joined];
+    drop(submitted);
+    retire_dual_eye(previous);
+    current
+}
+
+/// The title's relay finishes its readbacks and fence callbacks separately.
+/// The joined graphics signal also covers the private VR copy after Present.
+pub(crate) fn retire_dual_eye([number, joined]: [u64;2]) {
+    if joined == 0 { return; }
+    let Some(host) = made_host() else { return; };
+    let fence = &host.fences[crate::queues::GRAPHICS];
+    // SAFETY: host.event is protected by the submission lock. The signal
+    // precedes the waits, and the GPU needs no further CPU submission.
+    unsafe {
+        if fence.GetCompletedValue() < joined {
+            let _guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            if fence.GetCompletedValue() < joined {
+                fence.SetEventOnCompletion(joined, host.event)
+                    .unwrap_or_else(|e| fail(format_args!("Dual Pass completion failed ({e})")));
+                wait_card(host.event, "the previous Dual Pass eye");
+            }
+        }
+    }
+    if finished() < number {
+        relay_wait(WHY_FENCE, |line| finished() >= number || (line.line.is_empty() && !line.settling));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_dual_queues() {
+    use crate::queues::{GRAPHICS, COMPUTE};
+    let host = made_host().unwrap();
+    assert!(late());
+    // An isolated offline device, no game. Block a queue at the start
+    // of an eye and check both downstream queues respect that boundary.
+    unsafe {
+        let gate: ID3D12Fence = host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let copy: ID3D12Fence = host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let compute: ID3D12Fence = host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut last=[0;2];
+        for i in 1..=12 {
+            let q=if i%2==0 {GRAPHICS} else {COMPUTE};
+            host.queues[q].Wait(&gate,i).unwrap();
+            let mut submitted=host.submitted.lock().unwrap_or_else(|e|e.into_inner());
+            host.signal(&mut submitted,q).unwrap();
+            drop(submitted);
+            let next=dual_eye_boundary(last);
+            host.copy_queue.Signal(&copy,i).unwrap();
+            host.queues[COMPUTE].Signal(&compute,i).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let before=(copy.GetCompletedValue(),compute.GetCompletedValue(),host.fences[GRAPHICS].GetCompletedValue());
+            gate.Signal(i).unwrap();
+            assert!(before.0<i && before.1<i && before.2<next[1]);
+            assert!(next[1]>last[1]);
+            copy.SetEventOnCompletion(i,Default::default()).unwrap();
+            compute.SetEventOnCompletion(i,Default::default()).unwrap();
+            last=next;
+        }
+        retire_dual_eye(last);
+        host.device.GetDeviceRemovedReason().unwrap();
+    }
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -14688,7 +14775,6 @@ impl HostList {
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)

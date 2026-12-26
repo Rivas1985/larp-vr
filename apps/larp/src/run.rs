@@ -348,6 +348,14 @@ pub fn run(
     // True in-engine VR camera hook (`grcViewport::SetCameraMtx`, opt-in with `LARP_VR=1`).
     // SAFETY: image mapped at `base`, no title thread runs yet.
     unsafe { larp_hle::vrcam::install(image.base()) };
+    if larp_gpu::vr::active() && larp_game::hooks::hooks(&hash).is_some() {
+        // Only this known image, before the first title thread or render resource.
+        match unsafe { larp_gpu::vr::install_dual_pass(image.base()) } {
+            Ok(())=>larp_gpu::vr::log_msg("vr: Dual Pass ready (symmetric, same game tick)"),
+            Err(e)=>larp_gpu::vr::log_msg(&format!("vr: Dual Pass disabled: {e}")),
+        }
+    }
+    if larp_gpu::vr::active() { larp_gpu::vr::finish_dual_pass_setup(); }
     // In-engine No-Nudity / CERO modesty filter hooks (opt-in via F10 -> VR or LARP_NO_NUDITY=1).
     // SAFETY: image mapped at `base`, no title thread runs yet.
     unsafe { larp_hle::modesty::install(image.base()) };

@@ -80,6 +80,25 @@ pub(super) fn previous_vp(words: &[u32], previous: View, same: View) -> Option<V
     Some(copy)
 }
 
+// The denoiser expects world coordinates relative to the render origin.
+// Retain the previous projection's jitter and lens offsets from the title.
+// Rebuild its translation from the last verified camera for this eye.
+pub(super) fn native_vp(words: &[u32], origin: [f64;3], same: View) -> Option<Vec<u32>> {
+    let block = words.get(START..END)?;
+    let mut m: Matrix = std::array::from_fn(|r| {
+        std::array::from_fn(|c| f64::from(f32::from_bits(block[4*r+c])))
+    });
+    if !valid_view(&same) || !valid_projection(&m, &same) { return None; }
+    for j in [0,1,3] {
+        let value = (0..3).map(|i| (origin[i]-same.to_world[3][i])*m[i][j]).sum::<f64>();
+        if !(value as f32).is_finite() { return None; }
+        m[3][j] = value;
+    }
+    let mut copy = words.to_vec();
+    for j in [0,1,3] { copy[START+12+j]=(m[3][j] as f32).to_bits(); }
+    Some(copy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +152,27 @@ mod tests {
         for (&bits, &v) in words[START..END].iter().zip(want.iter().flatten()) {
             let actual = f64::from(f32::from_bits(bits));
             assert!((actual - v).abs() < 1e-5, "{actual} != {v}");
+        }
+    }
+
+    #[test]
+    fn native_projection_uses_same_eye_and_shared_origin_once() {
+        for x in [-0.034,0.034] {
+            let v = view([x,3.,1.],0.27);
+            let origin = [0.2,3.1,1.3];
+            let mut input = buffer(projection(&v,origin));
+            let original=input.clone();
+            for j in [0,1,3] {input[START+12+j]=0;}
+            let actual=native_vp(&input,origin,v).unwrap();
+            // The input basis is already quantized to f32; the independent
+            // reference projects in f64. Only the three translation terms round.
+            check(&actual,projection(&v,origin));
+            for i in 0..original.len() {
+                if ![START+12,START+13,START+15].contains(&i) {
+                    assert_eq!(actual[i],original[i]);
+                }
+            }
+            assert!(native_vp(&input,[f64::NAN;3],v).is_none());
         }
     }
 

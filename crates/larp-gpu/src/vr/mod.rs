@@ -855,6 +855,7 @@ pub(crate) fn last_headset_frame() -> Option<(u64, std::time::Instant, std::time
 /// frame takes (`N` normally; `N / 2` under a runtime spacewarp that halves `xrWaitFrame`), if
 /// the worker is live. `None` = fall back to the timer.
 pub(crate) fn fps_lock_headset_frames() -> Option<u64> {
+    if native_stereo() { return None; }
     let div = match (fps_lock_period(), display_period()) {
         (Some(lock), Some(p)) if !p.is_zero() => (lock.as_nanos() as f64 / p.as_nanos() as f64).round(),
         _ => return None,
@@ -914,7 +915,8 @@ pub(crate) fn fps_lock_period() -> Option<std::time::Duration> {
         return None;
     }
     if alternate_selected() {
-        return display_period().map(|p| p * framegen::alternate_output());
+        let n=framegen::alternate_output();
+        return display_period().map(|p| if native_stereo() {native_period(p,n.max(1))} else {p*n});
     }
     let div = match presentation_lock_mode() {
         // Only OFA exposes a fourth interval.
@@ -931,6 +933,7 @@ fn lock_label() -> &'static str {
         if screen_view() {
             return if fps_lock_period().is_some() { "1/2" } else { "off" };
         }
+        if native_stereo() {return match native_rate(){1=>"2/1",2=>"1/1",3=>"2/3",_=>"1/2"};}
         if framegen::alternate_output() == 1 { return "1/1"; }
     }
     match fps_lock_mode() {
@@ -1186,6 +1189,7 @@ pub fn active() -> bool {
             let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.00, 0.5, 2.5);
             let cam_fov = parse_f32_env("LARP_VR_CAM_FOV", 95.0, 0.0, 115.0);
             let stereo_mode = match std::env::var("LARP_VR_STEREO").ok().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "native" || s == "10" => DUAL_PASS,
                 Some(ref s) if s == "alternate" || s == "8" => ALTERNATE_AER,
                 Some(ref s) if s == "hybrid" || s == "6" => 6,
                 Some(ref s) if s == "hybrid_fg" || s == "7" => 7,
@@ -1291,6 +1295,7 @@ pub fn save_settings() {
          ofa_resolution = {}\n\
          alternate_output = {}\n\
          alternate_hybrid = {}\n\
+         native_rate = {}\n\
          alternate_resolution = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
@@ -1363,6 +1368,7 @@ pub fn save_settings() {
         framegen::ofa_resolution(),
         aer_output,
         u8::from(aer_hybrid),
+        native_rate(),
         framegen::alternate_resolution(),
         OFXR_MODE.load(Ordering::Relaxed),
         u8::from(aer_swap_eyes()),
@@ -1456,7 +1462,17 @@ fn load_saved_settings() {
         let val = v.trim();
         let b = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
         match key {
-            "stereo_mode" => if let Ok(n) = val.parse::<u32>() { set_stereo_mode(n); loaded += 1; },
+            "stereo_mode" => if let Ok(n) = val.parse::<u32>() {
+                // Boot precedes hook installation. Keep the requested mode for
+                // RT setup, then fall back if this image cannot replay stereo.
+                if n == DUAL_PASS { STEREO_MODE.store(n, Ordering::Relaxed); }
+                else { set_stereo_mode(n); }
+                loaded += 1;
+            },
+            "native_rate" => if let Ok(n @ 1..=4) = val.parse::<u32>() {
+                NATIVE_RATE.store(n, Ordering::Relaxed);
+                loaded += 1;
+            },
             "framegen_backend" => if let Ok(n) = val.parse() { backend = n; loaded += 1; },
             "framegen_multiplier" => if let Ok(n) = val.parse() { multiplier = Some(n); loaded += 1; },
             "ofa_resolution" => if let Ok(n) = val.parse() { resolution = n; loaded += 1; },
@@ -1933,7 +1949,31 @@ const AFW_FG_STEREO: u32 = 5;
 const HYBRID:u32=6;
 const HYBRID_FG:u32=7;
 const ALTERNATE_AER: u32 = 8;
-pub fn alternate_selected() -> bool { stereo_mode() == ALTERNATE_AER }
+use framegen::alternate::native as native_pair;
+pub(crate) mod dual;
+#[cfg(test)]
+mod native_tests;
+pub use dual::{available as dual_pass_available,install as install_dual_pass,record as dual_camera};
+const DUAL_PASS:u32=10;
+static NATIVE_RATE:AtomicU32=AtomicU32::new(1);
+pub fn native_rate()->u32{NATIVE_RATE.load(Ordering::Acquire)}
+pub fn native_stereo() -> bool { stereo_mode() == DUAL_PASS && !screen_view() }
+pub fn finish_dual_pass_setup() {
+    if stereo_mode() == DUAL_PASS && !dual_pass_available() {
+        vr_log("vr: Native Stereo unavailable on this image, falling back to Alternate AER");
+        set_stereo_mode(ALTERNATE_AER);
+    }
+}
+pub fn set_native_rate(rate:u32){
+    let rate=rate.clamp(1,4);
+    NATIVE_RATE.store(rate,Ordering::Release);
+    vr_log(&format!("vr: Native Dual Pass output {rate}x"));
+}
+fn native_period(period:std::time::Duration, rate:u32) -> std::time::Duration {
+    // Two game presents per real pair, including the fractional 1.5 ticks at 3x.
+    period * rate / 2
+}
+pub fn alternate_selected() -> bool { matches!(stereo_mode(),ALTERNATE_AER|DUAL_PASS) }
 pub fn aer_cabin_sr() -> bool {
     AER_CABIN_SR.load(Ordering::Relaxed)
 }
@@ -2012,7 +2052,10 @@ pub fn ofxr_allow_asw() -> bool {
     !alternate_selected() && ofxr_mode() != 4
 }
 pub fn set_stereo_mode(mode: u32) {
-    let mode = if mode == ALTERNATE_AER { mode } else { mode.min(HYBRID_FG) };
+    let mode = if mode == DUAL_PASS && dual_pass_available() || mode == ALTERNATE_AER { mode } else { mode.min(HYBRID_FG) };
+    if mode!=stereo_mode() && (mode==DUAL_PASS || stereo_mode()==DUAL_PASS) {
+        dual::reset();
+    }
     if mode != stereo_mode() {
         if mode == 3 {
             // Re-enter Synced on the live left pass, before any frozen right pass.
@@ -2026,7 +2069,7 @@ pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
 }
 pub fn stereo_aer() -> bool {
-    matches!(stereo_mode(), 2 | AFW_FG_STEREO | HYBRID | HYBRID_FG | ALTERNATE_AER)
+    matches!(stereo_mode(), 2 | AFW_FG_STEREO | HYBRID | HYBRID_FG | ALTERNATE_AER | DUAL_PASS)
 }
 pub fn stereo_synced() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 3
@@ -2036,7 +2079,7 @@ pub fn stereo_mono() -> bool {
 }
 /// True when either True Geometric Stereo mode (AER or Synced Sequential) is active.
 pub fn stereo_true() -> bool {
-    matches!(stereo_mode(), 2 | 3 | AFW_FG_STEREO | HYBRID | HYBRID_FG | ALTERNATE_AER)
+    matches!(stereo_mode(), 2 | 3 | AFW_FG_STEREO | HYBRID | HYBRID_FG | ALTERNATE_AER | DUAL_PASS)
 }
 pub fn synced_next_pass() -> u32 {
     let next = SYNCED_PASS.fetch_add(1, Ordering::AcqRel) & 1;
@@ -2070,6 +2113,7 @@ pub fn aer_next_eye_shift() -> Option<(u32, f32)> {
     if !stereo_true() || !head_tracking_live() {
         return None;
     }
+    if native_stereo() {return Some((0,0.0));}
     let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
     if ipd_m <= 1e-5 {
         return None;
@@ -2859,6 +2903,7 @@ struct SharedFrame {
     stamped_q: Option<(u32, XrQuaternionf)>,
     is_gen: bool,
     alternate_input: Option<alternate_input::Pass>,
+    native_stamp: Option<native_pair::Stamp>,
     fence_val: u64,
     pose_ms: u64,
     slot: usize,
@@ -3382,6 +3427,7 @@ fn submit_frame_inner(
         is_gen: fg_frac < 0.999,
         // Camera guesses are valid for the original stereo fallback only.
         // Never feed them back into either eye's optical history.
+        native_stamp: metadata.and_then(|m|dual::stamp(m.0)),
         alternate_input: (native && metadata.is_some() && explicit_eye.is_none() && fg_age_ms == 0 && fg_frac >= 0.999
             && !screen_view() && !crate::overlay::menu_shown()).then_some(alternate_input::Pass {
                 serial: ring.present_serial,
@@ -3574,6 +3620,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut osr_controller = ofxr_osr::Controller::default();
     let mut post = crate::dlssfg::afw::Interpolator::default();
     let mut optical: Option<framegen::Controller> = None;
+    let mut paired: Option<native_pair::Native> = None;
     let mut alternate: Option<framegen::alternate::Pipeline> = None;
     let mut display_signal_failed = false;
     let mut hybrid_state = None;
@@ -4314,6 +4361,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
         let flat = stereo_true() && !head_on;
         let screen_changed = SCREEN_VIEW.swap(flat, Ordering::AcqRel) != flat;
+        if screen_changed && stereo_mode()==DUAL_PASS {
+            // Discard any unmatched pre-cutscene camera.
+            dual::reset();
+        }
         let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
         let baseline = if aer_swap_eyes() { -ipd_m } else { ipd_m };
         // pin() ran only after the previous display fence retired. If these
@@ -4359,7 +4410,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let projection=modes.stereo;
         // The display fence has retired for Alternate. Keep the provider
         // allocated but discard both eye queues and any pending 3/4 sample.
-        if projection == ALTERNATE_AER && screen_changed {
+        if matches!(projection,ALTERNATE_AER|DUAL_PASS) && screen_changed {
             if let Some(fg) = &mut alternate { fg.interrupt(); }
             let mut eyes = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
             for eye in eyes.iter_mut() { eye.clear(); }
@@ -4397,19 +4448,23 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let hybrid=matches!(projection,HYBRID|HYBRID_FG);
         let selected = fg_request.filter(|_| projection == AFW_FG_STEREO);
         // An explicitly requested XeSS swap chain already owns presentation.
-        let ofxr_aer = projection == ALTERNATE_AER && !crate::xefg::presents();
-        let alternate_settings = ofxr_aer.then(|| {
+        let ofxr_aer = matches!(projection,ALTERNATE_AER|DUAL_PASS) && !crate::xefg::presents();
+        let native_settings = (ofxr_aer && native_stereo()).then(||(native_rate().max(1),framegen::alternate_resolution()));
+        let alternate_settings = (ofxr_aer && native_settings.is_none()).then(|| {
             let (output, guided) = framegen::alternate_mode();
             (output, framegen::alternate_resolution(), guided)
         });
         let post_selected = ofxr_aer || matches!(projection, AFW_FG_STEREO | HYBRID_FG);
-        if optical.as_ref().map(framegen::Controller::settings) != selected
+        let native_changed = paired.as_ref().map(|x|x.settings) != native_settings;
+        if native_changed || optical.as_ref().map(framegen::Controller::settings) != selected
             || alternate.as_ref().map(framegen::alternate::Pipeline::settings) != alternate_settings {
             // Mode changes cross a retired fence. Drain old output references
             // before initializing a different provider or multiplier.
             post = Default::default();
             drop(optical.take());
             drop(alternate.take());
+            drop(paired.take());
+            paired=native_settings.map(native_pair::Native::new);
             alternate = alternate_settings.map(|(n, q, guided)| framegen::alternate::Pipeline::new(n, q, guided));
             optical = selected.map(framegen::Controller::new);
             stereo.invalidate_cache();
@@ -4420,7 +4475,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         // If a PD guide is lost, do not expose the raw mismatched AER pair.
         // Use the same single-frame depth fallback as Hybrid for this tick.
         let guarded_stereo=hybrid || (matches!(projection,2|AFW_FG_STEREO) && afw_enabled());
-        if switching || (projection!=last_projection && gpu_inputs.is_empty()) {
+        if native_changed || switching || (projection!=last_projection && gpu_inputs.is_empty()) {
             osr_controller.invalidate();
             // Never pair frames across reconstruction methods; release all mode-specific
             // VRAM buffers (NGX DLSS-G features/outputs, Kestrel Hybrid textures, ahead
@@ -4436,7 +4491,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if let Ok(mut g) = mailbox.aer_eyes.lock() {
                 for q in g.iter_mut() {
                     // A frozen Synced pass must never prime the alternating timeline.
-                    if projection == ALTERNATE_AER || last_projection == ALTERNATE_AER {
+                    if matches!(projection,ALTERNATE_AER|DUAL_PASS) || matches!(last_projection,ALTERNATE_AER|DUAL_PASS) {
                         q.clear();
                     } else {
                         while q.len() > 1 { q.pop_front(); }
@@ -4467,6 +4522,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
         let previous_midpoint = midpoint_time.take();
         let mut selected_ids = None;
+        let mut native_input = None;
+        let mut native_guides = [None, None];
         let mut alternate_pass = None;
         let mut alternate_guide = None;
         let mut held_stereo = false;
@@ -4517,6 +4574,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             };
             let (ready_l, ready_r) = if let Some((l, r)) = endpoint {
                 (Some(l), Some(r))
+            } else if let Some(fg)=&paired {
+                if let Some(([l,r], pass)) = native_pair::select(&g,copy_done,aer_swap_eyes(),fg.drain(),local_epoch()){
+                    native_input=Some(pass);
+                    native_guides=[l.depth.clone(),r.depth.clone()];
+                    (Some(l),Some(r))
+                }else{ (None,None) }
             } else if ofxr_aer && alternate_input::tagged(&g, copy_done) {
                 // Untagged frames take the ordinary two-eye AER path below.
                 // A 2x tick may have already published the quarter phases. Its
@@ -4707,6 +4770,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         } else {
             None
         };
+        if let Some(fg)=&mut paired && (native_input.is_none() || aer_pair.is_none()){fg.interrupt();}
         if let Some(fg) = &mut alternate && (alternate_pass.is_none() || aer_pair.is_none()) {
             fg.interrupt();
         }
@@ -5273,7 +5337,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 let reconstructed;
                 let generated;
                 let hybrid_output;
-                if let Some(fg) = &mut alternate && let Some((pass, catch_up)) = alternate_pass && let Some(r) = right {
+                if let Some(fg) = &mut paired && let Some(pass) = native_input && let Some(r) = right {
+                    let poses = [atw_render_q; 2];
+                    let input = framegen::alternate::Input {
+                        serial: pass.serial, fresh: usize::from(pass.swap), fov: vfov,
+                        baseline, space, poses, reset: pass.reset, catch_up: false,
+                    };
+                    gpu_inputs.extend(native_guides.iter().flatten().cloned());
+                    alternate_poses = Some(poses);
+                    let timing = (frame.predicted_display_time, DISPLAY_PERIOD_NS.load(Ordering::Relaxed),
+                        pose_ms_l.max(pose_ms_r));
+                    generated = fg.display(&device, &vr_queue, input, [left, r], &native_guides, timing)
+                        .map(|(pair, t)| {
+                            alternate_poses = Some(pair.poses);
+                            midpoint = true;
+                            midpoint_t = t;
+                            pair.images
+                        });
+                    if let Some(pair) = &generated {
+                        left = &pair[0];
+                        right = Some(&pair[1]);
+                    }
+                    c.asw_stale_eye = 2;
+                    c.asw_qr = [0., 0., 0., 1.];
+                } else if let Some(fg) = &mut alternate && let Some((pass, catch_up)) = alternate_pass && let Some(r) = right {
                     let input = framegen::alternate::Input {
                         serial: pass.serial, fresh: 1 - asw_stale as usize,
                         fov: vfov, baseline, space, poses: alternate_source_poses, reset: pass.reset, catch_up,
@@ -5498,7 +5585,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 Err(e) => {
                     // The DLL may already have submitted its own list. Retire
                     // its guide leases even when recording the final blit fails.
-                    if (use_osr && osr_controller.has_inputs()) || optical.is_some() || alternate.is_some() {
+                    if (use_osr && osr_controller.has_inputs()) || optical.is_some() || alternate.is_some() || paired.is_some() {
+                        if let Some(fg)=&mut paired {fg.interrupt();}
                         if let Some(fg) = &mut alternate { fg.interrupt(); }
                         if let Some(fg) = &mut optical {
                             fg.interrupt();
@@ -5622,12 +5710,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     recovery_counts=[0;2];
                     if use_osr { osr_controller.report(); }
                     if post_selected {
+                        if let Some(fg) = &paired { fg.report(); }
                         if let Some(fg) = &alternate { fg.report(); }
                         if !ofxr_aer {
                             let resets = post.take_resets();
                             vr_log(&format!("vr: FG history restarts [start, sequence, eye, spacing, FOV, timeout]={resets:?}, IPD={:.1}mm filtered_samples={}",ipd_mm(),eye_spacing.suppressed));
                         }
-                        let path = if ofxr_aer { "Alternate AER" } else if use_osr { "OSR" } else { "AFW" };
+                        let path = if paired.is_some() { "Native Stereo" } else if ofxr_aer { "Alternate AER" } else if use_osr { "OSR" } else { "AFW" };
                         vr_log(&format!("vr: {path} FG last 300 submits: early copies deferred={deferred}, real repeats={repeated_real}, stereo holds={stereo_holds}"));
                         if use_osr {
                             vr_log(&format!("vr: OSR missing guides [current, previous, sequence, vectors, view]={misses:?}"));
@@ -5732,7 +5821,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             if (display_signal_failed || fence.GetCompletedValue() < fence_val)
                 && device.GetDeviceRemovedReason().is_ok() {
                 vr_log("vr: display queue failed to retire, retaining live GPU resources until process exit");
-                std::mem::forget((optical, alternate, post, osr_controller, gpu_inputs, hybrid_state, prep_commands,
+                std::mem::forget((optical, alternate, paired, post, osr_controller, gpu_inputs, hybrid_state, prep_commands,
                     fg_restore, stereo, list, allocator, fence, vr_queue, mailbox, xr));
                 return;
             }

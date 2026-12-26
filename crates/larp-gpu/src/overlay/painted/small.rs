@@ -17,7 +17,7 @@ pub(super) fn scale(height: u32) -> f32 {
 
 fn output_label(output: u32, alternate: Option<&str>) -> Option<String> {
     match (output, alternate) {
-        (1 | 2, Some(label)) => Some(format!("{label} {output}x")),
+        (1..=4, Some(label)) => Some(format!("{label} {output}x")),
         (n, None) if n > 1 => Some("FG".into()),
         _ => None,
     }
@@ -113,10 +113,12 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
 
 #[test]
 fn alternate_labels_match_the_stereo_output_multiplier() {
-    for label in ["OFA AER", "Hybrid AER", "OFA fallback"] {
+    for label in ["OFA AER", "Hybrid AER", "OFA fallback", "Native Hybrid", "Native OFA"] {
         assert_eq!(output_label(0, Some(label)), None);
         assert_eq!(output_label(1, Some(label)), Some(format!("{label} 1x")));
         assert_eq!(output_label(2, Some(label)), Some(format!("{label} 2x")));
+        assert_eq!(output_label(3, Some(label)), Some(format!("{label} 3x")));
+        assert_eq!(output_label(4, Some(label)), Some(format!("{label} 4x")));
     }
     assert_eq!(output_label(1, None), None);
     assert_eq!(output_label(2, None).as_deref(), Some("FG"));

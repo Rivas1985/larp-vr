@@ -158,6 +158,34 @@ const VR_ALTERNATE_OUTPUTS: &[(&str, u32, bool)] = &[
 // still a launcher flag on mode 5, appended after the standard projections.
 const ALTERNATE_AER_INDEX: usize = 8;
 const NONLINEAR_INDEX: usize = ALTERNATE_AER_INDEX + 1;
+const DUAL_PASS_MODE: u32 = 10;
+const NATIVE_OUTPUTS: [&str; 4] = ["Native 1x", "Hybrid 2x", "Hybrid 3x", "Hybrid 4x"];
+
+// The native mode has a stable runtime ID even when Nonlinear is hidden.
+fn dual_pass_index(nonlinear: bool) -> usize {
+    NONLINEAR_INDEX + usize::from(nonlinear)
+}
+
+fn stereo_choices(nonlinear: bool, dual_pass: bool) -> Vec<String> {
+    let mut modes = vec![
+        "Parallel (Depth 3D)".into(),
+        "Converged (Depth 3D)".into(),
+        "AER + Reconstruction".into(),
+        "Synced Stereo (Non-AER)".into(),
+        "Mono (2D VR)".into(),
+        "AER + Reconstruction + FrameGen".into(),
+        "Kestrel Hybrid".into(),
+        "Kestrel Hybrid + DLSS FG".into(),
+        "Alternate AER (OFXR)".into(),
+    ];
+    if nonlinear {
+        modes.push("Nonlinear AFW + DLSS FG (Restart)".into());
+    }
+    if dual_pass {
+        modes.push("Native Stereo (Dual Pass)".into());
+    }
+    modes
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VrRow {
@@ -168,6 +196,7 @@ enum VrRow {
     StereoMode,
     ReconstructionFramework,
     AlternateOutput,
+    NativeOutput,
     AerCabinSr,
     AerMotionRecovery,
     NonlinearOuter,
@@ -250,6 +279,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::StereoMode,
     VrRow::ReconstructionFramework,
     VrRow::AlternateOutput,
+    VrRow::NativeOutput,
     VrRow::NonlinearOuter,
     VrRow::NonlinearGrid,
     VrRow::NonlinearGaze,
@@ -401,17 +431,18 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
     let osr = reconstruction && larp_gpu::vr::osr_selected();
     let pd_afw = reconstruction && !osr;
     let hybrid = larp_gpu::vr::hybrid_selected();
-    let alternate = larp_gpu::vr::alternate_selected();
+    let native = mode == DUAL_PASS_MODE;
+    let alternate = mode == ALTERNATE_AER_INDEX as u32;
     if page == VR_ADV_PAGE {
         return VR_ADV_ROWS
             .iter()
             .copied()
             .filter(|row| match row {
-                VrRow::HybridFill => !hybrid && !osr && !alternate,
-                VrRow::CameraPrediction => !osr && !alternate,
-                VrRow::RtPerEye => larp_gpu::xr::supported_mode(),
+                VrRow::HybridFill => !hybrid && !osr && !alternate && !native,
+                VrRow::CameraPrediction => !osr && !alternate && !native,
+                VrRow::RtPerEye => !native && larp_gpu::xr::supported_mode(),
                 VrRow::RtHistoryFix | VrRow::RtReflHistory => {
-                    !larp_gpu::xr::supported_mode() || !larp_gpu::vr::rt_per_eye()
+                    !native && (!larp_gpu::xr::supported_mode() || !larp_gpu::vr::rt_per_eye())
                 }
                 _ => true,
             })
@@ -426,13 +457,15 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
         .filter(|row| match row {
             VrRow::ReconstructionFramework | VrRow::AimHud3d => reconstruction,
             VrRow::AlternateOutput => alternate,
+            VrRow::NativeOutput => native,
             VrRow::AerCabinSr => reconstruction,
             VrRow::AerMotionRecovery => reconstruction || alternate,
-            VrRow::OfxrMode => !aer,
+            VrRow::OfxrMode => !aer && !native,
             VrRow::NonlinearOuter | VrRow::NonlinearGrid | VrRow::NonlinearGaze => mode == 5 && launcher_nonlinear_flag(),
             VrRow::FgBackend => mode == 5,
-            VrRow::FgHalfLock => fg_on,
-            VrRow::OfaResolution => alternate || (mode == 5 && backend == 1),
+            VrRow::FgHalfLock => fg_on && !native,
+            VrRow::OfaResolution => alternate || (native && larp_gpu::vr::native_rate() > 1)
+                || (mode == 5 && backend == 1),
             VrRow::AfwNear | VrRow::AfwNearVeh => pd_afw || hybrid,
             VrRow::HybridReflect => pd_afw || hybrid,
             VrRow::HybridDebug => hybrid,
@@ -503,23 +536,8 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
                 vec!["2688x2496".into()]
             }
         }
-        VrRow::StereoMode => {
-            let mut modes = vec![
-                "Parallel (Depth 3D)".into(),
-                "Converged (Depth 3D)".into(),
-                "AER + Reconstruction".into(),
-                "Synced Stereo (Non-AER)".into(),
-                "Mono (2D VR)".into(),
-                "AER + Reconstruction + FrameGen".into(),
-                "Kestrel Hybrid".into(),
-                "Kestrel Hybrid + DLSS FG".into(),
-                "Alternate AER (OFXR)".into(),
-            ];
-            if nonlinear_available() {
-                modes.push("Nonlinear AFW + DLSS FG (Restart)".into());
-            }
-            modes
-        }
+        VrRow::StereoMode => stereo_choices(nonlinear_available(), larp_gpu::vr::dual_pass_available()),
+        VrRow::NativeOutput => NATIVE_OUTPUTS.iter().map(|&name| name.into()).collect(),
         VrRow::NonlinearOuter => vec![
             "Mild (3/4 Outer)".into(),
             "Strong (1/2 Outer)".into(),
@@ -687,13 +705,16 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
             indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
         VrRow::StereoMode => {
-            if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
+            if vr::stereo_mode() == DUAL_PASS_MODE {
+                dual_pass_index(nonlinear_available())
+            } else if vr::stereo_mode() == 5 && launcher_nonlinear_flag() {
                 NONLINEAR_INDEX
             } else {
                 (vr::stereo_mode() as usize).min(ALTERNATE_AER_INDEX)
             }
         }
         VrRow::ReconstructionFramework => vr::reconstruction_framework() as usize,
+        VrRow::NativeOutput => vr::native_rate().clamp(1, 4) as usize - 1,
         VrRow::AlternateOutput => {
             let mode = (vr::framegen::alternate_output(), vr::framegen::alternate_hybrid());
             VR_ALTERNATE_OUTPUTS.iter().position(|&(_, output, hybrid)| (output, hybrid) == mode).unwrap_or(0)
@@ -715,7 +736,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::WristPitch => ((vr::wrist_pitch_deg()+90)/5) as usize,
         VrRow::TrackedHands => vr::tracked_hands() as usize,
         VrRow::FgBackend => nearest_u32(VR_FG_BACKENDS, vr::framegen::backend()),
-        VrRow::OfaResolution if vr::alternate_selected() => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::alternate_resolution()),
+        VrRow::OfaResolution if vr::alternate_selected() || vr::stereo_mode() == DUAL_PASS_MODE => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::alternate_resolution()),
         VrRow::OfaResolution => nearest_u32(VR_OFA_RESOLUTIONS, vr::framegen::ofa_resolution()),
         VrRow::FgHalfLock if vr::stereo_mode() == 5 => vr::framegen::multiplier().saturating_sub(2) as usize,
         VrRow::FgHalfLock => usize::from(vr::fps_lock_mode() == 2),
@@ -874,7 +895,13 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             return;
         }
         VrRow::StereoMode => {
-            if idx == NONLINEAR_INDEX {
+            if idx == dual_pass_index(nonlinear_available()) && vr::dual_pass_available() {
+                if nonlinear_available() { set_launcher_nonlinear_flag(false); }
+                vr::set_stereo_mode(DUAL_PASS_MODE);
+                if !larp_gpu::xr::enabled_at_launch() {
+                    s.menu.note = Some("Restart for separate Native RT histories.".to_owned());
+                }
+            } else if idx == NONLINEAR_INDEX {
                 if !nonlinear_available() {
                     return;
                 }
@@ -956,13 +983,18 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             vr::set_tracked_hands(idx as u32);
         }
         VrRow::FgBackend => vr::framegen::set_backend(VR_FG_BACKENDS[idx.min(VR_FG_BACKENDS.len() - 1)]),
+        VrRow::NativeOutput => {
+            if vr::stereo_mode() == DUAL_PASS_MODE && idx < NATIVE_OUTPUTS.len() {
+                vr::set_native_rate(idx as u32 + 1);
+            }
+        }
         VrRow::AlternateOutput => {
             let &(_, output, hybrid) = VR_ALTERNATE_OUTPUTS.get(idx).unwrap_or(&VR_ALTERNATE_OUTPUTS[0]);
             vr::framegen::set_alternate_mode(output, hybrid);
         }
         VrRow::OfaResolution => {
             let resolution = VR_OFA_RESOLUTIONS[idx.min(VR_OFA_RESOLUTIONS.len() - 1)];
-            if vr::alternate_selected() {
+            if vr::alternate_selected() || vr::stereo_mode() == DUAL_PASS_MODE {
                 vr::framegen::set_alternate_resolution(resolution);
             } else {
                 vr::framegen::set_ofa_resolution(resolution);
@@ -1097,6 +1129,9 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
         VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X, Xbox Series S (lighter LODs for higher FPS), and PS5 Pro (VR-Tuned: higher textures/water/hair/shadows without heavy RR/RT/BVH)."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
+        VrRow::StereoMode if larp_gpu::vr::stereo_mode() == DUAL_PASS_MODE =>
+            ("Stereo Projection", "Dual Pass renders both eyes from one game update. Hybrid inserts intermediate pairs between complete stereo frames."),
+        VrRow::NativeOutput => ("Native Output", "1x displays each rendered pair. Hybrid adds intermediate stereo pairs using motion vectors and optical flow."),
         VrRow::StereoMode if larp_gpu::vr::alternate_selected() => ("Stereo Projection", if larp_gpu::vr::framegen::alternate_hybrid() {
             "Hybrid combines game motion vectors with optical flow."
         } else {
@@ -3305,6 +3340,23 @@ mod tests {
     }
 
     #[test]
+    fn native_projection_is_separate_with_or_without_nonlinear() {
+        for nonlinear in [false, true] {
+            let original = stereo_choices(nonlinear, false);
+            let dual = stereo_choices(nonlinear, true);
+            let index = dual_pass_index(nonlinear);
+            assert_eq!(original.len(), index);
+            assert_eq!(&dual[..index], original.as_slice());
+            assert_eq!(dual[index], "Native Stereo (Dual Pass)");
+            if nonlinear {
+                assert!(dual[NONLINEAR_INDEX].starts_with("Nonlinear"));
+            }
+            assert_eq!(dual[ALTERNATE_AER_INDEX], "Alternate AER (OFXR)");
+        }
+        assert_eq!(NATIVE_OUTPUTS, ["Native 1x", "Hybrid 2x", "Hybrid 3x", "Hybrid 4x"]);
+    }
+
+    #[test]
     fn alternate_aer_menu_keeps_independent_output_and_resolution_across_restart() {
         use larp_gpu::vr;
         use std::{env, fs, process};
@@ -3361,6 +3413,7 @@ mod tests {
         assert!(vr::alternate_selected());
         assert_eq!(vr_current_idx(&s, VrRow::StereoMode), 8);
         assert_eq!(vr_choices(&s, VrRow::StereoMode)[8], "Alternate AER (OFXR)");
+        assert!(!vr_rows_for(VR_PAGE).contains(&VrRow::NativeOutput));
         assert_eq!(vr_choices(&s, VrRow::AlternateOutput), ["OFA 1x", "OFA 2x", "Hybrid 1x", "Hybrid 2x"]);
         let rows = vr_rows_for(VR_PAGE);
         assert!(rows.windows(3).any(|w| matches!(w, [VrRow::StereoMode, VrRow::AlternateOutput, VrRow::OfaResolution])));

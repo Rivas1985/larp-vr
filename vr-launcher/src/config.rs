@@ -14,17 +14,23 @@ pub const FG_BACKENDS: [i32; 2] = [1, 0]; // OFA, DLSS
 pub const OFA_RESOLUTIONS: [i32; 2] = [25, 50];
 // Index 8 already selects the separate Nonlinear renderer (runtime mode 5).
 pub const ALTERNATE_AER_INDEX: i32 = 9;
+pub const NATIVE_STEREO: i32 = 10;
 const ALTERNATE_AER_ID: i32 = 8;
 
 // Keep the legacy clamp for unknown IDs. Only an explicit 8 selects Alternate AER.
 fn stereo_index(mode: i32) -> i32 {
-    if mode == ALTERNATE_AER_ID { ALTERNATE_AER_INDEX } else { mode.clamp(0, 7) }
+    match mode {
+        ALTERNATE_AER_ID => ALTERNATE_AER_INDEX,
+        NATIVE_STEREO => NATIVE_STEREO,
+        _ => mode.clamp(0, 7),
+    }
 }
 
 fn stereo_id(index: i32) -> i32 {
     match index {
         8 => 5,
         ALTERNATE_AER_INDEX => ALTERNATE_AER_ID,
+        NATIVE_STEREO => NATIVE_STEREO,
         _ => index.clamp(0, 7),
     }
 }
@@ -159,10 +165,11 @@ pub struct LauncherConfig {
 
     // vr_settings.ini
     pub display_mode: i32,      // 0=VR (Head Tracked), 1..=4=3D Screen (Small/Med/Large/IMAX)
-    pub stereo_mode: i32,       // Launcher index; 8 = Nonlinear, 9 = Alternate AER
+    pub stereo_mode: i32,       // Launcher index; 8 = Nonlinear, 9 = Alternate AER, 10 = Native
     pub reconstruction_framework: i32, // 0=AFW, 1=OSR
     pub framegen: FrameGeneration,
     pub alternate: AlternateAer,
+    pub native_rate: i32,
     pub fps_lock: i32,          // 0=Off, 1=1/2, 2=1/3, 3=1/4 (OFA)
     pub vfov: i32,              // 70..=110
     pub sharpness_pct: i32,     // 0..=100 (saved as 0.00..=1.00)
@@ -236,6 +243,7 @@ impl Default for LauncherConfig {
             reconstruction_framework: 0,
             framegen: FrameGeneration::default(),
             alternate: AlternateAer::default(),
+            native_rate: 1,
             fps_lock: 1,
             vfov: 80,
             sharpness_pct: 40,
@@ -559,6 +567,13 @@ fn reconstruction_from(vr: &HashMap<String, String>, previous: i32) -> i32 {
 fn regular_preferences(app: &Path) -> HashMap<String, String> {
     let mut vr = parse_ini_map(&app.join("vr_settings.ini"));
     let env = parse_ini_map(&app.join("launcher_env.ini"));
+    // Native requires per-eye RT. Retain the user's AER preference separately.
+    if env.get("native_rt_parked").is_some_and(|s| s == "1")
+        && vr.get("stereo_mode").is_some_and(|s| s == "10")
+        && let Some(value) = env.get("rt_per_eye")
+    {
+        vr.insert("rt_per_eye".into(), value.clone());
+    }
     if env.get("regular_preferences_parked").is_some_and(|s| s == "1") {
         // Only the regular renderer understands Off and Idle Right Stick.
         if let Some(value) = env.get("dpad_mod").filter(|v| matches!(v.as_str(), "3" | "4")) {
@@ -566,7 +581,7 @@ fn regular_preferences(app: &Path) -> HashMap<String, String> {
         }
         for key in ["rt_per_eye", "reconstruction_framework", "framegen_backend",
                     "framegen_multiplier", "ofa_resolution", "alternate_output",
-                    "alternate_hybrid", "alternate_resolution", "aer_motion_recovery", "aer_cabin_sr"] {
+                    "alternate_hybrid", "alternate_resolution", "native_rate", "aer_motion_recovery", "aer_cabin_sr"] {
             if let Some(value) = env.get(key) {
                 vr.insert(key.into(), value.clone());
             }
@@ -615,6 +630,15 @@ impl LauncherConfig {
         };
     }
 
+    pub fn sync_native_rate(&mut self, selected: i32) {
+        self.native_rate = if selected == self.native_rate {
+            regular_preferences(&local_app_data_larp()).get("native_rate")
+                .and_then(|v| v.parse().ok()).filter(|v| (1..=4).contains(v)).unwrap_or(selected)
+        } else {
+            selected.clamp(1, 4)
+        };
+    }
+
     pub fn sync_vr_preferences(
         &mut self, stereo: i32, selected: i32,
         framegen: FrameGeneration, kestrel_lock: i32, alternate: AlternateAer,
@@ -625,7 +649,7 @@ impl LauncherConfig {
         self.stereo_mode = if stereo == self.stereo_mode {
             vr.get("stereo_mode")
                 .and_then(|v| v.parse::<i32>().ok())
-                .filter(|v| (0..=ALTERNATE_AER_ID).contains(v))
+                .filter(|v| (0..=ALTERNATE_AER_ID).contains(v) || *v == NATIVE_STEREO)
                 .map(stereo_index)
                 .map(|mode| {
                     if mode == 5 && parse_ini_map(&local_app_data_larp().join("launcher_env.ini"))
@@ -633,7 +657,7 @@ impl LauncherConfig {
                 })
                 .unwrap_or(stereo)
         } else {
-            stereo.clamp(0, ALTERNATE_AER_INDEX)
+            stereo.clamp(0, NATIVE_STEREO)
         };
         self.reconstruction_framework = if selected == self.reconstruction_framework {
             reconstruction_from(&vr, selected)
@@ -715,6 +739,10 @@ impl LauncherConfig {
         cfg.reconstruction_framework = reconstruction_from(&vr, cfg.reconstruction_framework);
         cfg.framegen = FrameGeneration::from_ini(&vr, cfg.framegen);
         cfg.alternate = AlternateAer::from_ini(&vr, cfg.alternate);
+        cfg.native_rate = match get_i32(&vr, "native_rate", 1) {
+            rate @ 1..=4 => rate,
+            _ => 1,
+        };
         cfg.fps_lock = get_i32(&vr, "fps_lock", cfg.fps_lock).clamp(0, 3);
         cfg.vfov = get_i32(&vr, "vfov", cfg.vfov).clamp(60, 120);
         cfg.sharpness_pct = (get_f32(&vr, "sharpness", cfg.sharpness_pct as f32 / 100.0) * 100.0)
@@ -882,6 +910,7 @@ impl LauncherConfig {
         }
 
         let nonlinear = self.stereo_mode == 8;
+        let native = self.stereo_mode == NATIVE_STEREO;
         let env_path = app_dir.join("launcher_env.ini");
         let prev_env = parse_ini_map(&env_path);
         // The legacy Nonlinear F10 writer can drop unknown VR keys. Restore
@@ -956,7 +985,7 @@ impl LauncherConfig {
                 ("dlss_nr_style", self.dlss_nr_style.to_string()),
                 ("rt_mode", self.rt_mode.to_string()),
                 ("hair_sync", i32::from(self.hair_sync).to_string()),
-                ("rt_per_eye", i32::from(!nonlinear && self.rt_per_eye).to_string()),
+                ("rt_per_eye", i32::from(native || (!nonlinear && self.rt_per_eye)).to_string()),
                 ("console_profile", self.console_profile.to_string()),
                 ("perf_overlay", self.perf_overlay.to_string()),
                 ("ipd_mm", format!("{:.1}", self.ipd_mm)),
@@ -976,8 +1005,13 @@ impl LauncherConfig {
             vr_updates.extend([
                 ("alternate_output", self.alternate.output.to_string()),
                 ("alternate_hybrid", i32::from(self.alternate.hybrid).to_string()),
-                ("alternate_resolution", self.alternate.resolution.to_string()),
             ]);
+        }
+        if native || restore_alternate {
+            vr_updates.push(("native_rate", self.native_rate.clamp(1, 4).to_string()));
+        }
+        if native || self.stereo_mode == ALTERNATE_AER_INDEX || restore_alternate {
+            vr_updates.push(("alternate_resolution", self.alternate.resolution.to_string()));
         }
         update_ini_preserving(&vr_path, None, &vr_updates)?;
 
@@ -1084,6 +1118,8 @@ impl LauncherConfig {
                 ("flat_resolution", self.flat_resolution.trim().to_string()),
                 ("graphics_preset", "0".to_string()),
                 ("regular_preferences_parked", i32::from(nonlinear).to_string()),
+                ("native_rt_parked", i32::from(native).to_string()),
+                ("native_rate", self.native_rate.clamp(1, 4).to_string()),
                 ("dpad_mod", dpad),
                 ("aer_motion_recovery", saved_flag("aer_motion_recovery")),
                 ("aer_cabin_sr", saved_flag("aer_cabin_sr")),
@@ -1260,6 +1296,50 @@ mod tests {
             cfg.save().unwrap();
             assert_eq!(parse_ini_map(&path)["hair_sync"], "0");
         }
+    }
+
+    #[test]
+    fn native_stereo_keeps_output_independent_of_alternate_and_restores_rt() {
+        let Some((_root, path)) = isolated_preferences("native-stereo") else { return };
+        assert_eq!(stereo_id(NATIVE_STEREO), 10);
+        assert_eq!(stereo_index(10), NATIVE_STEREO);
+        assert_eq!(stereo_index(9), 7);
+        let mut cfg = LauncherConfig::load();
+        cfg.stereo_mode = ALTERNATE_AER_INDEX;
+        cfg.rt_per_eye = false;
+        cfg.alternate = AlternateAer::from_indices(3, 0);
+        cfg.save_for_mode(true).unwrap();
+        cfg.stereo_mode = NATIVE_STEREO;
+        for rate in 1..=4 {
+            cfg.native_rate = rate;
+            cfg.save_for_mode(true).unwrap();
+            let saved = LauncherConfig::load();
+            assert_eq!(saved.stereo_mode, NATIVE_STEREO);
+            assert_eq!(saved.native_rate, rate);
+            assert_eq!(saved.alternate, cfg.alternate);
+            assert!(!saved.rt_per_eye);
+            let vr = parse_ini_map(&path);
+            assert_eq!(vr["rt_per_eye"], "1");
+            assert_eq!(vr["alternate_output"], "2");
+            assert_eq!(vr["alternate_resolution"], "25");
+            assert_eq!(vr["alternate_hybrid"], "1");
+        }
+        update_ini_preserving(&path, None, &[("native_rate", "2".into())]).unwrap();
+        cfg.sync_native_rate(4);
+        assert_eq!(cfg.native_rate, 2);
+        cfg.sync_native_rate(3);
+        assert_eq!(cfg.native_rate, 3);
+        cfg.save_for_mode(true).unwrap();
+        cfg.stereo_mode = 8;
+        cfg.save_for_mode(true).unwrap();
+        fs::write(&path, "stereo_mode = 5\n").unwrap();
+        let mut resumed = LauncherConfig::load();
+        assert_eq!(resumed.native_rate, 3);
+        resumed.stereo_mode = ALTERNATE_AER_INDEX;
+        resumed.save_for_mode(true).unwrap();
+        let vr = parse_ini_map(&path);
+        assert_eq!(vr["native_rate"], "3");
+        assert_eq!(vr["rt_per_eye"], "0");
     }
 
     #[test]

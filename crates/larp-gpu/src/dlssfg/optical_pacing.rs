@@ -46,13 +46,63 @@ fn coarse_wait(due: Instant, now: Instant, tick: Instant, refresh: Duration) -> 
     (ticks > 1).then(|| (ticks - 1, budget))
 }
 
+// Track physical passes, independent of the displayed eye swap. Only a
+// complete R(n-1) -> L(n) -> R(n) sequence can consume a pair deadline.
+#[derive(Default)]
+struct Schedule {
+    last: Option<Beat>,
+    right: Option<u64>,
+    pending: Option<(u64, Beat)>,
+}
+
+impl Schedule {
+    fn next(&mut self, period: Duration, rate: u32, key: Option<(u64, u32)>)
+        -> Option<(Instant, Instant)>
+    {
+        let right = self.right.take();
+        let pending = self.pending.take();
+        let last = self.last?;
+        let (grid, due) = last.next(period);
+        if matches!(rate, 3 | 4) && last.period.abs_diff(period) <= RECOVERY {
+            match key {
+                Some((id, 0)) if right.and_then(|n| n.checked_add(1)) == Some(id) => {
+                    self.pending = Some((id, last));
+                }
+                Some((id, 1)) => {
+                    if let Some((expected, anchor)) = pending
+                        && expected == id && anchor.period.abs_diff(period) <= RECOVERY
+                    {
+                        // Each pair gets two eye budgets. Spend the first eye's
+                        // overrun only inside this pair, never across a stall.
+                        // Leave at least one physical refresh between presents.
+                        let refresh = if rate == 3 { period - period / 3 } else { period / 2 };
+                        let pair_grid = anchor.grid + period * 2;
+                        let pair_due = pair_grid
+                            .max(anchor.released + period * 2 - RECOVERY)
+                            .max(last.released + refresh);
+                        return Some((pair_grid, pair_due));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some((grid, due))
+    }
+
+    fn finish(&mut self, key: Option<(u64, u32)>, beat: Beat) {
+        self.right = key.and_then(|(id, eye)| (eye == 1).then_some(id));
+        self.last = Some(beat);
+    }
+}
+
 pub(super) fn pace(period: Duration, divisor: Option<u64>) {
     // Only the real present thread uses this lock. The OpenXR worker never
     // takes it, and the caller has released PRESENTING before entering.
-    static LAST: Mutex<Option<Beat>> = Mutex::new(None);
+    static LAST: Mutex<Schedule> = Mutex::new(Schedule { last: None, right: None, pending: None });
+    let rate = if vr::native_stereo() { vr::native_rate() } else { 0 };
+    let key = if matches!(rate, 3 | 4) { vr::dual::present_key() } else { None };
     let mut last = super::held(&LAST);
-    if let Some(previous) = *last {
-        let (grid, due) = previous.next(period);
+    if let Some((grid, due)) = last.next(period, rate, key) {
         if Instant::now() < due {
             if let Some(div) = divisor.filter(|d| (2..=4).contains(d))
                 && let Some((seq, tick, _)) = vr::last_headset_frame()
@@ -63,18 +113,74 @@ pub(super) fn pace(period: Duration, divisor: Option<u64>) {
             let remaining = due.saturating_duration_since(Instant::now());
             if remaining > GUARD { std::thread::sleep(remaining - GUARD); }
             while Instant::now() < due { std::hint::spin_loop(); }
-            *last = Some(Beat::finish(grid, Instant::now(), period));
+            let released = Instant::now();
+            last.finish(key, Beat::finish(grid, released, period));
             return;
         }
     }
     // A real frame already arrived late. Do not repay slow game rendering.
     let now = Instant::now();
-    *last = Some(Beat::finish(now, now, period));
+    last.finish(key, Beat::finish(now, now, period));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_three_and_four_recover_only_the_late_first_pass() {
+        for (hz, rate) in [72, 75, 80, 90, 120].into_iter().flat_map(|hz| [(hz, 3), (hz, 4)]) {
+            let period = Duration::from_nanos(1_000_000_000 / hz) * rate / 2;
+            let start = Instant::now();
+            let mut s = Schedule::default();
+            s.finish(Some((0, 1)), Beat::finish(start, start, period));
+            for id in 1..=240u64 {
+                let left = Some((id, 0));
+                let right = Some((id, 1));
+                let (_, due) = s.next(period, rate, left).unwrap();
+                let slip = Duration::from_micros(2550);
+                let actual = due + slip;
+                s.finish(left, Beat::finish(actual, actual, period));
+                let (grid, due) = s.next(period, rate, right).unwrap();
+                assert_eq!(due, start + period * (2 * id as u32));
+                assert_eq!(actual + period - due, slip);
+                s.finish(right, Beat::finish(grid, due, period));
+            }
+        }
+    }
+
+    #[test]
+    fn native_pair_cap_is_bounded_and_drops_stale_anchors() {
+        let start = Instant::now();
+        let p = Duration::from_millis(22);
+        let prepare = |first, slip| {
+            let mut s = Schedule::default();
+            s.finish(Some((7, 1)), Beat::finish(start, start, p));
+            let (_, due) = s.next(p, 4, first).unwrap();
+            let at = due + slip;
+            s.finish(first, Beat::finish(at, at, p));
+            s
+        };
+        let late = Duration::from_millis(3);
+        for (first, second) in [(None, None), (Some((8, 0)), None), (None, Some((8, 1))),
+                                (Some((9, 0)), Some((9, 1))), (Some((8, 0)), Some((9, 1))),
+                                (Some((8, 0)), Some((8, 0)))] {
+            let mut s = prepare(first, late);
+            assert_eq!(s.next(p, 4, second).unwrap().1, start + p * 2 + late);
+        }
+        let mut s = prepare(Some((8, 0)), late);
+        assert_eq!(s.next(p * 2, 4, Some((8, 1))).unwrap().1, start + p * 3 + late);
+        let mut s = prepare(Some((8, 0)), p * 4);
+        let mut three = prepare(Some((8, 0)), p * 4);
+        let gap = three.next(p, 3, Some((8, 1))).unwrap().1 - (start + p * 5);
+        assert!(gap >= p * 2 / 3 && gap <= p * 2 / 3 + Duration::from_nanos(1));
+        let mut two = prepare(Some((8, 0)), late);
+        assert_eq!(two.next(p, 2, Some((8, 1))).unwrap().1, start + p * 2 + late);
+        let (g, due) = s.next(p, 4, Some((8, 1))).unwrap();
+        assert_eq!(due, start + p * 5 + p / 2);
+        s.finish(Some((8, 1)), Beat::finish(g, due, p));
+        assert_eq!(s.next(p, 4, Some((9, 0))).unwrap().1, due + p);
+    }
 
     #[test]
     fn optical_presents_never_outrun_the_display_divisor() {

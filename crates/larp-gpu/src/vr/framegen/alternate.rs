@@ -1,6 +1,8 @@
 //! Alternate-eye input, using the OFXR mixed-eye and direct 4x timelines.
 //! The two mono handles own disjoint outputs. At n only the fresh eye is
 //! advanced. The other eye's 3/4 texture remains valid until after this draw.
+#[path="native.rs"]
+pub(in crate::vr) mod native;
 use super::{API, DepthSnapshot, Frame, Guide, OFA_ID, Receipt, STATE, load, vr_log};
 use crate::vr::{XrQuaternionf, elapsed_ms, q_nlerp};
 use std::ffi::c_void;
@@ -119,6 +121,20 @@ impl Drop for Eye {
 }
 
 impl Eye {
+    fn draw_phase(&self, phase: usize, snapshot: Option<&DepthSnapshot>) -> Result<(), String> {
+        let api = API.get_or_init(load).as_ref().map_err(Clone::clone)?;
+        let draw = api.phased.ok_or("missing phased Hybrid ABI")?.1;
+        let motion = snapshot.and_then(|s| s.motion.as_deref())
+            .map_or(std::ptr::null_mut(), |m| m.as_raw());
+        // SAFETY: same display thread, handle and serial as advance(). The
+        // selected pair retains its motion Arc through the display fence.
+        let hr = unsafe { draw(self.handle, self.seq, phase as u32, motion) };
+        if hr != 0 {
+            return Err(format!("Hybrid phase {} hr={hr:#x}", phase + 1));
+        }
+        Ok(())
+    }
+
     fn advance(
         &mut self,
         device: &ID3D12Device,
@@ -127,13 +143,13 @@ impl Eye {
         pose: XrQuaternionf,
         settings: (u32, u32, bool),
         motion: Option<&DepthSnapshot>,
+        phased: bool,
     ) -> Result<Option<(Vec<Sample>, bool)>, String> {
         let api = API.get_or_init(load).as_ref().map_err(Clone::clone)?;
         let submit = api.eye.ok_or("missing ofxr_ofa_submit_eye_v1")?;
-        let (output, quality, hybrid) = settings;
+        let (multiplier, quality, hybrid) = settings;
         let guide = motion.and_then(|d| guide_for(d, self.endpoint));
         self.endpoint = motion.and_then(Endpoint::of);
-        let multiplier = output * 2;
         self.seq = self.seq.wrapping_add(1);
         let previous = self.pose.replace(pose);
         let frame = Frame {
@@ -159,7 +175,13 @@ impl Eye {
         // is protected until this queue's subsequent display fence retires.
         // The optional entry also accepts null guidance. This preserves the
         // OFA handle and its real endpoints during temporary guide loss.
-        let guided_submit = api.hybrid.filter(|_| hybrid);
+        // Native may borrow the later output slots here, but must request
+        // their synthesis before using them. Alternate always needs the batch.
+        let guided_submit = if phased {
+            Some(api.phased.ok_or("missing phased Hybrid ABI")?.0)
+        } else {
+            api.hybrid.filter(|_| hybrid)
+        };
         let rc = unsafe {
             if let Some(submit_hybrid) = guided_submit {
                 let ptr = guide.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
@@ -305,7 +327,7 @@ impl Pipeline {
         let held_q3 = self.retained.take();
         self.counts[0] += 1;
         let (mut samples, guided) =
-            match self.eyes[f].advance(device, queue, colors[f], input.poses[f], self.settings, motion) {
+            match self.eyes[f].advance(device, queue, colors[f], input.poses[f], (self.settings.0 * 2, self.settings.1, self.settings.2), motion, false) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.counts[3] += 1;

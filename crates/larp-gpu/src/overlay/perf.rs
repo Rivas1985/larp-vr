@@ -158,6 +158,9 @@ fn alternate_provider(hybrid: bool, fallback: bool) -> &'static str {
 
 pub(super) fn alternate_label() -> &'static str {
     use crate::vr::framegen;
+    if crate::vr::native_stereo() {
+        return if crate::vr::native_rate()==1 {"Native"} else if framegen::alternate_fallback() {"Native OFA"} else {"Native Hybrid"};
+    }
     alternate_provider(framegen::alternate_hybrid(), framegen::alternate_fallback())
 }
 

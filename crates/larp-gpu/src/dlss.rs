@@ -2123,8 +2123,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // Still route SR to the rendered eye rather than always using eye 0.
         let alternate = !alternate_flat && crate::vr::active() && crate::vr::alternate_selected();
         let fallback_eye = if alternate { (planes[0].min(planes[1]).to_bits() & 1) as usize } else { 0 };
-        let afw = alternate || crate::vr::active() && crate::vr::afw_enabled();
-        let (eye, sr_vectors_hold, same_eye_guide) = if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
+        // Native renders both eyes at the same tick. The game's motion already
+        // points to the same eye. Tag the actual replay slot and keep its vectors.
+        let dual = crate::vr::dual::sr();
+        let mut planes = planes;
+        if let Some((_, bits, _)) = dual {
+            let i = usize::from(planes[0] > planes[1]);
+            planes[i] = f32::from_bits((planes[i].to_bits() & !127) | bits);
+        }
+        let afw = (alternate && !crate::vr::native_stereo()) || crate::vr::active() && crate::vr::afw_enabled();
+        let (eye, sr_vectors_hold, same_eye_guide) = if let Some((eye, _, stamp)) = dual {
+            (eye, None, Some(crate::dlssfg::AlternateGuide { stamp, cabin: None }))
+        } else if stereo_mvec_on && crate::vr::active() && (crate::vr::stereo_synced() || afw) {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv, composed)) = stereo_mvec::fix(
                     list,
@@ -2284,7 +2294,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale[0], upscale[1], eval_output[0], eval_output[1],
                 ));
             }
-            let base_reset = reset || crate::rr::switching(false) || (afw && stereo_mvec_on && sr_vectors_hold.is_none());
+            let base_reset = reset || crate::rr::switching(false) || (dual.is_none() && (afw || alternate) && stereo_mvec_on && sr_vectors_hold.is_none());
             // CheekyFoveated Peripheral DLAA: run a lightweight 1/2-scale per-eye DLAA pass on
             // the full frame so the peripheral region outside the fovea box is temporally
             // anti-aliased instead of raw jittered/noisy bilinear pixels.
@@ -2471,7 +2481,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
-                    host_vectors: sr_vectors_hold.clone(),
+                    host_vectors: if dual.is_some() { vectors_res.clone() } else { sr_vectors_hold.clone() },
                     render,
                     upscale,
                     vectors_scale: scale,

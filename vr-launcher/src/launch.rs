@@ -50,9 +50,13 @@ fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
     bundled
 }
 
+use crate::config::NATIVE_STEREO;
+
 fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, rt_per_eye: bool, preference: i32) -> &'static str {
     // Per-eye RT needs the camera from the title's recording thread.
-    if vr_mode && rt_per_eye && matches!(stereo_mode, 2 | 3 | 5 | ALTERNATE_AER_INDEX) {
+    if vr_mode && (stereo_mode == NATIVE_STEREO
+        || (rt_per_eye && matches!(stereo_mode, 2 | 3 | 5 | ALTERNATE_AER_INDEX)))
+    {
         return "0";
     }
     match preference {
@@ -307,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn only_per_eye_rt_in_aer_and_synced_vr_overrides_deferred_lists() {
+    fn per_eye_rt_and_native_stereo_disable_deferred_lists_only_in_vr() {
         for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
             for mode in [2, 3, 5, ALTERNATE_AER_INDEX] {
                 assert_eq!(deferred_lists_for_launch(true, mode, true, preference), "0");
@@ -317,7 +321,8 @@ mod tests {
                 for mode in [0, 1, 4, 6, 7, 8] {
                     assert_eq!(deferred_lists_for_launch(true, mode, fix, preference), saved);
                 }
-                for mode in 0..=ALTERNATE_AER_INDEX {
+                assert_eq!(deferred_lists_for_launch(true, super::NATIVE_STEREO, fix, preference), "0");
+                for mode in 0..=super::NATIVE_STEREO {
                     assert_eq!(deferred_lists_for_launch(false, mode, fix, preference), saved);
                 }
             }

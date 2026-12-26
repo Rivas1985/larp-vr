@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 static AT_START: OnceLock<bool> = OnceLock::new();
 
 pub fn supported_mode() -> bool {
-    matches!(crate::vr::stereo_mode(), 2 | 3 | 5 | 8)
+    matches!(crate::vr::stereo_mode(), 2 | 3 | 5 | 8 | 10)
 }
 
 /// Called once inside VR initialization after the saved profile has been applied.
@@ -20,7 +20,7 @@ pub fn supported_mode() -> bool {
 pub(crate) fn configure_at_launch() {
     let denoisers = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let available = denoisers.trim() != "0" && !denoisers.trim().eq_ignore_ascii_case("histories");
-    let on = supported_mode() && crate::vr::rt_per_eye() && available;
+    let on = supported_mode() && (crate::vr::rt_per_eye() || crate::vr::stereo_mode() == 10) && available;
     let _ = AT_START.set(on);
     if on {
         crate::vr::vr_log("vr: per-eye RT GI and reflections enabled, deferred command lists off");
@@ -33,6 +33,8 @@ pub fn enabled_at_launch() -> bool {
 
 pub fn enabled() -> bool {
     enabled_at_launch() && supported_mode()
+        && (crate::vr::stereo_mode() != 10 ||
+            (crate::vr::native_stereo() && crate::vr::dual::history_active()))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -97,9 +99,23 @@ pub(crate) fn reset_camera_pairing() {
 /// Only called for a tagged, eye-shifted camera. The existing VR pose ring
 /// owns the tag allocation. Do not advance it for the denoisers.
 pub fn record_camera(near: f32, origin: u32) {
-    if enabled() {
+    if enabled() && !crate::vr::native_stereo() {
         lock(&CAMERAS).record(near.to_bits(), origin, Instant::now());
     }
+}
+
+pub(crate) fn drop_temporal_inputs() {
+    gi::at_sr(None, [0;2]);
+    reflections::at_sr(None, [0;2]);
+}
+
+fn denoiser_camera() -> (Option<(usize,u64)>, Option<Camera>) {
+    let camera = crate::dlssfg::current_camera();
+    if crate::vr::native_stereo() {
+        return camera.and_then(crate::vr::dual::rt_camera)
+            .map_or((None,None), |(tag,c)| (Some(tag), Some(c)));
+    }
+    (sr_eye(camera),camera)
 }
 
 fn sr_eye(camera: Option<Camera>) -> Option<(usize, u64)> {
@@ -114,7 +130,7 @@ pub(crate) fn at_upscale(render: [u32; 2], reset: bool, inverted: bool) {
         let pair = if reset || !inverted {
             None
         } else {
-            sr_eye(crate::dlssfg::current_camera())
+            denoiser_camera().0
         };
         gi::at_sr(pair, render);
         reflections::at_sr(pair, render);

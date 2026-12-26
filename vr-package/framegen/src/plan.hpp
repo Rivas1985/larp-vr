@@ -37,7 +37,6 @@ struct Plan {
 inline bool plan(const LarpOfaFrame& f, Plan& out, Layout layout = Layout::Stereo) {
     if (f.size != sizeof(f) || f.reserved || f.reset > 1 || f.backend != 1 ||
         f.multiplier < 2 || f.multiplier > 4 || (f.quality != 25 && f.quality != 50)) return false;
-    if (layout == Layout::Single && f.multiplier == 3) return false;
     out = {f.multiplier - 1, 100 / f.quality, static_cast<UINT>(layout)};
     return true;
 }

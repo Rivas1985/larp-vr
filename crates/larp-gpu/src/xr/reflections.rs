@@ -60,6 +60,9 @@ struct State {
     pool: surfaces::Pool,
     last: Option<Frame>,
     before: Option<Sample>,
+    // Native uses one game ping-pong advance per *pair*. The texture
+    // descriptors already belong to this eye, unlike alternating AER.
+    native: [Option<(Sample,bool)>; 2],
     seen: u64,
     allowed: u64,
     calls: u64,
@@ -71,6 +74,7 @@ impl State {
     fn reset(&mut self) {
         self.last = None;
         self.before = None;
+        self.native = [None;2];
     }
 }
 
@@ -94,8 +98,7 @@ pub(crate) fn at_sr(tag: Option<(usize, u64)>, render: [u32; 2]) {
 }
 
 pub(crate) fn camera(kind: Kind) -> Option<Sample> {
-    let camera = crate::dlssfg::current_camera();
-    let tag = super::sr_eye(camera);
+    let (tag,camera) = super::denoiser_camera();
     let view = camera.as_ref().and_then(gi::camera::view);
     let mut s = super::lock(&LANES[kind as usize]);
     s.seen += 1;
@@ -296,6 +299,31 @@ fn matrix(sample: Sample, prior: Sample) -> Result<[u32; 16]> {
     Ok(f.map(f32::to_bits))
 }
 
+// Use the LARP per-eye camera history and private binding list, with the
+// game's isolated input textures and direct velocity. Rebinding the preceding
+// pass snapshot here would read the other eye at the wrong game tick.
+fn native_record(kind: Kind, job: Job<'_>, s: &mut State,
+    mut single: impl FnMut() -> Option<u32>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    let now = job.sample;
+    ensure!(now.eye < 2, "invalid native reflection eye");
+    let previous = s.native[now.eye].replace((now,job.list.compute));
+    let same = previous.filter(|(old,q)| *q == job.list.compute && gi::follows(now,*old,2));
+    let mut list = job.tables.original.clone();
+    if let Some((old,_)) = same {
+        let origin = crate::vr::dual::rt_origin().context("missing native camera origin")?;
+        let vp = reproject::native_vp(&job.inputs.vp, origin, old.view)
+            .context("invalid native reflection projection")?;
+        let index = single().context("native reflection VP descriptor")?;
+        job.upload(index, &vp)?;
+        list[job.tables.split + kind.vp()] = index;
+    }
+    let table = single().context("native reflection table descriptor")?;
+    job.upload(table, &list)?;
+    s.calls += 1;
+    s.remaps[now.eye] += u64::from(same.is_some());
+    Ok(job.host.gpu_handle(table))
+}
+
 pub(crate) fn record(
     kind: Kind,
     job: Job<'_>,
@@ -303,6 +331,9 @@ pub(crate) fn record(
 ) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE> {
     let device = &host::host().context("missing D3D12 host")?.device;
     let mut s = super::lock(&LANES[kind as usize]);
+    if crate::vr::native_stereo() {
+        return native_record(kind, job, &mut s, single);
+    }
     let root = &job.pipeline.root;
     if s.pso.as_ref().is_none_or(|(key, _)| key != root) {
         s.reset();

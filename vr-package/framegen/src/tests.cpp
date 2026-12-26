@@ -42,7 +42,7 @@ static void layouts() {
         for (unsigned quality = 0; quality <= 101; ++quality) {
             f.multiplier = n;
             f.quality = quality;
-            const bool expected = (n == 2 || n == 4) && (quality == 25 || quality == 50);
+            const bool expected = (n >= 2 && n <= 4) && (quality == 25 || quality == 50);
             Plan single{}, stereo{};
             REQUIRE(plan(f, single, Layout::Single) == expected);
             if (!expected) continue;
@@ -66,7 +66,7 @@ static void layouts() {
             REQUIRE(single.valid_inputs(f) && !stereo.valid_inputs(f));
         }
     }
-    REQUIRE(valid == 4);
+    REQUIRE(valid == 6);
 }
 
 static void independent_eyes() {
@@ -184,6 +184,8 @@ static void hybrid_guides() {
     REQUIRE(!valid_guide(bad));
     void* handle{};
     LarpOfaResult result{sizeof(result)};
+    REQUIRE(ofxr_ofa_begin_hybrid_eye_v1(&handle, nullptr, nullptr, &result) < 0);
+    REQUIRE(ofxr_ofa_draw_hybrid_phase_v1(nullptr, 1, 1, nullptr) == E_INVALIDARG);
     REQUIRE(ofxr_ofa_submit_hybrid_eye_v1(&handle, nullptr, nullptr, &result) < 0);
     REQUIRE(!handle && !result.count && result.stage == 10);
 }

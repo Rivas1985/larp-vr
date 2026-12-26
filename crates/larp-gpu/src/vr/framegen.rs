@@ -26,8 +26,12 @@ pub(super) fn alternate_mode() -> (u32, bool) {
     let n = ALTERNATE_MODE.load(Relaxed);
     (n & 3, n & HYBRID_BIT != 0)
 }
-pub fn alternate_output() -> u32 { alternate_mode().0 }
-pub fn alternate_hybrid() -> bool { alternate_mode().1 }
+pub fn alternate_output() -> u32 {
+    if super::native_stereo() {super::native_rate()} else {alternate_mode().0}
+}
+pub fn alternate_hybrid() -> bool {
+    if super::native_stereo() {super::native_rate()>1} else {alternate_mode().1}
+}
 pub(crate) fn alternate_fallback() -> bool { STATE.load(Relaxed) == 3 }
 pub fn set_alternate_mode(output: u32, hybrid: bool) {
     let fps = if output == 2 { 2 } else { 1 };
@@ -116,11 +120,14 @@ impl Settings {
 pub(crate) fn status() -> Option<String> {
     if super::alternate_selected() {
         if super::screen_view() { return None; }
-        let (output, hybrid) = alternate_mode();
+        let (output, hybrid) = (alternate_output(), alternate_hybrid());
         let method = if hybrid { "Hybrid" } else { OFA_NAME };
         let state = match STATE.load(Relaxed) {
             1 => "active", 2 => "unavailable", 3 => "OFA fallback", _ => "waiting",
         };
+        if super::native_stereo() {
+            return Some(if output == 1 { "Native Stereo 1x".into() } else { format!("Native Stereo / Hybrid {output}x ({state})") });
+        }
         return Some(format!("Alternate AER / {method} {output}x FPS ({state})"));
     }
     if !super::pd_fg_selected() {
@@ -176,11 +183,13 @@ struct Guide {
 }
 const _: () = assert!(size_of::<Guide>() == 40);
 type SubmitHybrid = unsafe extern "C" fn(*mut *mut c_void, *const Frame, *const Guide, *mut Receipt) -> i32;
+type DrawPhase = unsafe extern "C" fn(*mut c_void, u64, u32, *mut c_void) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 struct Api {
     submit: Submit,
     eye: Option<Submit>,
     hybrid: Option<SubmitHybrid>,
+    phased: Option<(SubmitHybrid, DrawPhase)>,
     destroy: Destroy,
 }
 fn load() -> Result<Api, String> {
@@ -212,7 +221,13 @@ fn load() -> Result<Api, String> {
         // are independently retired by the display thread.
         let eye = GetProcAddress(module, c"ofxr_ofa_submit_eye_v1".as_ptr().cast());
         let hybrid = GetProcAddress(module, c"ofxr_ofa_submit_hybrid_eye_v1".as_ptr().cast());
+        let begin = GetProcAddress(module, c"ofxr_ofa_begin_hybrid_eye_v1".as_ptr().cast());
+        let draw = GetProcAddress(module, c"ofxr_ofa_draw_hybrid_phase_v1".as_ptr().cast());
         Ok(Api {
+            phased: begin.zip(draw).map(|(b, d)| (
+                std::mem::transmute::<_, SubmitHybrid>(b),
+                std::mem::transmute::<_, DrawPhase>(d),
+            )),
             hybrid: hybrid.map(|f| std::mem::transmute::<_, SubmitHybrid>(f)),
             eye: eye.map(|f| std::mem::transmute::<_, Submit>(f)),
             submit: std::mem::transmute::<_, Submit>(submit),
@@ -576,3 +591,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_phased_available() -> bool {
+    API.get().is_some_and(|result| result.as_ref().is_ok_and(|api| api.phased.is_some()))
+}
+#[cfg(test)]
+pub(super) fn native_test_status()->u32 { STATE.load(Relaxed) }
