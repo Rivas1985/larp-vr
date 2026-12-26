@@ -4,6 +4,16 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{ALTERNATE_AER_INDEX, GAME_EXE, LauncherConfig, data_dir, normalize_game_dir};
 
+fn set_cpu_profile(cmd: &mut Command, cfg: &LauncherConfig) {
+    cmd.env("LARP_CORES", if cfg.cpu_cores == 1 { "free" } else { "fast" });
+    if (1..=4).contains(&cfg.cpu_workers) {
+        cmd.env("LARP_SUBRENDER_WORKERS", (cfg.cpu_workers + 4).to_string());
+    } else {
+        // Auto lets the runtime size its worker pool from the available cores.
+        cmd.env_remove("LARP_SUBRENDER_WORKERS");
+    }
+}
+
 fn set_dlss_presets(cmd: &mut Command, cfg: &LauncherConfig) {
     let dlss_preset = match cfg.dlss_preset {
         1 => "K",
@@ -98,6 +108,9 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         .context("Failed to save settings before launch")?;
 
     let mut cmd = Command::new(&larp_exe);
+    if !nonlinear {
+        set_cpu_profile(&mut cmd, cfg);
+    }
     cmd.current_dir(&runtime)
         .arg("run")
         .arg(&game_exe)
@@ -276,6 +289,24 @@ fn system_ram_gb() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{ALTERNATE_AER_INDEX, deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+
+    #[test]
+    fn cpu_profiles_set_concrete_defaults_and_restore_auto_workers() {
+        let mut cfg = LauncherConfig::default();
+        let mut cmd = Command::new("larp.exe");
+        for (index, workers) in [(0, None), (1, Some("5")), (2, Some("6")), (3, Some("7")), (4, Some("8")), (0, None)] {
+            cfg.cpu_workers = index;
+            for cores in 0..=1 {
+                cfg.cpu_cores = cores;
+                super::set_cpu_profile(&mut cmd, &cfg);
+                let vars = cmd.get_envs().collect::<Vec<_>>();
+                assert_eq!(vars.len(), 2);
+                assert!(vars.contains(&("LARP_SUBRENDER_WORKERS".as_ref(), workers.map(|w| w.as_ref()))));
+                let mode = if cores == 0 { "fast" } else { "free" };
+                assert!(vars.contains(&("LARP_CORES".as_ref(), Some(mode.as_ref()))));
+            }
+        }
+    }
 
     #[test]
     fn rr_preset_does_not_override_super_resolution() {

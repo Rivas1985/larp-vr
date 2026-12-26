@@ -229,6 +229,8 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     ui.set_frame_rate(cfg.frame_rate);
     ui.set_neural_rendering(cfg.neural_rendering);
     ui.set_neural_rendering_scale(cfg.neural_rendering_scale);
+    ui.set_cpu_cores(cfg.cpu_cores);
+    ui.set_cpu_workers(cfg.cpu_workers);
     ui.set_defer_lists(cfg.defer_lists);
     ui.set_mip_bias(cfg.mip_bias);
     ui.set_dlss_preset(cfg.dlss_preset);
@@ -327,6 +329,8 @@ fn read_ui_into_cfg(ui: &MainWindow, cfg: &mut LauncherConfig) {
     cfg.frame_rate = ui.get_frame_rate();
     cfg.neural_rendering = ui.get_neural_rendering();
     cfg.neural_rendering_scale = ui.get_neural_rendering_scale();
+    cfg.cpu_cores = ui.get_cpu_cores();
+    cfg.cpu_workers = ui.get_cpu_workers();
     cfg.defer_lists = ui.get_defer_lists();
     cfg.mip_bias = ui.get_mip_bias();
     cfg.dlss_preset = ui.get_dlss_preset();
