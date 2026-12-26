@@ -23,8 +23,26 @@ pub(crate) enum Stage {
     Landing,
     /// Submissions waiting for the translation of their lists.
     Lists,
+    /// The rest of a submission on the title's thread.
+    Submit,
+    /// The present waiting for `larp-submit-ahead`.
+    Ahead,
+    /// The parts of the last three while the render thread waits for the left eye.
+    TailLists,
+    TailSubmit,
+    TailAhead,
 }
-const STAGES: usize = Stage::Lists as usize + 1;
+const STAGES: usize = Stage::TailAhead as usize + 1;
+/// When the render thread began to wait for the left eye, 0 while it does not.
+static WAIT_FROM_US: AtomicU64 = AtomicU64::new(0);
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+/// How much of the last `took` lies after `from` (0: none).
+fn tail(now: u64, took: u64, from: u64) -> u64 {
+    if from == 0 { 0 } else { took.min(now.saturating_sub(from)) }
+}
 /// The title's draw list types, the last for all above.
 const TYPES: usize = 128;
 
@@ -39,14 +57,30 @@ pub(crate) fn add(stage: Stage, took: Duration) {
 pub(crate) struct Timed(Option<(Stage, Instant)>);
 impl Timed {
     pub(crate) fn new(stage: Stage) -> Self {
-        Self(super::stereo_hooks::dual_pass_active_eye().map(|_| (stage, Instant::now())))
+        let on = super::stereo_hooks::dual_pass_active_eye().is_some();
+        if on && matches!(stage, Stage::WaitLeft) {
+            WAIT_FROM_US.store(now_us(), Relaxed);
+        }
+        Self(on.then(|| (stage, Instant::now())))
     }
 }
 impl Drop for Timed {
     fn drop(&mut self) {
-        if let Some((stage, start)) = self.0 {
-            add(stage, start.elapsed());
-        }
+        let Some((stage, start)) = self.0 else { return };
+        let took = start.elapsed();
+        add(stage, took);
+        let part = match stage {
+            Stage::WaitLeft => {
+                WAIT_FROM_US.store(0, Relaxed);
+                return;
+            }
+            Stage::Lists => Stage::TailLists,
+            Stage::Submit => Stage::TailSubmit,
+            Stage::Ahead => Stage::TailAhead,
+            _ => return,
+        };
+        let us = tail(now_us(), took.as_micros() as u64, WAIT_FROM_US.load(Relaxed));
+        add(part, Duration::from_micros(us));
     }
 }
 
@@ -71,8 +105,11 @@ struct Window {
     ended: Option<Instant>,
     pairs: u32,
     cpu: Option<[u64; 3]>,
+    reports: u32,
 }
-static WINDOW: Mutex<Window> = Mutex::new(Window { start: None, ended: None, pairs: 0, cpu: None });
+/// Three lines, 15 s, of each way of submitting in a trial.
+const REPORTS_A_WAY: u32 = 3;
+static WINDOW: Mutex<Window> = Mutex::new(Window { start: None, ended: None, pairs: 0, cpu: None, reports: 0 });
 
 pub(super) fn begin_pair() {
     let w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,8 +136,14 @@ pub(super) fn end_pair() {
     }
     let cpu = cpu_times();
     let (stages, lists) = take();
-    super::super::vr_log(&line(w.pairs, took, stages, &lists, w.cpu.zip(cpu)));
+    let ahead = crate::submitahead::taking();
+    super::super::vr_log(&format!("{} submit_ahead={}", line(w.pairs, took, stages, &lists, w.cpu.zip(cpu)), u8::from(ahead)));
     (w.start, w.pairs, w.cpu) = (Some(now), 0, cpu);
+    w.reports += 1;
+    // Between two pairs: nothing of the title's is being submitted.
+    if w.reports.is_multiple_of(REPORTS_A_WAY) && crate::submitahead::trial() {
+        crate::submitahead::take_from_now(!ahead);
+    }
 }
 
 type Lists = Vec<(u64, u64, usize)>;
@@ -125,7 +168,7 @@ fn line(pairs: u32, took: Duration, s: [u64; STAGES], lists: &Lists, cpu: Option
         format!("{:.1}cores,{:.0}%system", d[0] / 1e7 / took.as_secs_f64(), 100. * (1. - d[1] / d[2].max(1.)))
     });
     format!(
-        "vr: Native cost, ms a pair: total={:.1} between={:.1} record={:.1}/{:.1} wait={:.1}/{:.1} [present={:.1} card={:.1} landing={:.1} lists={:.1}] threads={:.1}/{:.1} cpu={cpu} {}",
+        "vr: Native cost, ms a pair: total={:.1} between={:.1} record={:.1}/{:.1} wait={:.1}/{:.1} [present={:.1} card={:.1} landing={:.1} lists={:.1}] submit={:.1} ahead={:.1} left_tail[lists={:.1} submit={:.1} ahead={:.1}] threads={:.1}/{:.1} cpu={cpu} {}",
         took.as_secs_f64() * 1000. / f64::from(pairs.max(1)),
         ms(s[Stage::Between as usize]),
         ms(s[Stage::RecordLeft as usize]),
@@ -136,6 +179,11 @@ fn line(pairs: u32, took: Duration, s: [u64; STAGES], lists: &Lists, cpu: Option
         ms(s[Stage::Card as usize]),
         ms(s[Stage::Landing as usize]),
         ms(s[Stage::Lists as usize]),
+        ms(s[Stage::Submit as usize]),
+        ms(s[Stage::Ahead as usize]),
+        ms(s[Stage::TailLists as usize]),
+        ms(s[Stage::TailSubmit as usize]),
+        ms(s[Stage::TailAhead as usize]),
         ms(all.0),
         ms(all.1),
         top.join(" "),
@@ -160,6 +208,13 @@ fn cpu_times() -> Option<[u64; 3]> {
 #[cfg(not(windows))]
 fn cpu_times() -> Option<[u64; 3]> {
     None
+}
+
+#[test]
+fn only_the_part_after_the_wait_began_is_its_tail() {
+    assert_eq!(tail(100, 40, 0), 0);
+    assert_eq!(tail(100, 40, 90), 10);
+    assert_eq!(tail(100, 40, 20), 40);
 }
 
 #[test]

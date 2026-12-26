@@ -179,6 +179,10 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_VR", "0");
     }
 
+    // Test build: Native Stereo compares both ways of submitting while it runs.
+    if vr_mode && std::env::var_os("LARP_SUBMIT_AHEAD").is_none() {
+        cmd.env("LARP_SUBMIT_AHEAD", "native-trial");
+    }
     cmd.env("LARP_DEFER_LISTS", deferred_lists_for_launch(cfg.defer_lists));
 
     let mip_bias = match cfg.mip_bias {

@@ -238,7 +238,7 @@ fn submit_cut(this: This, lists: &[This]) {
         return;
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
-    if crate::submitahead::on() {
+    if crate::submitahead::taking() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
         crate::dlssfg::submitted(lists);
@@ -825,6 +825,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            let _timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Submit);
             submit_cut(this, lists);
             return;
         }
@@ -1118,7 +1119,10 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    crate::submitahead::drain(crate::submitahead::Drain::Present);
+    {
+        let _timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Ahead);
+        crate::submitahead::drain(crate::submitahead::Drain::Present);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
