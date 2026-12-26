@@ -8607,11 +8607,13 @@ pub(crate) fn dual_eye_boundary(previous: [u64;2]) -> [u64;2] {
 /// The title's relay finishes its readbacks and fence callbacks separately.
 /// The joined graphics signal also covers the private VR copy after Present.
 pub(crate) fn retire_dual_eye([number, joined]: [u64;2]) {
+    use crate::vr::dual::timing::{Stage, Timed};
     if joined == 0 { return; }
     let Some(host) = made_host() else { return; };
     let fence = &host.fences[crate::queues::GRAPHICS];
     // SAFETY: host.event is protected by the submission lock. The signal
     // precedes the waits, and the GPU needs no further CPU submission.
+    let card = Timed::new(Stage::Card);
     unsafe {
         if fence.GetCompletedValue() < joined {
             let _guard = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -8622,6 +8624,8 @@ pub(crate) fn retire_dual_eye([number, joined]: [u64;2]) {
             }
         }
     }
+    drop(card);
+    let _landing = Timed::new(Stage::Landing);
     if finished() < number {
         relay_wait(WHY_FENCE, |line| finished() >= number || (line.line.is_empty() && !line.settling));
     }

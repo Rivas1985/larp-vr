@@ -1879,6 +1879,8 @@ unsafe fn run_dual_pass_frame(
     base: usize,
     rec: AfwFrameRecord,
 ) {
+    use super::timing::{self, Stage};
+    timing::begin_pair();
     super::local_shadow::begin();
     super::decal::begin_pair();
     light_mix::begin_pair();
@@ -2007,7 +2009,10 @@ unsafe fn run_dual_pass_frame(
     };
     unsafe { crate::vr::dual::stereo_temporal::ensure_portal_planes_eye1_twin(base) };
 
-    unsafe { orig(mgr, a2) };
+    {
+        let _timed = timing::Timed::new(Stage::RecordLeft);
+        unsafe { orig(mgr, a2) };
+    }
 
     // Collect the exact ordered frame draw-list sequence from the ring before Pass 1!
     let end_write_idx = unsafe { *((mgr + 0x450) as *const u32) };
@@ -2040,6 +2045,7 @@ unsafe fn run_dual_pass_frame(
         tok0_pre
     };
     let pass0_ok = if tok0 != 0 {
+        let _timed = timing::Timed::new(Stage::WaitLeft);
         wait_present_phase(tok0, None, pres_timeout)
     } else {
         false
@@ -2137,7 +2143,10 @@ unsafe fn run_dual_pass_frame(
         }
         DP_SKIP_WORLD_PROBES_PASS1.store(true, Ordering::Release);
         let _world_probe_skip = WorldProbeSkipGuard;
-        unsafe { orig(mgr, a2) };
+        {
+            let _timed = timing::Timed::new(Stage::RecordRight);
+            unsafe { orig(mgr, a2) };
+        }
         drop(_world_probe_skip);
         {
             let mut r65 = DP_PASS1_DL65_BARRIER
@@ -2176,6 +2185,7 @@ unsafe fn run_dual_pass_frame(
             tok1_pre
         };
         let pass1_ok = if tok1 != 0 {
+            let _timed = timing::Timed::new(Stage::WaitRight);
             wait_present_phase(tok1, None, pres_timeout)
         } else {
             false
@@ -2203,6 +2213,7 @@ unsafe fn run_dual_pass_frame(
         }
 
         DP_FRAMES_COMPLETED.fetch_add(1, Ordering::Relaxed);
+        timing::end_pair();
     } else if !pass0_ok {
         super::overlap::drain();
         let t = DP_PASS0_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2289,6 +2300,7 @@ unsafe extern "system" fn hk_subrender_exec_one(
     };
     TLS_CUR_DL.with(|c| c.set(dl));
     TLS_CUR_DL_TYPE.with(|c| c.set(dl_type));
+    let _timed = super::timing::ListTimed::new(dl_type);
     let orig: unsafe extern "system" fn(*mut usize, usize, usize) -> usize =
         unsafe { core::mem::transmute(ORIG_SUBRENDER_EXEC_ONE.load(Ordering::Acquire)) };
     let dp_on = DP_ACTIVE.load(Ordering::Relaxed);

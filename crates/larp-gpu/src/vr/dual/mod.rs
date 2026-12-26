@@ -14,6 +14,7 @@ mod ped_hooks;
 mod stereo_hooks;
 mod stereo_temporal;
 pub(crate) mod recorded;
+pub(crate) mod timing;
 mod vrik;
 static READY: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);

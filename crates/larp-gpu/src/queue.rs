@@ -809,7 +809,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            let timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Lists);
             made = crate::list::thin_submitted(lists);
+            drop(timed);
             &made[..]
         } else {
             lists

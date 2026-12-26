@@ -19,6 +19,7 @@ pub(crate) struct Present {
     eye: u32,
     token: u64,
     pub(crate) presented: bool,
+    started: std::time::Instant,
 }
 impl Present {
     pub(super) fn new(eye: u32, token: u64) -> Self {
@@ -26,11 +27,13 @@ impl Present {
             eye,
             token,
             presented: false,
+            started: std::time::Instant::now(),
         }
     }
 }
 impl Drop for Present {
     fn drop(&mut self) {
+        super::timing::add(super::timing::Stage::Present, self.started.elapsed());
         if overlap(self.eye, self.presented, crate::host::late()) {
             let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
             *previous = crate::host::dual_eye_boundary(*previous);
