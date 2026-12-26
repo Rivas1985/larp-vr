@@ -1,33 +1,39 @@
-## LARP VR v0.9.36
+## LarpCity VR 0.9.360
 
-Thanks to [Tigermaster (@tig3rmast3r)](https://github.com/tig3rmast3r) for [Native Stereo and Hybrid output](https://github.com/egaliTechnology/larp-vr/pull/44) and [launcher CPU controls](https://github.com/egaliTechnology/larp-vr/pull/45). The stereo replay adapts work from [dariulone’s VI-vr-port](https://git.gtahub.st/dariulone/VI-vr-port/commit/824b02ddb6b534d40e3097c06b2c77da2eb08f81).
+**LarpCity VR 0.9.360 (beta)** is a community fork of [larp-vr](https://github.com/egaliTechnology/larp-vr) **v0.9.36**. It keeps everything of v0.9.36, with [Tigermaster's](https://github.com/tig3rmast3r) Native Stereo, plus the performance work and defaults of this fork.
 
-### Native Stereo (Dual Pass)
+### Performance
+- **Deferred Command Lists now work together with per-eye RT lighting and with Native Stereo.** v0.9.36 turns them off in both. They spread the game's rendering work over more processor threads, so the graphics card waits less.
+- **The threads that prepare those lists are interrupted less** by the game's own threads on processors with up to 16 threads.
+- **Adaptive LOD is steadier.** Detail comes back only when there is real headroom, so it no longer goes up and down all the time. It also counts both eyes of Native Stereo, so its target is right there too.
+- **Adaptive Crowd & Traffic** (new, off by default): when Adaptive LOD is not enough, new pedestrians and cars are thinned in small steps, down to 70%, 50% or 30% of your own setting, and brought back slowly.
 
-Both eyes render the same game update, so moving objects are sampled at the same point in time. This mode uses separate lighting and reflection histories for each eye, adjusts shadows and decals for the eye position, and shares the planar mirror. Rendering two full views can increase GPU load.
+### Controls
+- **Manual Reload, Shotgun Pump, Shots From Barrel, Weapon Recoil (Medium) and the new Body Model start on** in a new profile. v0.9.36 starts them off. Saved settings are kept.
 
-1. Under **VR Settings > Stereo Projection Mode**, choose **Native Stereo (Dual Pass)**. Start with **Native 1x** for real stereo pairs.
-2. For interpolated pairs, try **Hybrid 2x**, **3x** or **4x**. The 25% and 50% choices set the optical flow input resolution. The updated OFA provider is included in the full package.
-3. You can also switch in **F10 > VR**. Restart if prompted. Native enables per-eye lighting and disables deferred command lists. The launcher remembers your previous AER lighting preference, including when switching back through F10.
+### Fixes
+- **Native Stereo with Deferred Command Lists:** details laid over surfaces could be erased in the right eye.
+- A small Kerosene notification no longer covers the view with a black rectangle.
 
-The new mode is optional. Your existing rendering choice stays selected. The nonlinear renderer is unchanged.
+### Known limits
+- Native Stereo renders two full views. On one test PC (RTX 5090, Ryzen 7 9800X3D) Hybrid 3x showed about 64 to 75 images per second on Ocean Drive, not a steady 80.
+- If something looks different between the eyes in Native Stereo, set **Deferred Command Lists** to **Off** in the launcher and please report where.
+- The **nonlinear** renderer is the one of v0.9.36, without the performance changes above.
+- 9 weapons are calibrated. Adjust any other in **F10 > VR > Weapon Calibration**.
 
-### CPU and launcher improvements
+### Install
+1. Close the game and the launcher.
+2. Extract the ZIP into a new folder, or over your installation. Keep your saves, `bindings.ini` and `weapon_calibration.ini`.
+3. Open **LarpVRLauncher.exe**, choose your game folder and start VR.
 
-- Under **Graphics & Advanced**, use **CPU cores** to select Fast or Full on the standard renderer. Fast favors performance cores. Full allows efficiency cores as well. **Render workers** offers Auto or 5–8 workers. Start with Fast and Auto.
-- Inspired by [Larp More Better v0.9.0](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.9.0), the fallback FPS limiter uses a high-resolution timer and reduces its default busy-wait window from 2 ms to 0.75 ms. Headset-driven pacing is unchanged.
-- The updated launcher can retry an interrupted transfer twice during the same download. It checks the returned byte range and verifies the complete archive size and SHA-256 digest before installation.
+**Do not use *Update* in the launcher** if you want to stay on this fork: it installs the original larp-vr.
 
-### Update or install
+PureDark's AFW plugin is not included. Use **Install-PureDark-AFW.cmd** if you want it. No game files are included.
 
-**Existing users** can close the game and select **Check Updates > Update to v0.9.36** in the launcher. This installs the complete package.
+### Credits
+- [larp-vr (egaliTechnology)](https://github.com/egaliTechnology/larp-vr), the base mod, with [VODKA](https://github.com/skuza-oss/vodka) and [LC](https://github.com/LC/larp).
+- [Tigermaster (`tig3rmast3r`)](https://github.com/tig3rmast3r): [Native Stereo and Hybrid output](https://github.com/egaliTechnology/larp-vr/pull/44) and the [launcher's CPU controls](https://github.com/egaliTechnology/larp-vr/pull/45).
+- [VI-vr-port (dariulone)](https://git.gtahub.st/dariulone/VI-vr-port) (GPL-3.0-or-later): the render replay Native Stereo is based on, finger poses, skeleton data and the game's ammunition, reload and firing entry points. [cyberpunk-vr-port (dariulone)](https://github.com/dariulone/cyberpunk-vr-port) (MIT): the body solver.
+- [Kestrel Next (niansi12580)](https://github.com/niansi12580/kestrel-next) (GPL-3.0-or-later): arm tracking groundwork.
 
-**New users** can extract the [full Windows ZIP](https://github.com/egaliTechnology/larp-vr/releases/download/v0.9.36/larp-vr-v0.9.36-standalone-win64.zip) to a writable folder, open **LarpVRLauncher.exe** and select their game folder. The separate launcher download contains only the launcher. Game files and the PureDark plugin are separate.
-
-For PureDark AFW, choose **AER + Reconstruction** or **AER + Reconstruction + FrameGen**, then **AFW** under **Reconstruction Framework**. Use **Install AFW** if the plugin is missing. Select **DLSS FrameGen** for frame generation.
-
-### Verification
-
-Offline checks on an RTX 5080 covered both eyes at 1x–4x, both optical flow resolutions, queue synchronization, visibility, stereo HUD projection, AFW with DLSS frame generation and OSR. The combined build still needs live headset and AMD testing. Two existing resolution tests and four legacy shader-cache checks remain unresolved.
-
-[Full changelog](https://github.com/egaliTechnology/larp-vr/compare/v0.9.35...v0.9.36) · [Nonlinear build instructions](https://github.com/egaliTechnology/larp-vr/blob/v0.9.36/vr-package/NONLINEAR.md)
+The source is GPL-3.0, on the branch `larpcity-vr-0.9.360`. The nonlinear renderer is [the one of v0.9.36](https://github.com/egaliTechnology/larp-vr/blob/v0.9.36/vr-package/NONLINEAR.md). This fork is developed with AI assistance.
