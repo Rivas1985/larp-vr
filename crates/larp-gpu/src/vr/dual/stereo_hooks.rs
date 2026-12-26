@@ -1084,20 +1084,6 @@ pub(crate) fn probe_offset() -> [f32; 3] {
     shared_probe_offset(ctx.rec.cam_eye[ctx.eye & 1][3], ctx.rec.union_cam[3])
 }
 
-/// What this thread records now: the frame's generation, the eye and the
-/// draw list. Cheap, to be compared at every call.
-#[inline]
-pub(super) fn recording_key() -> Option<(u64, usize, u32)> {
-    let eye = dual_pass_active_eye()?;
-    Some((DP_FRAME_CTX_GEN.load(Ordering::Acquire), eye, TLS_CUR_DL_TYPE.with(|c| c.get())))
-}
-
-/// The camera of `eye`, negated.
-pub(super) fn negative_eye(eye: usize) -> Option<[f32; 3]> {
-    let rec = get_dp_frame_ctx()?.rec;
-    Some([0, 1, 2].map(|i| -rec.cam_eye[eye & 1][3][i]))
-}
-
 /// Returns the active stereo pass (`0` or `1`) while native stereo is executing.
 #[allow(dead_code)]
 pub fn dual_pass_active_pass() -> Option<u32> {
@@ -1879,8 +1865,6 @@ unsafe fn run_dual_pass_frame(
     base: usize,
     rec: AfwFrameRecord,
 ) {
-    use super::timing::{self, Stage};
-    timing::begin_pair();
     super::local_shadow::begin();
     super::decal::begin_pair();
     light_mix::begin_pair();
@@ -2009,10 +1993,7 @@ unsafe fn run_dual_pass_frame(
     };
     unsafe { crate::vr::dual::stereo_temporal::ensure_portal_planes_eye1_twin(base) };
 
-    {
-        let _timed = timing::Timed::new(Stage::RecordLeft);
-        unsafe { orig(mgr, a2) };
-    }
+    unsafe { orig(mgr, a2) };
 
     // Collect the exact ordered frame draw-list sequence from the ring before Pass 1!
     let end_write_idx = unsafe { *((mgr + 0x450) as *const u32) };
@@ -2045,7 +2026,6 @@ unsafe fn run_dual_pass_frame(
         tok0_pre
     };
     let pass0_ok = if tok0 != 0 {
-        let _timed = timing::Timed::new(Stage::WaitLeft);
         wait_present_phase(tok0, None, pres_timeout)
     } else {
         false
@@ -2143,10 +2123,7 @@ unsafe fn run_dual_pass_frame(
         }
         DP_SKIP_WORLD_PROBES_PASS1.store(true, Ordering::Release);
         let _world_probe_skip = WorldProbeSkipGuard;
-        {
-            let _timed = timing::Timed::new(Stage::RecordRight);
-            unsafe { orig(mgr, a2) };
-        }
+        unsafe { orig(mgr, a2) };
         drop(_world_probe_skip);
         {
             let mut r65 = DP_PASS1_DL65_BARRIER
@@ -2185,7 +2162,6 @@ unsafe fn run_dual_pass_frame(
             tok1_pre
         };
         let pass1_ok = if tok1 != 0 {
-            let _timed = timing::Timed::new(Stage::WaitRight);
             wait_present_phase(tok1, None, pres_timeout)
         } else {
             false
@@ -2213,7 +2189,6 @@ unsafe fn run_dual_pass_frame(
         }
 
         DP_FRAMES_COMPLETED.fetch_add(1, Ordering::Relaxed);
-        timing::end_pair();
     } else if !pass0_ok {
         super::overlap::drain();
         let t = DP_PASS0_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2300,7 +2275,6 @@ unsafe extern "system" fn hk_subrender_exec_one(
     };
     TLS_CUR_DL.with(|c| c.set(dl));
     TLS_CUR_DL_TYPE.with(|c| c.set(dl_type));
-    let _timed = super::timing::ListTimed::new(dl_type);
     let orig: unsafe extern "system" fn(*mut usize, usize, usize) -> usize =
         unsafe { core::mem::transmute(ORIG_SUBRENDER_EXEC_ONE.load(Ordering::Acquire)) };
     let dp_on = DP_ACTIVE.load(Ordering::Relaxed);

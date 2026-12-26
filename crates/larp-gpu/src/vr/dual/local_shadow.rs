@@ -1,5 +1,6 @@
 //! Local-light shadow rays share a scene acceleration structure. Translate
 //! their origins only for eye-specific queries in Full RT mode.
+use super::stereo_hooks;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
 static FULL_RT: AtomicBool = AtomicBool::new(false);
@@ -9,12 +10,22 @@ pub(super) fn begin() {
     FULL_RT.store(super::super::rt_mode() == 0, Release);
 }
 
-pub(super) fn selected(full: bool, per_eye: bool, delta: [f32; 3]) -> [f32; 3] {
+fn selected(full: bool, per_eye: bool, delta: [f32; 3]) -> [f32; 3] {
     if full && per_eye { delta } else { [0.; 3] }
 }
 
-pub(super) fn full_rt() -> bool {
-    FULL_RT.load(Acquire)
+pub(crate) fn offset(shader: &str) -> [f32; 3] {
+    let Some(eye) = stereo_hooks::dual_pass_active_eye() else {
+        return [0.; 3];
+    };
+    if crate::shader_replace::shadow_variant(shader).is_none() {
+        return [0.; 3];
+    }
+    selected(
+        FULL_RT.load(Acquire),
+        stereo_hooks::local_shadow_eye_pass(eye),
+        stereo_hooks::probe_offset(),
+    )
 }
 
 #[test]
@@ -28,4 +39,5 @@ fn only_full_rt_native_eye_uses_delta() {
             );
         }
     }
+    assert_eq!(offset("002e93a6cc2aa355"), [0.; 3]);
 }

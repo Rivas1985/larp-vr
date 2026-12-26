@@ -809,9 +809,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
-            let timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Lists);
             made = crate::list::thin_submitted(lists);
-            drop(timed);
             &made[..]
         } else {
             lists
@@ -825,7 +823,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            let _timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Submit);
             submit_cut(this, lists);
             return;
         }
@@ -1119,10 +1116,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    {
-        let _timed = crate::vr::dual::timing::Timed::new(crate::vr::dual::timing::Stage::Ahead);
-        crate::submitahead::drain(crate::submitahead::Drain::Present);
-    }
+    crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

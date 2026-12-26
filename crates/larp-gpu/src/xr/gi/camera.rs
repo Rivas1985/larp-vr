@@ -10,8 +10,6 @@ pub(crate) struct Sample {
     pub eye: usize,
     pub serial: u64,
     pub view: View,
-    /// Native Stereo: where the shared scene is (`crate::xr::Pass::sample`).
-    pub origin: Option<[f64; 3]>,
 }
 
 type Tag = (usize, u64);
@@ -183,7 +181,6 @@ pub(crate) fn at_record() -> Option<Sample> {
         eye,
         serial,
         view: view?,
-        origin: None,
     })
 }
 

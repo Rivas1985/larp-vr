@@ -1,6 +1,6 @@
 //! DL81 rasterizes only the visible decal triangles. Its second pass reuses
 //! the first eye's attachment. Uncovered texels must not keep valid IDs.
-use crate::vr::dual::recorded::Recorded;
+use super::stereo_hooks;
 use crate::{host::HostList, object::This};
 use std::sync::{
     Arc,
@@ -10,48 +10,18 @@ use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R32G32B3
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 static BACKING: AtomicUsize = AtomicUsize::new(0);
-/// [`PENDING`]'s id until the pair is over.
-static BACKED: AtomicUsize = AtomicUsize::new(0);
-/// Since the start of a report: lists of the right eye that draw to the
-/// attachment, clears claimed at the title's call and clears recorded.
-static COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-pub(in crate::vr::dual) fn counts() -> [usize; 3] {
-    std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed))
-}
-
-/// The attachment, if it is among the targets a list written down sets for
-/// the right eye and this pair's clear is still to be claimed or was not
-/// needed: its id, to be claimed by [`claim_first`] at the first draw.
-pub(crate) fn target_of(targets: impl Iterator<Item = usize>, eye: u32, list: u32) -> usize {
-    if eye != 1 || list != 81 {
-        return 0;
-    }
-    let id = BACKED.load(Acquire);
-    if id == 0 || !targets.into_iter().any(|t| t == id) {
-        return 0;
-    }
-    COUNTS[0].fetch_add(1, Relaxed);
-    id
-}
-
-/// Lists are translated in any order, but the clear has to stand in the
-/// first of them: whoever records the first draw claims it, at the call.
-pub(crate) fn claim_first(id: usize) -> bool {
-    let first = claim(&PENDING, id, true);
-    COUNTS[1].fetch_add(usize::from(first), Relaxed);
-    first
-}
-
 pub(super) fn begin() {
-    BACKED.store(0, Release);
     PENDING.store(0, Release);
     BACKING.store(0, Release);
 }
 
 // Called only after the resolve has bound its tables. Keep identities, not
 // borrowed GPU resources. Reacquire from the live RTV on the second eye.
-pub(crate) fn observe(id: usize, eye: Option<&Recorded>) {
-    if id == 0 || !eye.is_some_and(|e| e.draws(0, 81)) {
+pub(crate) fn observe(id: usize) {
+    if id == 0
+        || stereo_hooks::dual_pass_active_eye() != Some(0)
+        || stereo_hooks::current_dl_type() != Some(81)
+    {
         return;
     }
     let Some(tex) = crate::resource::host_copy_made(id as This) else {
@@ -62,7 +32,6 @@ pub(crate) fn observe(id: usize, eye: Option<&Recorded>) {
         return;
     }
     BACKING.store(Arc::as_ptr(&tex) as usize, Release);
-    BACKED.store(id, Release);
     PENDING.store(id, Release);
 }
 
@@ -74,37 +43,37 @@ fn valid(d: &D3D12_RESOURCE_DESC) -> bool {
         && d.MipLevels == 1
         && d.SampleDesc.Count == 1
 }
-fn claim(pending: &AtomicUsize, id: usize, right: bool) -> bool {
+fn claim(pending: &AtomicUsize, id: usize, eye: Option<usize>, dl: Option<u32>) -> bool {
     id != 0
-        && right
+        && eye == Some(1)
+        && dl == Some(81)
         && pending.compare_exchange(id, 0, AcqRel, Acquire).is_ok()
 }
-pub(crate) fn before_draw(list: &HostList, targets: &[usize], eye: Option<&Recorded>) {
+pub(crate) fn before_draw(list: &HostList, targets: &[usize]) {
     let id = PENDING.load(Acquire);
-    let right = eye.is_some_and(|e| e.draws(1, 81));
-    if id == 0 || !right || !targets.contains(&id) {
+    if id == 0
+        || stereo_hooks::dual_pass_active_eye() != Some(1)
+        || stereo_hooks::current_dl_type() != Some(81)
+        || !targets.contains(&id)
+    {
         return;
     }
-    clear_target(list, id, || claim(&PENDING, id, right));
-}
-
-/// The clear of a list written down that has claimed it: whether it was recorded.
-pub(crate) fn before_first_draw(list: &HostList, targets: &[usize], id: usize) -> bool {
-    targets.contains(&id) && clear_target(list, id, || true)
-}
-
-fn clear_target(list: &HostList, id: usize, claim: impl FnOnce() -> bool) -> bool {
     let Some(tex) = crate::resource::host_copy_made(id as This) else {
-        return false;
+        return;
     };
     if Arc::as_ptr(&tex) as usize != BACKING.load(Acquire) || list.last_use(&tex) != Some(4) {
-        return false;
+        return;
     }
     let Some(host) = crate::host::host() else {
-        return false;
+        return;
     };
-    if !claim() {
-        return false;
+    if !claim(
+        &PENDING,
+        id,
+        stereo_hooks::dual_pass_active_eye(),
+        stereo_hooks::current_dl_type(),
+    ) {
+        return;
     }
     // The verified typed texture has a single slice, mip and plane.
     // Its default RTV covers exactly that subresource for both 2D and array views.
@@ -113,8 +82,6 @@ fn clear_target(list: &HostList, id: usize, claim: impl FnOnce() -> bool) -> boo
     list.note_gpu_work();
     list.bump_indirect_epoch();
     clear(&list.list, handle);
-    COUNTS[2].fetch_add(1, Relaxed);
-    true
 }
 
 fn clear(list: &ID3D12GraphicsCommandList, handle: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -127,11 +94,11 @@ fn clear(list: &ID3D12GraphicsCommandList, handle: D3D12_CPU_DESCRIPTOR_HANDLE) 
 #[test]
 fn visibility_only_once_for_right_dl81() {
     let pending = AtomicUsize::new(81);
-    for (id, right) in [(81, false), (244, true), (0, true)] {
-        assert!(!claim(&pending, id, right));
+    for (id, eye, dl) in [(81, 0, 81), (81, 1, 74), (244, 1, 81), (0, 1, 81)] {
+        assert!(!claim(&pending, id, Some(eye), Some(dl)));
     }
-    assert!(claim(&pending, 81, true));
-    assert!(!claim(&pending, 81, true));
+    assert!(claim(&pending, 81, Some(1), Some(81)));
+    assert!(!claim(&pending, 81, Some(1), Some(81)));
     assert_eq!(pending.load(Acquire), 0);
 }
 

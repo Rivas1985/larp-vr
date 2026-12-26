@@ -902,8 +902,8 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
             if idx == dual_pass_index(nonlinear_available()) && vr::dual_pass_available() {
                 if nonlinear_available() { set_launcher_nonlinear_flag(false); }
                 vr::set_stereo_mode(DUAL_PASS_MODE);
-                if !larp_gpu::xr::enabled_at_launch() {
-                    s.menu.note = Some("Restart for separate Native RT histories.".to_owned());
+                if vr::native_needs_restart() {
+                    s.menu.note = Some("Restart to finish switching to Native Stereo.".to_owned());
                 }
             } else if idx == NONLINEAR_INDEX {
                 if !nonlinear_available() {

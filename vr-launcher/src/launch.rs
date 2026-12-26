@@ -60,9 +60,15 @@ fn find_dxc(runtime: &std::path::Path) -> std::path::PathBuf {
     bundled
 }
 
-/// The preference as is: per-eye RT and Native Stereo take the camera and the
-/// eye at the title's call and carry them in the list.
-fn deferred_lists_for_launch(preference: i32) -> &'static str {
+use crate::config::NATIVE_STEREO;
+
+/// The preference as is, except in Native Stereo: per-eye RT takes the camera
+/// at the title's call and carries it in the list, but the eye offsets of
+/// Native Stereo are still read on the thread that records.
+fn deferred_lists_for_launch(vr_mode: bool, stereo_mode: i32, preference: i32) -> &'static str {
+    if vr_mode && stereo_mode == NATIVE_STEREO {
+        return "0";
+    }
     match preference {
         1 => "0",
         2 => "auto",
@@ -179,7 +185,7 @@ pub fn launch_game(cfg: &LauncherConfig, vr_mode: bool) -> Result<()> {
         cmd.env("LARP_VR", "0");
     }
 
-    cmd.env("LARP_DEFER_LISTS", deferred_lists_for_launch(cfg.defer_lists));
+    cmd.env("LARP_DEFER_LISTS", deferred_lists_for_launch(vr_mode, cfg.stereo_mode, cfg.defer_lists));
 
     let mip_bias = match cfg.mip_bias {
         1 => "auto",
@@ -280,7 +286,7 @@ fn system_ram_gb() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
+    use super::{NATIVE_STEREO, deferred_lists_for_launch, set_center_scale, Command, LauncherConfig};
 
     #[test]
     fn cpu_profiles_set_concrete_defaults_and_restore_auto_workers() {
@@ -330,9 +336,13 @@ mod tests {
     }
 
     #[test]
-    fn the_deferred_lists_preference_is_passed_as_chosen() {
+    fn only_native_stereo_overrides_the_deferred_lists_preference() {
         for (preference, saved) in [(0, "1"), (1, "0"), (2, "auto")] {
-            assert_eq!(deferred_lists_for_launch(preference), saved);
+            for mode in 0..NATIVE_STEREO {
+                assert_eq!(deferred_lists_for_launch(true, mode, preference), saved);
+            }
+            assert_eq!(deferred_lists_for_launch(true, NATIVE_STEREO, preference), "0");
+            assert_eq!(deferred_lists_for_launch(false, NATIVE_STEREO, preference), saved);
         }
     }
 }

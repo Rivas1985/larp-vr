@@ -1436,7 +1436,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        SettingRow {
+                        if !root.native-stereo : SettingRow {
                             title: "Deferred Command Lists (LARP_DEFER_LISTS)";
                             subtitle: "On spreads rendering work over more CPU threads (more FPS). Try Off if you see micro-stuttering.";
                             ComboBox {

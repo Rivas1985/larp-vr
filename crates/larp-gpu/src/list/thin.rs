@@ -80,6 +80,11 @@ pub(crate) fn on() -> bool {
         if !enabled {
             return false;
         }
+        // Native Stereo reads its eye offsets on the thread that records.
+        // Here too for direct starts and inherited environment settings.
+        if crate::vr::active() && crate::vr::native_selected() {
+            return false;
+        }
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (jfm1894 on #3863; every caller today comes after the device).
         if crate::host::host().is_none() {
@@ -249,11 +254,6 @@ pub(super) struct Front {
     handed_any: bool,
     /// The bound pipeline is a per-eye RT pass ([`take_camera`]).
     xr_pass: Option<crate::xr::Pass>,
-    /// The Native Stereo eye the stream last named ([`Self::note_eye`]).
-    eye: crate::vr::dual::recorded::Key,
-    /// The decal attachment among the targets of the right eye, until a
-    /// draw to it has claimed its clear or found it claimed; else 0.
-    decals: usize,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -328,37 +328,7 @@ impl Front {
         self.submitted = false;
         self.retain(pipeline);
         self.xr_pass = crate::pipeline::xr_pass(pipeline);
-        self.eye = None;
-        self.decals = 0;
         self.put([RESET, pipeline as u64]);
-    }
-
-    /// Names the Native Stereo eye recorded now, if it is another than that
-    /// of the calls before: the translation cannot see it.
-    #[inline]
-    fn note_eye(&mut self) {
-        let key = crate::vr::dual::recorded::key();
-        if key != self.eye {
-            self.name_eye(key);
-        }
-    }
-
-    #[cold]
-    fn claim_decals(&mut self) {
-        let id = std::mem::take(&mut self.decals);
-        if crate::vr::dual::decal::visibility::claim_first(id) {
-            self.put_with(CLEAR_DECALS, &[id as u64], &[]);
-        }
-    }
-
-    #[cold]
-    fn name_eye(&mut self, key: crate::vr::dual::recorded::Key) {
-        self.eye = key;
-        if let (Some(r), Some((_, _, list))) = (&self.recording, key) {
-            r.title_list.store(list, Relaxed);
-        }
-        let eye = crate::vr::dual::recorded::now();
-        self.put_with(EYE, &[], &[bytes_of(eye.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), 1)]);
     }
 
     #[inline]
@@ -367,13 +337,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if !is_pure_state_op(command[0]) {
-            self.note_eye();
-            self.has_work = true;
-            if self.decals != 0 && draws(command[0]) {
-                self.claim_decals();
-            }
-        }
+        self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
@@ -387,12 +351,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if !is_pure_state_op(op) {
-            if op != EYE {
-                self.note_eye();
-            }
-            self.has_work = true;
-        }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -1296,8 +1255,6 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 /// are made on.
 pub(crate) struct Recording {
     kind: u32,
-    /// The title's draw list it was last recorded in (Native Stereo), to say what is waited for.
-    title_list: std::sync::atomic::AtomicU32,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -1409,7 +1366,6 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
-            title_list: std::sync::atomic::AtomicU32::new(u32::MAX),
             inner: Mutex::new(Inner {
                 trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
@@ -2016,22 +1972,6 @@ fn promote_pending(
     (first, wake)
 }
 
-/// Adds how long a submission stood at `r` until it is dropped.
-struct Waited(Option<(u32, bool, std::time::Instant)>);
-impl Waited {
-    fn new(r: &Recording, inline: bool) -> Self {
-        let list = r.title_list.load(Relaxed);
-        Self((list != u32::MAX).then(|| (list, inline, std::time::Instant::now())))
-    }
-}
-impl Drop for Waited {
-    fn drop(&mut self) {
-        if let Some((list, inline, start)) = self.0 {
-            crate::vr::dual::timing::waited(list, inline, start.elapsed());
-        }
-    }
-}
-
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -2102,7 +2042,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let mut run_inline = |rec: Arc<Recording>| {
             let start = (threshold != 0).then(std::time::Instant::now);
-            let _waited = Waited::new(&rec, true);
             rec.run_guarded();
             if let Some(start) = start {
                 inline_us += start.elapsed().as_micros() as u64;
@@ -2156,7 +2095,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let _waited = Waited::new(target, false);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
@@ -2469,18 +2407,6 @@ const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 const XR_CAMERA: u64 = after(22);
-const EYE: u64 = after(23);
-const CLEAR_DECALS: u64 = after(24);
-
-/// Calls that may draw to the targets.
-#[inline]
-const fn draws(op: u64) -> bool {
-    op == Plain::DRAW as u64
-        || op == Plain::DRAW_INDEXED as u64
-        || op == Plain::DISPATCH_MESH as u64
-        || op == Plain::DISPATCH_MESH_X as u64
-        || op == Plain::EXECUTE_INDIRECT as u64
-}
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2847,16 +2773,6 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
     );
-    let f = front(this);
-    f.decals = match f.eye {
-        Some((_, eye, list)) => crate::vr::dual::decal::visibility::target_of(
-            // SAFETY: records of `RECORD` words, each at least an `RtvRecord` (its tag is not asked: an id is only compared).
-            (0..count).map(|i| unsafe { (*records[i * RECORD..].as_ptr().cast::<crate::descriptor::RtvRecord>()).resource as usize }),
-            eye as u32,
-            list,
-        ),
-        None => 0,
-    };
 }
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     if handle == 0 || color.is_null() {
@@ -3018,11 +2934,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::with_back_state(back_mut(), |_, s| s.set_xr_taken(crate::xr::Taken { pass, sample }));
                 }
             }
-            EYE => {
-                let eye = at_slice::<crate::vr::dual::recorded::Recorded>(w, 0, 1).first().copied();
-                super::with_back_state(back_mut(), |_, s| s.set_eye_taken(eye));
-            }
-            CLEAR_DECALS => super::with_back_state(back_mut(), |_, s| s.set_clear_decals(w[0] as usize)),
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);

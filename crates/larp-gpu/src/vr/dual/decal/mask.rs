@@ -1,6 +1,6 @@
 //! Rebase contact rays and local shadow occluder tests only when the GPU verifies
 //! that the original expects union space.
-use crate::vr::dual::recorded::Recorded;
+use super::stereo_hooks;
 use crate::{
     descriptor::host::HostHeap,
     host::{HostList, transition},
@@ -106,13 +106,12 @@ impl Drop for Restore {
     }
 }
 
-pub(crate) fn wanted(eye: Option<&Recorded>) -> bool {
-    eye.is_some_and(|e| e.list == 1)
+pub(crate) fn wanted() -> bool {
+    stereo_hooks::dual_pass_active_eye().is_some() && stereo_hooks::current_dl_type() == Some(1)
 }
 
 #[cold]
 pub(crate) fn record(
-    eye: &Recorded,
     list: &HostList,
     p: &HostPipeline,
     generator: Generator,
@@ -123,10 +122,13 @@ pub(crate) fn record(
     previous: [u32; 7],
     allocate: impl FnOnce() -> Option<u32>,
 ) -> Option<Restore> {
-    if eye.list != 1 || eye.per_eye == 0 {
+    let eye = stereo_hooks::dual_pass_active_eye().filter(|&e| e < 2)?;
+    if stereo_hooks::current_dl_type() != Some(1) || !stereo_hooks::local_shadow_eye_pass(eye) {
         return None;
     }
-    let (neg_eye, delta) = (eye.negative_eye, eye.offset);
+    let rec = stereo_hooks::active_stereo_record()?;
+    let neg_eye = [0, 1, 2].map(|i| -rec.cam_eye[eye][3][i]);
+    let delta = stereo_hooks::probe_offset();
     if !neg_eye.iter().chain(delta.iter()).all(|d| d.is_finite()) {
         return None;
     }

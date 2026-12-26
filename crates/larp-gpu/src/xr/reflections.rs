@@ -115,7 +115,6 @@ pub(crate) fn camera(kind: Kind) -> Option<Sample> {
         eye,
         serial,
         view: view?,
-        origin: None,
     })
 }
 
@@ -322,7 +321,7 @@ fn native_record(kind: Kind, job: Job<'_>, s: &mut State,
     let same = previous.filter(|(old,q)| *q == job.list.compute && gi::follows(now,*old,2));
     let mut list = job.tables.original.clone();
     if let Some((old,_)) = same {
-        let origin = now.origin.context("missing native camera origin")?;
+        let origin = crate::vr::dual::rt_origin().context("missing native camera origin")?;
         let vp = reproject::native_vp(&job.inputs.vp, origin, old.view)
             .context("invalid native reflection projection")?;
         let index = single().context("native reflection VP descriptor")?;
