@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use ring::digest;
 use serde::Deserialize;
+use ureq::http::Response;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/egaliTechnology/larp-vr/releases/latest";
@@ -163,9 +164,9 @@ fn apply_self_update(current_exe: &Path, staged_new: &Path) -> Result<bool> {
 
 /// Hash the download as it arrives. Keep one file handle through extraction
 /// so a second updater cannot replace a verified file between close and open.
-fn verified_download(
+fn verified_download<R: Read>(
     release: &ReleaseInfo,
-    mut reader: impl Read,
+    mut request: impl FnMut(u64) -> Result<Response<R>>,
     install_dir: &Path,
     mut on_progress: impl FnMut(f32, String),
 ) -> Result<File> {
@@ -174,26 +175,66 @@ fn verified_download(
     let mut buf = vec![0u8; 256 * 1024];
     let total = release.size_bytes;
     let mut downloaded = 0u64;
-    loop {
-        let n = reader.read(&mut buf).context("Download interrupted")?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        if downloaded > total {
-            bail!("Update exceeds GitHub's reported size. Run Check Updates again.");
-        }
-        file.write_all(&buf[..n]).context("Disk write failed")?;
-        hash.update(&buf[..n]);
-        let frac = downloaded as f32 / total as f32;
-        let mb = downloaded as f64 / (1024.0 * 1024.0);
-        let tot_mb = total as f64 / (1024.0 * 1024.0);
-        on_progress(
-            0.05 + frac * 0.70,
-            format!("Downloading {} ({mb:.1} / {tot_mb:.1} MB)...", release.tag),
-        );
+    if total == 0 {
+        bail!("Empty update archive. Run Check Updates again.");
     }
-    if downloaded != total || total == 0 {
+    // Resume only within this operation. No partial ZIP is kept after an error or exit.
+    const RETRIES: usize = 2;
+    'transfer: for attempt in 0..=RETRIES {
+        if attempt > 0 {
+            on_progress(
+                0.05 + 0.70 * (downloaded as f32 / total as f32),
+                format!("Reconnecting to resume {} ({attempt}/{RETRIES})...", release.tag),
+            );
+        }
+        let response = request(downloaded)?;
+        let headers = response.headers().get_all("content-range");
+        let mut ranges = headers.iter();
+        match response.status().as_u16() {
+            200 if ranges.next().is_none() => {
+                // A server that ignores Range has started again from byte zero.
+                if downloaded != 0 {
+                    file.set_len(0)?;
+                    file.rewind()?;
+                    hash = digest::Context::new(&digest::SHA256);
+                    downloaded = 0;
+                }
+            }
+            206 if downloaded > 0 => {
+                let expected = format!("bytes {downloaded}-{}/{total}", total - 1);
+                if ranges.next().map(|v| v.as_bytes()) != Some(expected.as_bytes())
+                    || ranges.next().is_some()
+                {
+                    bail!("Unexpected Content-Range while resuming update.");
+                }
+            }
+            status => bail!("Unexpected update response (HTTP {status})."),
+        }
+
+        let mut reader = response.into_body();
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) if downloaded == total => break 'transfer,
+                Ok(0) => continue 'transfer,
+                Err(_) if downloaded < total && attempt < RETRIES => continue 'transfer,
+                result => result.context("Download interrupted")?,
+            };
+            if n as u64 > total - downloaded {
+                bail!("Update exceeds GitHub's reported size. Run Check Updates again.");
+            }
+            file.write_all(&buf[..n]).context("Disk write failed")?;
+            hash.update(&buf[..n]);
+            downloaded += n as u64;
+            let frac = downloaded as f32 / total as f32;
+            let mb = downloaded as f64 / (1024.0 * 1024.0);
+            let tot_mb = total as f64 / (1024.0 * 1024.0);
+            on_progress(
+                0.05 + frac * 0.70,
+                format!("Downloading {} ({mb:.1} / {tot_mb:.1} MB)...", release.tag),
+            );
+        }
+    }
+    if downloaded != total {
         bail!("Update download incomplete. Run Check Updates again.");
     }
     if hash.finish().as_ref() != release.sha256 {
@@ -221,12 +262,18 @@ where
 
     on_progress(0.02, format!("Downloading {}...", release.asset_name));
 
-    let resp = ureq::get(&release.download_url)
-        .header("User-Agent", "larp-vr-launcher/0.1")
-        .call()
-        .context("Failed to download release archive")?;
-
-    let file = verified_download(release, resp.into_body().into_reader(), install_dir, &mut on_progress)?;
+    let request = |offset: u64| {
+        let mut req = ureq::get(&release.download_url)
+            .header("User-Agent", "larp-vr-launcher/0.1")
+            .header("Accept-Encoding", "identity");
+        if offset != 0 {
+            req = req.header("Range", format!("bytes={offset}-"));
+        }
+        req.call()
+            .map(|response| response.map(|body| body.into_reader()))
+            .context("Failed to download release archive")
+    };
+    let file = verified_download(release, request, install_dir, &mut on_progress)?;
 
     on_progress(0.76, format!("Extracting {}...", release.tag));
 
@@ -523,16 +570,74 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_body_resumes_or_restarts_on_full_response() {
+        struct Disconnect;
+        impl Read for Disconnect {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let release = standalone_release(fixture(Some(SHA))).unwrap();
+        for restart in [false, true] {
+            let mut offsets = Vec::new();
+            let request = |offset| -> Result<Response<Box<dyn Read>>> {
+                offsets.push(offset);
+                if offset == 0 {
+                    return Ok(Response::new(Box::new(b"a".as_slice().chain(Disconnect))));
+                }
+                if restart {
+                    return Ok(Response::new(Box::new(b"abc".as_slice())));
+                }
+                Ok(Response::builder().status(206)
+                    .header("Content-Range", "bytes 1-2/3")
+                    .body(Box::new(b"bc".as_slice()) as Box<dyn Read>)?)
+            };
+            let mut file = verified_download(&release, request, dir.path(), |_, _| {}).unwrap();
+            assert_eq!(offsets, [0, 1]);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"abc");
+        }
+    }
+
+    #[test]
+    fn reject_wrong_ranges_corruption_and_repeated_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = standalone_release(fixture(Some(SHA))).unwrap();
+        for (range, body, attempts) in [
+            ("bytes 0-2/3", "bc", 2),
+            ("bytes 1-1/3", "bc", 2),
+            ("bytes 1-2/4", "bc", 2),
+            ("bytes 1-2/3", "bd", 2),
+            ("bytes 1-2/3", "", 3),
+        ] {
+            let mut calls = 0;
+            let request = |offset| {
+                calls += 1;
+                if offset == 0 {
+                    return Ok(Response::new(b"a".as_slice()));
+                }
+                Ok(Response::builder().status(206)
+                    .header("Content-Range", range).body(body.as_bytes())?)
+            };
+            assert!(verified_download(&release, request, dir.path(), |_, _| {}).is_err());
+            assert_eq!(calls, attempts);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn verify_before_rewinding_and_clean_up_on_error() {
         let dir = tempfile::tempdir().unwrap();
         let release = standalone_release(fixture(Some(SHA))).unwrap();
-        let mut file = verified_download(&release, &b"abc"[..], dir.path(), |_, _| {}).unwrap();
+        let mut file = verified_download(&release, |_| Ok(Response::new(&b"abc"[..])), dir.path(), |_, _| {}).unwrap();
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"abc");
         drop(file);
         for input in [b"ab".as_slice(), b"abd", b"abcd"] {
-            assert!(verified_download(&release, input, dir.path(), |_, _| {}).is_err());
+            assert!(verified_download(&release, |_| Ok(Response::new(input)), dir.path(), |_, _| {}).is_err());
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }

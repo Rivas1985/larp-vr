@@ -2496,6 +2496,82 @@ fn selected((generator, count): (Generator, u32)) -> Option<Generator> {
     (count != 0).then_some(generator)
 }
 
+// Adapted from larp-more-better v0.9.0's FG pacer. This timer is only for
+// the free-running FPS limiter. OpenXR and optical pacing have their own clocks.
+fn fallback_spin(raw: Option<&str>) -> Duration {
+    let us = raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(750);
+    Duration::from_micros(us.min(3000))
+}
+
+struct FallbackTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl FallbackTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: private unnamed auto-reset timer with default security.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null()).then(|| Self(handle))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        // Relative negative due time in 100 ns units. Bound the kernel wait
+        // independently so timer errors never leave the presenter parked.
+        let ticks = -(left.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
+        let timeout = (left.as_millis() + 2).min((u32::MAX - 1) as u128) as u32;
+        // SAFETY: this thread owns the handle. No callback or repeat period.
+        unsafe {
+            SetWaitableTimer(self.0, &ticks, 0, None, std::ptr::null(), 0) != 0
+                && WaitForSingleObject(self.0, timeout) == WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for FallbackTimer {
+    fn drop(&mut self) {
+        // SAFETY: the timer never leaves its thread and has no outstanding users.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn fallback_wait(deadline: Instant, spin: Duration, mut now: impl FnMut() -> Instant, mut sleep: impl FnMut(Instant)) {
+    loop {
+        let at = now();
+        if at >= deadline {
+            return;
+        }
+        if deadline - at > spin {
+            sleep(deadline - spin);
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn pace_fallback(deadline: Instant) {
+    static SPIN: OnceLock<Duration> = OnceLock::new();
+    thread_local! {
+        static TIMER: Option<FallbackTimer> = FallbackTimer::new();
+    }
+    let spin = *SPIN.get_or_init(|| fallback_spin(std::env::var("LARP_FG_SPIN_US").ok().as_deref()));
+    fallback_wait(deadline, spin, Instant::now, |wake| {
+        if !TIMER.with(|t| t.as_ref().is_some_and(|timer| timer.sleep_until(wake))) {
+            std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+        }
+    });
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -2602,18 +2678,7 @@ pub(crate) fn present(
             }
         };
         if let Some(target_t) = deadline {
-            loop {
-                let now = Instant::now();
-                if now >= target_t {
-                    break;
-                }
-                let rem = target_t - now;
-                if rem > Duration::from_millis(2) {
-                    std::thread::sleep(rem - Duration::from_millis(2));
-                } else {
-                    std::hint::spin_loop();
-                }
-            }
+            pace_fallback(target_t);
         }
     }
     if next.is_none() {
@@ -3695,6 +3760,27 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn fallback_limiter_bounds_spin_and_preserves_deadline() {
+        use super::{fallback_spin, fallback_wait};
+        use std::time::{Duration, Instant};
+        let us = Duration::from_micros;
+        assert_eq!(fallback_spin(None), us(750));
+        assert_eq!(fallback_spin(Some("-1")), us(750));
+        assert_eq!(fallback_spin(Some(" 0 ")), us(0));
+        assert_eq!(fallback_spin(Some("3001")), us(3000));
+        let start = Instant::now();
+        let end = start + us(4000);
+        // Early timer wake retries only the remaining time. Oversleep must not add another tail.
+        let mut ticks = [start, start + us(800), end - us(750), end].into_iter();
+        let mut wakes = Vec::new();
+        fallback_wait(end, us(750), || ticks.next().unwrap(), |wake| wakes.push(wake));
+        assert_eq!(wakes, [end - us(750); 2]);
+        let mut ticks = [start, end + us(10)].into_iter();
+        fallback_wait(end, us(0), || ticks.next().unwrap(), |wake| assert_eq!(wake, end));
+        fallback_wait(end, us(750), || end, |_| panic!("late frame slept"));
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {

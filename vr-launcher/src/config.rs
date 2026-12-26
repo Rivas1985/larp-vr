@@ -571,9 +571,9 @@ fn reconstruction_from(vr: &HashMap<String, String>, previous: i32) -> i32 {
 fn regular_preferences(app: &Path) -> HashMap<String, String> {
     let mut vr = parse_ini_map(&app.join("vr_settings.ini"));
     let env = parse_ini_map(&app.join("launcher_env.ini"));
-    // Native requires per-eye RT. Retain the user's AER preference separately.
+    // F10 may have already changed stereo_mode while Native's forced RT value
+    // is still present. Keep the parked preference until the next launcher save.
     if env.get("native_rt_parked").is_some_and(|s| s == "1")
-        && vr.get("stereo_mode").is_some_and(|s| s == "10")
         && let Some(value) = env.get("rt_per_eye")
     {
         vr.insert("rt_per_eye".into(), value.clone());
@@ -1356,6 +1356,13 @@ mod tests {
             assert_eq!(vr["alternate_resolution"], "25");
             assert_eq!(vr["alternate_hybrid"], "1");
         }
+        // F10 can switch out of Native before the next launcher save.
+        update_ini_preserving(&path, None, &[("stereo_mode", "5".into())]).unwrap();
+        let aer = LauncherConfig::load();
+        assert!(!aer.rt_per_eye);
+        aer.save_for_mode(true).unwrap();
+        assert_eq!(parse_ini_map(&path)["rt_per_eye"], "0");
+        cfg.save_for_mode(true).unwrap();
         update_ini_preserving(&path, None, &[("native_rate", "2".into())]).unwrap();
         cfg.sync_native_rate(4);
         assert_eq!(cfg.native_rate, 2);
